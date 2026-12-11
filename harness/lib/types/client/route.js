@@ -1,0 +1,146 @@
+/**
+ * Engine row selection and the session header summary.
+ * The native id matches `NATIVE_ENGINE_ID` in the host plugin.
+ * @module
+ */
+/** Engine id of the native DeepSeek Agent loop. */
+export const NATIVE_ENGINE_ID = 'deepseek-harness';
+/** Pane key of the engine list inside the composer model menu. */
+export const ENGINE_PANE_KEY = 'harness-engine';
+/**
+ * The engine whose provider matches the selection, or the native row.
+ * @param engines - roster from `harnessEngines`.
+ * @param provider - current selection provider, when one exists.
+ * @returns the active engine, or undefined when the roster has no native row and no provider match.
+ */
+export function activeEngine(engines, provider) {
+    const external = engines.filter(engine => engine.id !== NATIVE_ENGINE_ID && engine.provider !== '');
+    return external.find(engine => engine.provider === provider) ?? engines.find(engine => engine.id === NATIVE_ENGINE_ID);
+}
+/**
+ * Provider ids the model menu lists for the active engine.
+ * DeepSeek Harness lists every group that no external engine owns.
+ * @param engines - roster from `harnessEngines`, or undefined before that projection arrives.
+ * @param provider - current selection provider, when one exists.
+ * @param groups - catalog groups in catalog order.
+ * @returns the provider ids to list, or null when the roster does not limit the menu.
+ */
+export function visibleProviderIds(engines, provider, groups) {
+    if (engines === undefined || engines.length === 0)
+        return null;
+    const external = engines.filter(entry => entry.id !== NATIVE_ENGINE_ID && entry.provider !== '');
+    const active = activeEngine(engines, provider);
+    if (active === undefined)
+        return null;
+    if (active.id === NATIVE_ENGINE_ID || active.provider === '') {
+        const owned = new Set(external.map(entry => entry.provider));
+        return groups.filter(group => !owned.has(group.id)).map(group => group.id);
+    }
+    return [active.provider];
+}
+/**
+ * Parse a `harnessEngines` snapshot into engine rows.
+ * @param value - the projection snapshot, which is undefined before the host publishes it.
+ * @returns the rows, or undefined when the snapshot is absent or malformed.
+ */
+export function engineChoices(value) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    const engines = Reflect.get(value, 'engines');
+    if (!Array.isArray(engines))
+        return undefined;
+    const rows = [];
+    for (const entry of engines) {
+        if (typeof entry !== 'object' || entry === null)
+            return undefined;
+        const id = Reflect.get(entry, 'id');
+        const name = Reflect.get(entry, 'name');
+        const provider = Reflect.get(entry, 'provider');
+        const model = Reflect.get(entry, 'model');
+        const reasoningEffort = Reflect.get(entry, 'reasoningEffort');
+        if (typeof id !== 'string' || typeof name !== 'string' || typeof provider !== 'string' || typeof model !== 'string') {
+            return undefined;
+        }
+        if (reasoningEffort !== undefined && typeof reasoningEffort !== 'string')
+            return undefined;
+        rows.push({
+            id,
+            name,
+            provider,
+            model,
+            ...typeof reasoningEffort === 'string' ? { reasoningEffort } : {},
+        });
+    }
+    return rows;
+}
+/**
+ * Whether `current` is one of the models the engine's catalog group lists.
+ * A group the catalog has not loaded yet counts as a match for that provider.
+ * @param engine - the chosen row.
+ * @param current - the selection already shown, or null.
+ * @param groups - catalog groups.
+ * @returns whether the selection stays when that engine is chosen.
+ */
+function modelOnEngine(engine, current, groups) {
+    if (current === null || engine.provider === '' || current.provider !== engine.provider)
+        return false;
+    const group = groups.find(entry => entry.id === engine.provider);
+    return group === undefined || group.models.some(model => model.id === current.model);
+}
+/**
+ * The model selection recorded when an engine row is chosen.
+ * A model the chosen engine already lists stays selected. Any other current model
+ * becomes that engine's default. A native row with no configured model keeps a
+ * selection that belongs to no engine, and otherwise selects the first catalog
+ * model that belongs to no engine.
+ * @param engine - the chosen row.
+ * @param engines - the full roster.
+ * @param current - the selection already shown, or null.
+ * @param groups - catalog groups used for the native fallback and the engine's own models.
+ * @returns close when the choice is already selected, none when no fallback model exists, or the selection to record.
+ */
+export function pickEngine(engine, engines, current, groups) {
+    if (engine.provider !== '') {
+        if (modelOnEngine(engine, current, groups))
+            return { action: 'close' };
+        return {
+            action: 'select',
+            selection: {
+                provider: engine.provider,
+                model: engine.model,
+                ...engine.reasoningEffort === undefined ? {} : { reasoningEffort: engine.reasoningEffort },
+            },
+        };
+    }
+    const owned = new Set(engines.filter(entry => entry.id !== NATIVE_ENGINE_ID && entry.provider !== '').map(entry => entry.provider));
+    if (current !== null && !owned.has(current.provider))
+        return { action: 'close' };
+    const group = groups.find(entry => !owned.has(entry.id) && entry.models.length > 0);
+    const model = group?.models[0];
+    if (group === undefined || model === undefined)
+        return { action: 'none' };
+    return { action: 'select', selection: { provider: group.id, model: model.id } };
+}
+/**
+ * Header text for the current engine, model, and effort.
+ * @param input - roster, selection, and catalog groups.
+ * @returns `Engine · Model · effort`, or undefined before a selection exists.
+ */
+export function routeSummary(input) {
+    if (input.selection === null)
+        return undefined;
+    const model = input.groups.find(group => group.id === input.selection?.provider)
+        ?.models.find(entry => entry.id === input.selection?.model);
+    const modelName = model?.name ?? input.selection.model;
+    const effortId = input.selection.reasoningEffort ?? model?.reasoning?.defaultEffort;
+    const effortName = effortId === undefined
+        ? undefined
+        : model?.reasoning?.efforts.find(level => level.id === effortId)?.name ?? effortId;
+    const active = activeEngine(input.engines ?? [], input.selection.provider);
+    return [
+        ...active === undefined ? [] : [active.name],
+        modelName,
+        ...effortName === undefined ? [] : [effortName],
+    ].join(' · ');
+}
+//# sourceMappingURL=route.js.map

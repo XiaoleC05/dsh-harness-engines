@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ACP-Engine-Harness",
+    "description": "Führt einen ACP-Agenten wie Antigravity oder Grok Build als Sitzungs-Harness aus und behält pro Sitzung eine Agent-Unterhaltung."
+  }
+}

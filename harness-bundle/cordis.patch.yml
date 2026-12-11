@@ -1,0 +1,121 @@
+# Harness layer: per-Session harness binding plus the ACP engines and their presets.
+# Each engine row answers its own provider routes; a Session runs an engine when its preset
+# is that engine's preset and its model is one of the engine's models.
+- insert:
+    - id: harness
+      name: 'dsh-harness'
+    - id: harness-engine-antigravity
+      name: 'dsh-harness-engine-acp'
+      config:
+        engine: antigravity
+        displayName: Antigravity
+        preset: harness-antigravity
+        command: agy
+        args: [acp]
+        configOptions:
+          model: model
+          effort: thought_level
+        resume: [resume, load]
+        routes:
+          antigravity:
+            displayName: Antigravity
+            models:
+              - id: gemini-4-hydrogen
+                name: Gemini 4 Hydrogen
+                default: true
+                contextWindow: 1000000
+                efforts: [low, medium, high, xhigh]
+                defaultEffort: high
+    - id: harness-engine-grok-build
+      name: 'dsh-harness-engine-acp'
+      config:
+        engine: grok-build
+        displayName: Grok Build
+        preset: harness-grok-build
+        command: grok
+        args: [agent, stdio]
+        modelArgs:
+          insertAt: 1
+          model: ['-m', '{model}']
+          effort: ['--reasoning-effort', '{effort}']
+        authenticate:
+          methodId: grok.com
+        resume: [resume, load]
+        routes:
+          grok-build:
+            displayName: Grok Build
+            models:
+              - id: default
+                name: Grok Build Auto
+                default: true
+                contextWindow: 500000
+              - id: grok-4.7
+                name: Grok 4.7
+                contextWindow: 500000
+                efforts: [low, medium, high, xhigh]
+                defaultEffort: high
+    - id: harness-engine-claude-code
+      name: 'dsh-harness-engine-claude'
+      config:
+        engine: claude-code
+        displayName: Claude Code
+        preset: harness-claude-code
+        command: claude
+        routes:
+          claude-code:
+            displayName: Claude Code
+            models:
+              - id: claude-fable-5-2
+                name: Fable 5.2
+                default: true
+                contextWindow: 1000000
+                efforts: [low, medium, high, xhigh, max]
+                defaultEffort: high
+              - id: claude-opus-5-5
+                name: Opus 5.5
+                contextWindow: 1000000
+                efforts: [low, medium, high, xhigh, max]
+                defaultEffort: high
+              - id: claude-sonnet-5-5
+                name: Sonnet 5.5
+                contextWindow: 1000000
+                efforts: [low, medium, high, xhigh, max]
+                defaultEffort: high
+              - id: claude-haiku-5-5
+                name: Haiku 5.5
+                contextWindow: 1000000
+                efforts: [low, medium, high, xhigh, max]
+                defaultEffort: high
+    - id: harness-engine-codex
+      name: 'dsh-harness-engine-codex'
+      config:
+        engine: codex
+        displayName: Codex
+        preset: harness-codex
+        command: codex
+        args: [app-server, '--stdio']
+        routes:
+          codex:
+            displayName: Codex
+            models:
+              - id: gpt-6.1-sol
+                name: GPT 6.1 Sol
+                default: true
+                contextWindow: 872000
+                efforts: [low, medium, high, xhigh]
+                defaultEffort: high
+              - id: gpt-6-sol
+                name: GPT 6 Sol
+                contextWindow: 872000
+                efforts: [low, medium, high, xhigh]
+                defaultEffort: high
+              - id: gpt-6.2-astra
+                name: GPT 6.2 Astra
+                contextWindow: 872000
+                efforts: [low, medium, high, xhigh]
+                defaultEffort: high
+              - id: gpt-6.2-sol
+                name: GPT 6.2 Sol
+                contextWindow: 872000
+                efforts: [low, medium, high, xhigh]
+                defaultEffort: high

@@ -1,0 +1,61 @@
+import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+/** Engine row and engine list inside the composer model menu. */
+import { useState } from 'react';
+import { IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
+import { ENGINE_PANE_KEY, activeEngine, pickEngine } from './route.js';
+import css from './EngineMenu.module.css';
+/**
+ * Show the current engine and open its list.
+ * @param props - roster, pane navigation, and locale.
+ * @returns the row when the host published an engine roster.
+ */
+export function EngineRow({ useProjection, locked, openPane, t }) {
+    const roster = useProjection('harnessEngines');
+    const selection = useProjection('modelSelection');
+    const engines = roster?.engines ?? [];
+    const active = activeEngine(engines, selection?.next?.provider);
+    if (engines.length === 0 || active === undefined)
+        return null;
+    return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, disabled: locked, "aria-label": t('engine.aria', { engine: active.name }), onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), _jsx(IconChevronRightOutlineRegular, { className: css.chevron, "aria-hidden": "true" })] }));
+}
+/**
+ * List engines and record the chosen engine's model.
+ * @param props - roster, catalog, selection, and locale.
+ * @returns the list when the host published an engine roster.
+ */
+export function EnginePane({ useProjection, useCatalog, locked, dismiss, reportFailure, selectEngine, t, }) {
+    const roster = useProjection('harnessEngines');
+    const selection = useProjection('modelSelection')?.next ?? null;
+    const catalog = useCatalog(value => value);
+    const engines = roster?.engines ?? [];
+    const active = activeEngine(engines, selection?.provider);
+    const [pending, setPending] = useState(false);
+    if (engines.length === 0)
+        return null;
+    const choose = (id) => {
+        const engine = engines.find(entry => entry.id === id);
+        if (engine === undefined || pending)
+            return;
+        const pick = pickEngine(engine, engines, selection, catalog?.groups ?? []);
+        if (pick.action === 'close') {
+            dismiss();
+            return;
+        }
+        if (pick.action === 'none')
+            return;
+        setPending(true);
+        void selectEngine(pick.selection).then((failure) => {
+            if (failure !== null)
+                reportFailure(t('error.action', { message: failure }));
+            else
+                dismiss();
+        }, (error) => {
+            reportFailure(t('error.action', { message: error instanceof Error ? error.message : String(error) }));
+        }).finally(() => { setPending(false); });
+    };
+    return (_jsx("div", { className: css.list, role: "menu", "aria-label": t('engine.menu'), children: engines.map(engine => {
+            const selected = engine.id === active?.id;
+            return (_jsxs("button", { type: "button", role: "menuitemradio", "aria-checked": selected, className: css.option, disabled: locked || pending, autoFocus: selected, onClick: () => { choose(engine.id); }, children: [_jsx("span", { className: css.name, children: engine.name }), _jsx("span", { className: css.check, children: selected ? _jsx(IconCheckOutlineRegular, {}) : null })] }, engine.id));
+        }) }));
+}
+//# sourceMappingURL=EngineMenu.js.map

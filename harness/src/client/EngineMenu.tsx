@@ -1,0 +1,113 @@
+/** Engine row and engine list inside the composer model menu. */
+
+import { useState } from 'react'
+import type { ReactNode } from 'react'
+import { IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import type { RouteSelection, ModelCatalogSnapshot } from './route.ts'
+import { ENGINE_PANE_KEY, activeEngine, pickEngine } from './route.ts'
+import type { NS } from './locales.ts'
+import type {} from './projections.ts'
+import css from './EngineMenu.module.css'
+
+/** Catalog and selection callback supplied to the engine list. */
+export interface EnginePaneInjected {
+  hooks: { catalog: ObservableSnapshot<ModelCatalogSnapshot | null> }
+  /** Record the chosen model. Null means success; otherwise the string is the failure. */
+  selectEngine: (selection: RouteSelection) => Promise<string | null>
+}
+
+/** Full props of the engine summary row. */
+export type EngineRowProps = PropsRuntime<'conversation.input.model.leading'> & PropsLocale<typeof NS>
+
+/** Full props of the engine list pane. */
+export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'>
+  & PropsLocale<typeof NS>
+  & InjectFace<EnginePaneInjected>
+
+/**
+ * Show the current engine and open its list.
+ * @param props - roster, pane navigation, and locale.
+ * @returns the row when the host published an engine roster.
+ */
+export function EngineRow({ useProjection, locked, openPane, t }: EngineRowProps): ReactNode {
+  const roster = useProjection('harnessEngines')
+  const selection = useProjection('modelSelection')
+  const engines = roster?.engines ?? []
+  const active = activeEngine(engines, selection?.next?.provider)
+  if (engines.length === 0 || active === undefined) return null
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      className={css.summary}
+      data-model-menu-pane={ENGINE_PANE_KEY}
+      disabled={locked}
+      aria-label={t('engine.aria', { engine: active.name })}
+      onClick={() => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }) }}
+    >
+      <span className={css.label}>{t('engine.menu')}</span>
+      <span className={css.value}>{active.name}</span>
+      <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />
+    </button>
+  )
+}
+
+/**
+ * List engines and record the chosen engine's model.
+ * @param props - roster, catalog, selection, and locale.
+ * @returns the list when the host published an engine roster.
+ */
+export function EnginePane({
+  useProjection, useCatalog, locked, dismiss, reportFailure, selectEngine, t,
+}: EnginePaneProps): ReactNode {
+  const roster = useProjection('harnessEngines')
+  const selection = useProjection('modelSelection')?.next ?? null
+  const catalog = useCatalog(value => value)
+  const engines = roster?.engines ?? []
+  const active = activeEngine(engines, selection?.provider)
+  const [pending, setPending] = useState(false)
+  if (engines.length === 0) return null
+  const choose = (id: string): void => {
+    const engine = engines.find(entry => entry.id === id)
+    if (engine === undefined || pending) return
+    const pick = pickEngine(engine, engines, selection, catalog?.groups ?? [])
+    if (pick.action === 'close') {
+      dismiss()
+      return
+    }
+    if (pick.action === 'none') return
+    setPending(true)
+    void selectEngine(pick.selection).then((failure) => {
+      if (failure !== null) reportFailure(t('error.action', { message: failure }))
+      else dismiss()
+    }, (error: unknown) => {
+      reportFailure(t('error.action', { message: error instanceof Error ? error.message : String(error) }))
+    }).finally(() => { setPending(false) })
+  }
+  return (
+    <div className={css.list} role="menu" aria-label={t('engine.menu')}>
+      {engines.map(engine => {
+        const selected = engine.id === active?.id
+        return (
+          <button
+            key={engine.id}
+            type="button"
+            role="menuitemradio"
+            aria-checked={selected}
+            className={css.option}
+            disabled={locked || pending}
+            autoFocus={selected}
+            onClick={() => { choose(engine.id) }}
+          >
+            <span className={css.name}>{engine.name}</span>
+            <span className={css.check}>{selected ? <IconCheckOutlineRegular /> : null}</span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}

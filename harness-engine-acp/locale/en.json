@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ACP engine harness",
+    "description": "Run an ACP agent such as Antigravity or Grok Build as a session harness, keeping one agent conversation per session."
+  }
+}

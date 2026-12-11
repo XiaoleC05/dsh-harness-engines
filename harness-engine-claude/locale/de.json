@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Claude-Code-Engine",
+    "description": "Führt Claude Code als Sitzungs-Harness aus, mit einem stream-json-Gespräch pro Sitzung."
+  }
+}

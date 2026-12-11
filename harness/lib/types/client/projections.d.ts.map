@@ -1,0 +1,1 @@
+{"version":3,"file":"projections.d.ts","sources":["../../../src/client/projections.ts"],"names":[],"mappings":"AAMA,OAAO,KAAK,EAAE,YAAY,EAAE,MAAM,YAAY,CAAA;AAE9C,OAAO,QAAQ,2CAA2C,CAAC;IACzD,UAAU,oBAAoB;QAC5B,2CAA2C;QAC3C,cAAc,EAAE;YAAE,QAAQ,CAAC,OAAO,EAAE,SAAS,YAAY,EAAE,CAAA;SAAE,CAAA;KAC9D;CACF"}

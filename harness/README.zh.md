@@ -1,0 +1,166 @@
+---
+description: "面向需要并行运行多种 Harness 与模型组合的用户和维护者的会话级 Harness 绑定：每个会话保持启动时的引擎与模型，外部 Agent 引擎负责回答所属会话的模型步骤。"
+kind: "package-reference"
+---
+
+# dsh-harness
+
+[English](README.md) | 中文
+
+## 概述
+
+当每个会话都应保持其启动时的 Harness 与模型、而同一 Host 中的其他会话运行其他组合时，使用 `dsh-harness`。Harness 就是会话的 Agent preset：Antigravity、Grok Build 等外部引擎各自拥有一个 preset，其余 preset 运行原生 DeepSeek Harness 循环。模型就是会话的模型选择。第一个模型步骤记录这一对选择；之后的步骤与选择必须保持不变，因此换组合需要新建会话。外部引擎在 `ctx.harness` 上注册，并把这些步骤作为同一个持久对话中的轮次来回答。
+
+## 目录
+
+- [使用本包](#use-this-package)
+- [理解实现](#understand-the-implementation)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [开发备注](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## 使用本包
+
+在 Host 上与 Agent 循环、Session 投影注册表和 LLM 服务一起挂载该服务。[`dsh-harness-bundle`](../harness-bundle/README.zh.md) 会把它与 ACP 引擎及其 preset 一起挂载。
+
+```yaml
+- id: harness
+  name: 'dsh-harness'
+  config:
+    nativeDefault: { provider: deepseek-official, model: deepseek-chat }
+```
+
+| 字段 | 默认值 | 含义 |
+|---|---|---|
+| `nativeDefault` | 无 | 引擎按钮切回 DeepSeek Harness 时记录的模型；省略时按钮改选目录中不属于任何引擎的模型 |
+
+### 选择 Harness 与模型
+
+新会话的模式仍由 preset 选择器决定。本包的客户端插件在 composer 模型菜单的模型行之前加入引擎行，并在会话标题旁显示「引擎 · 模型 · 推理强度」。该行列出 DeepSeek Harness 以及 Antigravity、Grok Build、Claude Code、Codex 等已注册引擎。选择引擎时，若该引擎列出了当前模型则保持该模型，否则记录该引擎的默认模型。随后 composer 模型列表和 /model 菜单只显示该引擎的提供方分组；DeepSeek Harness 显示不属于任何引擎的分组。每个列出的模型只提供它声明的推理强度。模式保持为会话的 preset。
+
+### 绑定与锁定
+
+每个会话的第一个模型步骤追加一条 `plugin:harness/bound` 记录，包含引擎、preset、提供方、模型和显式推理强度。preset 注册表本身已在首轮之后拒绝更换 preset。本服务增加模型锁定：
+
+- provider、model 或推理强度与绑定不同的模型步骤会在 `step/start` 之前以 `HARNESS_MODEL_LOCKED` 失败；Agent 循环把已领取的输入退回 inbox，因此消息保留下来，可在绑定的模型下重试。
+- `api-session/model-selecting` 拒绝不同的选择，因此 `session.selectModel` 在记录任何内容之前以 `session/model-locked` 拒绝。不发出该事件的 Host 仍会在下一步以 `HARNESS_MODEL_LOCKED` 失败。
+- `modelSelectionLock` 投影携带已绑定的选择；Web 模型选择器把该会话的模型显示为只读，并撤下 `/model`。
+
+把引擎模型与非引擎 preset 组合、或把引擎 preset 与其他模型组合的步骤，会以 `HARNESS_COMPOSITION_MISMATCH` 失败，会话保持未绑定。恢复会话时会从日志还原其 preset 与模型，因此绑定在重启之后继续生效。
+
+### 引擎
+
+引擎插件在其生命周期内调用 `ctx.harness.registerEngine(engine)`，提供身份、preset、提供方路由、默认模型、权限策略、空闲超时，以及打开或恢复单个会话对话的 `open(request)` 操作。服务把这些路由注册到 `ctx.llm`，并回答已绑定会话的每个模型步骤：
+
+- 每个会话一个对话：在第一个步骤打开，并一直复用，直到会话的 Agent 离开、空闲超时释放它或其进程结束。之后的步骤用 `request.resume` 重新打开已记录的对话。
+- 一轮的输入是会话中引擎最后接收的消息之后各条用户消息的文本；Harness 自身添加的上下文（如运行时快照与通知）不会发送。文件引用以其句柄文本发送。
+- 引擎的正文与推理流入助手消息；引擎的每次工具调用会在推理块中加入一行开始与一行结果。
+- 引擎路由从不重试失败的请求，因为重试会重新发送引擎可能已经执行过的输入。
+- 辅助请求（如会话标题）发往引擎的 `auxiliaryRoute`，否则以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。
+- 权限请求使用为会话当前权限预设配置的模式：`allow`、`reject` 或 `ask`；`ask` 通过 `ctx.approval` 询问用户，没有组合应答方时拒绝。
+
+### 失败与恢复
+
+每个失败都携带 [`src/error.ts`](src/error.ts) 中 `HARNESS_ERROR_CODES` 的一个代码，该文件逐条说明各个条件。启动与登录失败以 `HARNESS_ENGINE_START_FAILED` 或 `HARNESS_ENGINE_AUTH_REQUIRED` 结束该轮；无法恢复已记录对话的引擎以 `HARNESS_ENGINE_SESSION_LOST` 结束该轮，而不会悄悄开启新对话。
+
+-----
+
+<a id="understand-the-implementation"></a>
+## 理解实现
+
+<details>
+<summary>实现细节——点击展开</summary>
+
+### 源码地图
+
+| 文件 | 职责 |
+|---|---|
+| [`src/index.ts`](src/index.ts) | `HarnessService`：引擎注册表、绑定守卫、模型选择拒绝、引擎名册 |
+| [`src/client/index.ts`](src/client/index.ts) | 客户端插件：引擎行、引擎面板和会话标题 |
+| [`src/engine.ts`](src/engine.ts) | 引擎路由适配器、按会话的对话池、轮次输入、chunk 组装、权限桥接 |
+| [`src/records.ts`](src/records.ts) | 插件记录以及 `modelSelectionLock` 与 `harnessEngineSessions` 投影 |
+| [`src/error.ts`](src/error.ts) | 失败代码 |
+| [`src/types.ts`](src/types.ts) | 引擎注册与记录类型 |
+
+### 记录与投影
+
+`plugin:harness/bound` 只记录一次绑定；fork 随复制的前缀继承它。`plugin:harness/engine-session` 记录引擎打开的每个对话，`plugin:harness/delivered` 记录对话接收的最后一条消息，因此失败轮次之后的步骤只发送引擎从未收到的输入。`modelSelectionLock` 发布给客户端，但不进入会话摘要；`harnessEngineSessions` 只留在 Host 上，并标记记录在 fork 继承前缀中的对话。
+
+### 守卫与对齐
+
+守卫是 Host 级的 `agent/pre-step` 监听器，它最外层运行并检查最终决定；不发送请求的步骤不检查。客户端插件读取 `harnessEngines` 投影，渲染引擎行和会话标题，并记录所选引擎的默认模型。会话 preset 仍是模式。
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## 进一步探索
+
+- [ACP 引擎](../harness-engine-acp/README.zh.md)——基于 ACP 的 Antigravity 与 Grok Build 对话。
+- [Claude Code 引擎](../harness-engine-claude/README.zh.md)——持久的 `claude -p` stream-json 对话。
+- [Codex 引擎](../harness-engine-codex/README.zh.md)——持久的 `codex app-server` 线程。
+- [Harness bundle](../harness-bundle/README.zh.md)——包含引擎与 preset 的 profile 层。
+- [Agent preset 注册表](../../preset/agent-preset-registry/README.zh.md)——preset 及其首轮锁定。
+- [Session Controller](../../api/session-controller/README.zh.md)——`session.selectModel` 及其拒绝事件。
+- [用户审批](../../interaction/user-approval/README.zh.md)——`ask` 权限路径。
+- [Harness 绑定 Agent Note](../../../.agents/notes/implemented/architecture/2026-12-09-per-session-harness-binding.zh.md)——为何由引擎回答模型路由。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+### 原生会话的绑定
+
+#### 模型看到的内容
+
+没有新内容：绑定与锁定不添加模型可见的文本，被拒绝的步骤不发送请求。
+
+#### Token 影响
+
+绑定不发送模型请求，因此不增加 token。
+
+#### KV Cache 影响
+
+锁定使每个会话只使用一个模型，因此不会因切换模型而丢弃提供方已缓存的前缀，也不会追加模型切换通知。
+
+### 引擎轮次输入
+
+#### 模型看到的内容
+
+引擎模型按顺序原样收到会话新用户消息的文本，以及附件的句柄文本；它收不到 Harness 的 `system` 提示、工具 schema、运行时上下文或更早的历史，这些已由引擎对话自己持有。
+
+#### Token 影响
+
+引擎为自己的上下文与工具付费；Harness 不向引擎请求添加 token。
+
+#### KV Cache 影响
+
+引擎对话跨轮次持续存在，因此每一轮都延续引擎自己的上下文，并可复用引擎的缓存。释放空闲对话会重启引擎进程，引擎随后恢复已保存的对话；其提供方缓存是否保留取决于引擎。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **引擎会话的 fork 无法继续** —— fork 继承了源会话的引擎对话，会在其第一个步骤以 `HARNESS_ENGINE_FORK_UNSUPPORTED` 失败。
+- **只支持文本与文件引用** —— 引擎路由声明只接受文本输入，因此 Web 会拒绝向它们发送图片提示；其他内容以 `HARNESS_ENGINE_UNSUPPORTED_CONTENT` 失败。
+- **引擎运行中的输入需要等待** —— 引导消息会在当前轮结束后作为下一轮发给引擎。
+- **引擎工具调用显示为推理行** —— 引擎调用没有结构化的工具卡片。
+- **Harness 压缩不作用于引擎会话** —— 引擎自己管理上下文；引擎 preset 不挂载压缩。
+- **在空白引擎会话中选择的模型会成为全局默认** —— `session.selectModel` 会保存它；对齐会把之后新建的会话切换到匹配的 Harness 或 `nativeDefault`。
+- **对话属于单个进程** —— 对话池属于一个 Host 进程；跨重启时由引擎自己的存储保存对话。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+- **结构化的引擎工具卡片** —— 基于持久工具记录的客户端渲染器。
+
+</details>

@@ -1,0 +1,51 @@
+{
+  "name": "dsh-harness-bundle",
+  "description": "Per-Session harness selection: lock each Session's harness and model, and run Antigravity and Grok Build as Session harnesses over ACP",
+  "version": "0.2.3-alpha.4",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",
+    "directory": "harness-bundle"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "locale/*.json",
+    "lib/index.js",
+    "cordis.patch.yml",
+    "lib/types/**/*.d.ts",
+    "lib/types/**/*.d.ts.map",
+    "lib/**/*.js.map",
+    "src"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "dsh-harness": "workspace:*",
+    "dsh-harness-engine-acp": "workspace:*",
+    "dsh-harness-engine-claude": "workspace:*",
+    "dsh-harness-engine-codex": "workspace:*"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "workspace:~"
+  },
+  "private": true
+}

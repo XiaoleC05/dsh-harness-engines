@@ -1,0 +1,166 @@
+---
+description: "Per-Session harness binding for users and maintainers who run several harness and model combinations side by side: each Session keeps the engine and model it started with, and external agent engines answer their Sessions' model steps."
+kind: "package-reference"
+---
+
+# dsh-harness
+
+English | [中文](README.zh.md)
+
+## Summary
+
+Use `dsh-harness` when each Session should keep the harness and model it started with, while other Sessions in the same Host run other combinations. A harness is the Session's Agent preset: an external engine such as Antigravity or Grok Build owns one preset, and every other preset runs the native DeepSeek Harness loop. The model is the Session's model selection. The first model step records that pair; later steps and selections must keep it, so another combination needs a new Session. External engines register on `ctx.harness` and answer those steps as turns of one persistent conversation.
+
+## Table of Contents
+
+- [Use this package](#use-this-package)
+- [Understand the implementation](#understand-the-implementation)
+- [Further Exploration](#further-exploration)
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="use-this-package"></a>
+## Use this package
+
+Mount the service on the Host beside the Agent loop, the Session projection registry, and the LLM service. [`dsh-harness-bundle`](../harness-bundle/README.md) mounts it together with the ACP engines and their presets.
+
+```yaml
+- id: harness
+  name: 'dsh-harness'
+  config:
+    nativeDefault: { provider: deepseek-official, model: deepseek-chat }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `nativeDefault` | none | Model a blank Session records when it switches to a native preset while its model belongs to an engine; omission leaves that model, and the first message reports the mismatch |
+
+### Choosing a harness and a model
+
+A new Session keeps its mode in the preset selector. This package's client plugin adds an Engine row to the composer model menu, ahead of the model row, and a session header that reads Engine · Model · effort. The row lists DeepSeek Harness and each registered engine, such as Antigravity, Grok Build, Claude Code, or Codex. Choosing an engine keeps the current model when that engine lists it, and otherwise records the engine's default model. The composer model list and the /model menu then show that engine's provider groups; DeepSeek Harness shows the groups no engine owns. Each listed model offers the reasoning efforts it advertises. The mode stays the Session's preset.
+
+### Binding and the lock
+
+The first model step of every Session appends a `plugin:harness/bound` record with the engine, the preset, the provider, the model, and the explicit reasoning effort. The preset registry already refuses a preset change after the first turn. The service adds the model lock:
+
+- A model step whose provider, model, or effort differs from the binding fails with `HARNESS_MODEL_LOCKED` before `step/start`; the Agent loop returns the claimed input to the inbox, so the message is kept for a retry under the bound model.
+- `api-session/model-selecting` refuses a different selection, so `session.selectModel` rejects with `session/model-locked` before it records anything. A host that does not emit that event still fails the next model step with `HARNESS_MODEL_LOCKED`.
+- The `modelSelectionLock` projection carries the bound selection; the Web model selector shows the Session's model read-only and withdraws `/model`.
+
+A step that combines an engine model with a non-engine preset, or an engine preset with another model, fails with `HARNESS_COMPOSITION_MISMATCH` and leaves the Session unbound. Resuming a Session restores its preset and model from the log, so the binding continues across restarts.
+
+### Engines
+
+An engine plugin calls `ctx.harness.registerEngine(engine)` for its lifetime with its identity, preset, provider routes, default model, permission policy, idle timeout, and an `open(request)` operation that opens or resumes one Session's conversation. The service registers the routes on `ctx.llm` and answers each model step of a bound Session:
+
+- One conversation per Session, opened on the first step and reused until the Session's Agent leaves, the idle timeout releases it, or its process ends. A later step reopens the recorded conversation with `request.resume`.
+- The turn input is the text of the Session's user messages after the last message the engine accepted; harness-added context, such as runtime snapshots and notices, is not sent. File references are sent as their handle text.
+- Engine text and reasoning stream into the assistant message; each engine tool call adds a start line and a result line to a reasoning block.
+- Engine routes never retry a failed request, because a retry would resend input the engine may already have acted on.
+- An auxiliary request, such as a Session title, goes to the engine's `auxiliaryRoute`, or fails with `HARNESS_AUXILIARY_UNAVAILABLE`.
+- A permission request uses the mode configured for the Session's permission preset: `allow`, `reject`, or `ask`, which asks the user through `ctx.approval` and denies when no answerer is composed.
+
+### Failure and recovery
+
+Every failure carries one code from `HARNESS_ERROR_CODES` in [`src/error.ts`](src/error.ts), which documents each condition. Startup and sign-in failures end the turn with `HARNESS_ENGINE_START_FAILED` or `HARNESS_ENGINE_AUTH_REQUIRED`; an engine that cannot resume the recorded conversation ends it with `HARNESS_ENGINE_SESSION_LOST` instead of starting a new conversation silently.
+
+-----
+
+<a id="understand-the-implementation"></a>
+## Understand the implementation
+
+<details>
+<summary>Implementation internals — click to expand</summary>
+
+### Source map
+
+| File | Role |
+|---|---|
+| [`src/index.ts`](src/index.ts) | `HarnessService`: engine registry, binding guard, model-selection refusal, engine roster |
+| [`src/client/index.ts`](src/client/index.ts) | Client plugin: engine row, engine pane, and session header |
+| [`src/engine.ts`](src/engine.ts) | Engine route adapter, per-Session conversation pool, turn input, chunk assembly, permission bridge |
+| [`src/records.ts`](src/records.ts) | Plugin records and the `modelSelectionLock` and `harnessEngineSessions` projections |
+| [`src/error.ts`](src/error.ts) | Failure codes |
+| [`src/types.ts`](src/types.ts) | Engine registration and record types |
+
+### Records and projections
+
+`plugin:harness/bound` records the binding once; a fork inherits it with the copied prefix. `plugin:harness/engine-session` records each conversation an engine opened, and `plugin:harness/delivered` records the last message a conversation accepted, so a step after a failed turn sends only input the engine never received. `modelSelectionLock` is published to clients without entering Session summaries; `harnessEngineSessions` stays on the Host and marks conversations recorded inside a fork-inherited prefix.
+
+### Guard and alignment
+
+The guard is a Host `agent/pre-step` listener that runs outermost and checks the final decision; a step that sends no request is not checked. The client plugin reads the `harnessEngines` projection, renders the engine row and the session header, and records the chosen engine's default model. The Session preset stays the mode.
+
+</details>
+
+-----
+
+<a id="further-exploration"></a>
+## Further Exploration
+
+- [ACP engine](../harness-engine-acp/README.md) — Antigravity and Grok Build conversations over ACP.
+- [Claude Code engine](../harness-engine-claude/README.md) — persistent `claude -p` stream-json conversations.
+- [Codex engine](../harness-engine-codex/README.md) — persistent `codex app-server` threads.
+- [Harness bundle](../harness-bundle/README.md) — the profile layer with engines and presets.
+- [Agent preset registry](../../preset/agent-preset-registry/README.md) — presets and their first-turn lock.
+- [Session Controller](../../api/session-controller/README.md) — `session.selectModel` and its refusal event.
+- [User approval](../../interaction/user-approval/README.md) — the `ask` permission path.
+- [Harness binding Agent Note](../../../.agents/notes/implemented/architecture/2026-12-09-per-session-harness-binding.md) — why engines answer model routes.
+
+-----
+
+<a id="model-experience"></a>
+## Model Experience
+
+### Native Session binding
+
+#### What the model sees
+
+Nothing new: the binding and the lock add no model-visible text, and a refused step sends no request.
+
+#### Token effect
+
+The binding sends no model request, so it adds no tokens.
+
+#### KV Cache effect
+
+The lock keeps one model per Session, so no model switch abandons the provider's cached prefix and no model-switch notice is appended.
+
+### Engine turn input
+
+#### What the model sees
+
+The engine model receives the text of the Session's new user messages, verbatim and in order, plus the handle text of attached files; it receives no harness `system` prompt, tool schemas, runtime context, or earlier history, which the engine conversation already holds.
+
+#### Token effect
+
+The engine pays for its own context and tools; the harness adds no tokens to the engine request.
+
+#### KV Cache effect
+
+The engine conversation persists across turns, so each turn extends the engine's own context and can reuse the engine's cache. Releasing an idle conversation restarts the engine process, which resumes the stored conversation; whether its provider cache survives depends on the engine.
+
+## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **Forks of engine Sessions do not continue** — a fork inherits its source's engine conversation and fails with `HARNESS_ENGINE_FORK_UNSUPPORTED` at its first step.
+- **Text and file references only** — engine routes declare text input, so the Web rejects image prompts for them; other content fails with `HARNESS_ENGINE_UNSUPPORTED_CONTENT`.
+- **Input during an engine turn waits** — steering reaches the engine as the next turn after the running turn ends.
+- **Engine tool calls appear as reasoning lines** — there is no structured tool card for engine calls.
+- **Harness compaction does not apply to engine Sessions** — the engine manages its own context; engine presets mount no compaction.
+- **A model chosen in a blank engine Session becomes the global default** — `session.selectModel` saves it; alignment moves later new Sessions to the matching harness or to `nativeDefault`.
+- **Conversations are process-local** — the pool belongs to one Host process; the engine's own store holds the conversation across restarts.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Working context for maintainers — click to expand</summary>
+
+- **Structured engine tool cards** — a client renderer over durable tool records.
+
+</details>

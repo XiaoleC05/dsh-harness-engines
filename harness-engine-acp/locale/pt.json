@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness de motor ACP",
+    "description": "Executa um agente ACP, como Antigravity ou Grok Build, como harness da sessão e mantém uma conversa do agente por sessão."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Claude Code engine",
+    "description": "Run Claude Code as a session harness, keeping one stream-json conversation per session."
+  }
+}

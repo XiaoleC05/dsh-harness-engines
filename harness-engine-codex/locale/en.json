@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex engine",
+    "description": "Run Codex as a session harness, keeping one app-server thread per session."
+  }
+}

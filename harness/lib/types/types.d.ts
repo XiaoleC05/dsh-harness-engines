@@ -1,0 +1,229 @@
+/**
+ * Engine registrations, Session bindings, and engine conversation records of the harness router.
+ * @module dsh-harness/types
+ */
+import type { Agent } from '@deepseek-ai/dsh-agent/types';
+import type { TokenUsage } from '@deepseek-ai/dsh-llm/types';
+/** The engine, preset, and model route a Session's model steps are bound to from its first model step on. */
+export interface HarnessBinding {
+    /** Engine identity: a registered engine's `id`, or `deepseek-harness` for the native Agent loop. */
+    readonly engine: string;
+    /** Agent preset the Session ran at binding; absent in a composition without a preset roster. */
+    readonly preset?: string;
+    /** Provider route of the bound model. */
+    readonly provider: string;
+    /** Provider-owned model id. */
+    readonly model: string;
+    /** Explicit reasoning effort; absent when the adapter default applies. */
+    readonly reasoningEffort?: string;
+}
+/** One external engine conversation that holds a Session's engine-side context. */
+export interface HarnessEngineSessionRecord {
+    /** Engine identity that owns the conversation. */
+    readonly engine: string;
+    /** Engine-issued conversation id the next turn resumes. */
+    readonly externalSessionId: string;
+    /** Absolute directory the conversation was opened in. */
+    readonly cwd: string;
+}
+/** The latest Session message whose content an external engine accepted. */
+export interface HarnessDeliveredRecord {
+    /** Engine identity that accepted the input. */
+    readonly engine: string;
+    /** Conversation that accepted the input. */
+    readonly externalSessionId: string;
+    /** Id of the last Session message delivered to that conversation. */
+    readonly throughMessageId: string;
+}
+/** Recovered external conversation of one engine for one Session. */
+export interface HarnessEngineSessionState {
+    /** Engine-issued conversation id. */
+    readonly externalSessionId: string;
+    /** Absolute directory the conversation was opened in. */
+    readonly cwd: string;
+    /** Id of the last Session message the conversation accepted, or null before the first delivery. */
+    readonly deliveredThrough: string | null;
+    /** Whether the record lies in a fork-inherited prefix, so the conversation belongs to the source Session. */
+    readonly inherited: boolean;
+}
+/** How an engine answers one operation that needs permission. */
+export type HarnessPermissionMode = 'allow' | 'ask' | 'reject';
+/**
+ * How an engine answers operations that need permission. The Session's current
+ * permission preset selects the mode; `ask` routes the request to the human
+ * through `ctx.approval`, whose session policy still applies.
+ */
+export interface HarnessPermissionPolicy {
+    /** Mode by permission preset name, such as `workspace-write` or `danger-full-access`. */
+    readonly presets: Readonly<Record<string, HarnessPermissionMode>>;
+    /** Mode for a preset absent from `presets`, and for a composition without permission presets. */
+    readonly fallback: HarnessPermissionMode;
+}
+/** One model an engine route lists in the model catalog. */
+export interface HarnessEngineModel {
+    /** Engine model id passed to the engine. */
+    readonly id: string;
+    /** Display name. */
+    readonly name: string;
+    /** Combined request and response context in tokens, when known. */
+    readonly contextWindow?: number;
+    /** Selectable reasoning efforts from least to greatest, passed to the engine unchanged. */
+    readonly efforts?: readonly string[];
+    /** Effort used when a Session selects none; must be one of `efforts`. */
+    readonly defaultEffort?: string;
+}
+/** One provider route an engine answers. */
+export interface HarnessEngineRoute {
+    /** Provider group name in model selectors. */
+    readonly displayName: string;
+    /** Models the route lists; the route accepts no other model id. */
+    readonly models: readonly HarnessEngineModel[];
+    /** Literal environment entries for the engine process. */
+    readonly env: Readonly<Record<string, string>>;
+    /** Environment entries resolved from credential references at each process start, keyed by variable name. */
+    readonly credentialEnv: Readonly<Record<string, string>>;
+}
+/** One Session's request to open or resume its external engine conversation. */
+export interface HarnessEngineOpenRequest {
+    /** Live Agent whose Session the conversation serves. */
+    readonly agent: Agent;
+    /** Provider route the Session is bound to. */
+    readonly provider: string;
+    /** Engine model id from the Session's binding. */
+    readonly model: string;
+    /** Engine reasoning effort from the Session's binding, when one is chosen. */
+    readonly reasoningEffort?: string;
+    /** Absolute directory the conversation works in. */
+    readonly cwd: string;
+    /** Process environment entries: the route's `env` plus its resolved credentials. */
+    readonly env: Readonly<Record<string, string>>;
+    /** Conversation recorded for this Session; the engine resumes it or fails. Absent for a new conversation. */
+    readonly resume?: {
+        readonly externalSessionId: string;
+    };
+    /** Cancellation of the opening step. */
+    readonly signal: AbortSignal;
+}
+/** Status of one engine tool call as the engine reports it. */
+export type HarnessEngineToolStatus = 'pending' | 'in_progress' | 'completed' | 'failed';
+/** Streamed output of one engine turn. */
+export type HarnessEngineEvent = {
+    /** Visible answer text. */
+    readonly kind: 'text';
+    readonly text: string;
+} | {
+    /** Engine reasoning text. */
+    readonly kind: 'reasoning';
+    readonly text: string;
+} | {
+    /** One state of a tool call the engine runs itself. */
+    readonly kind: 'tool';
+    /** Engine-issued call id; later states of the same call repeat it. */
+    readonly callId: string;
+    /** Human-readable account of the call; empty when the engine sent none with this state. */
+    readonly title: string;
+    /** Engine tool category, such as `read` or `execute`. */
+    readonly toolKind?: string;
+    readonly status: HarnessEngineToolStatus;
+} | {
+    /** Token accounting of the turn. */
+    readonly kind: 'usage';
+    readonly usage: TokenUsage;
+};
+/** One operation an engine asks permission for. */
+export interface HarnessEnginePermissionRequest {
+    /** Engine tool or operation name. */
+    readonly toolName: string;
+    /** Human-readable account of the operation, shown in the approval prompt. */
+    readonly title: string;
+}
+/** The answer to one engine permission request. */
+export type HarnessEnginePermissionDecision = 'allow' | 'deny';
+/** One engine turn's input and the callbacks through which the engine reports it. */
+export interface HarnessEngineTurnRequest {
+    /** Text parts of the new Session input, in order. */
+    readonly text: readonly string[];
+    /** Model reasoning effort for the turn, when the Session chose one. */
+    readonly reasoningEffort?: string;
+    /** Turn cancellation; the engine stops the turn and resolves `cancelled`. */
+    readonly signal: AbortSignal;
+    /** Report that the engine accepted the input; the harness then records the delivery cursor. */
+    delivered(): void;
+    /**
+     * Report streamed output, in engine order.
+     * @param event - one output fragment or tool state.
+     */
+    emit(event: HarnessEngineEvent): void;
+    /**
+     * Apply the Session's permission policy to one engine operation.
+     * @param request - operation the engine asks to run.
+     * @returns the decision, after a human answered when the policy asks one.
+     */
+    decide(request: HarnessEnginePermissionRequest): Promise<HarnessEnginePermissionDecision>;
+}
+/** How one engine turn ended. */
+export type HarnessEngineTurnOutcome = {
+    readonly kind: 'completed';
+} | {
+    readonly kind: 'max-tokens';
+} | {
+    readonly kind: 'cancelled';
+} | {
+    readonly kind: 'failed';
+    /** Stable `HARNESS_*` failure code. */
+    readonly code: string;
+    /** Safe, actionable account of the failure. */
+    readonly message: string;
+};
+/** One external engine conversation holding a Session's engine-side context across turns. */
+export interface HarnessEngineConversation {
+    /** Engine-issued conversation id; the harness records it for resumption. */
+    readonly externalSessionId: string;
+    /** Settles when the conversation's process or connection ends; the next turn opens a new conversation. */
+    readonly closed: Promise<void>;
+    /**
+     * Run one engine turn.
+     * @param request - input, cancellation, and reporting callbacks.
+     * @returns the turn's terminal outcome; rejects only for a failure the outcome cannot express.
+     */
+    turn(request: HarnessEngineTurnRequest): Promise<HarnessEngineTurnOutcome>;
+    /**
+     * Stop the conversation and release its process. Idempotent.
+     * @returns after the process range is released.
+     */
+    close(): Promise<void>;
+}
+/** One external agent engine whose provider routes answer every model step of the Sessions bound to it. */
+export interface HarnessEngine {
+    /** Stable engine identity recorded in bindings and conversation records, such as `antigravity`. */
+    readonly id: string;
+    /** Display name used in lock and failure messages. */
+    readonly displayName: string;
+    /** Agent preset whose Sessions this engine serves. */
+    readonly preset: string;
+    /** Provider routes registered on `ctx.llm`, keyed by route name. */
+    readonly routes: Readonly<Record<string, HarnessEngineRoute>>;
+    /** Route and model a blank Session records when it switches to this engine's preset. */
+    readonly defaultModel: {
+        readonly provider: string;
+        readonly model: string;
+    };
+    /** Route answering auxiliary requests, such as Session titles, for this engine's Sessions; absent refuses them. */
+    readonly auxiliaryRoute?: {
+        readonly provider: string;
+        readonly model: string;
+    };
+    /** Answers to operations that need permission. */
+    readonly permission: HarnessPermissionPolicy;
+    /** Idle time in milliseconds after which a Session's conversation process is released; the next turn resumes it. */
+    readonly idleTimeoutMs: number;
+    /** Time in milliseconds after which an unanswered permission request is denied; absent waits until the turn ends. */
+    readonly approvalTimeoutMs?: number;
+    /**
+     * Open a Session's conversation, resuming `request.resume` when present.
+     * @param request - Session, bound model, directory, environment, and cancellation.
+     * @returns the live conversation.
+     */
+    open(request: HarnessEngineOpenRequest): Promise<HarnessEngineConversation>;
+}
+//# sourceMappingURL=types.d.ts.map

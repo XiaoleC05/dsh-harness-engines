@@ -1,0 +1,76 @@
+/**
+ * One Session's persistent ACP conversation: a long-lived agent process, one ACP session created or resumed when the
+ * conversation opens, and one `session/prompt` per engine turn.
+ * @module
+ */
+import { type SessionUpdate, type StopReason } from '@agentclientprotocol/sdk';
+import type { HarnessEngineConversation, HarnessEngineOpenRequest, HarnessEngineTurnOutcome, HarnessEngineTurnRequest } from 'dsh-harness';
+import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess';
+/** Resolved process, protocol, and teardown settings of one ACP engine. */
+export interface AcpConversationSpec {
+    /** Engine display name used in failure messages. */
+    readonly displayName: string;
+    /** Executable started for each conversation. */
+    readonly command: string;
+    /** Arguments before model arguments are inserted. */
+    readonly args: readonly string[];
+    /** Model and effort arguments inserted into `args`; `{model}` and `{effort}` are replaced. */
+    readonly modelArgs?: {
+        readonly insertAt: number;
+        readonly model: readonly string[];
+        readonly effort: readonly string[];
+    };
+    /** ACP session configuration options that receive the model and the effort. */
+    readonly configOptions?: {
+        readonly model?: string;
+        readonly effort?: string;
+    };
+    /** Authentication method used when the agent answers `auth_required`. */
+    readonly authenticate?: {
+        readonly methodId: string;
+    };
+    /** Resumption methods tried in order for a recorded conversation. */
+    readonly resume: readonly ('resume' | 'load')[];
+    /** Bound for each startup request, in milliseconds. */
+    readonly startTimeoutMs: number;
+    /** Wait for the agent to end a cancelled prompt before the process is closed, in milliseconds. */
+    readonly cancelGraceMs: number;
+    /** Grace after stdin EOF before the process range is terminated, in milliseconds. */
+    readonly disposeEofGraceMs: number;
+    /** Grace between termination tiers, in milliseconds. */
+    readonly disposeGraceMs: number;
+    /** Shared subprocess service spawn operation. */
+    readonly spawn: (spec: SubprocessSpawnSpec) => SubprocessHandle;
+    /** Host diagnostic sink. */
+    readonly warn: (message: string, error: unknown) => void;
+}
+/**
+ * Build the process argv: `args` with the model arguments inserted, placeholders replaced.
+ * @param spec - engine process settings.
+ * @param model - the Session's engine model id.
+ * @param effort - the Session's effort, when chosen; effort arguments are omitted otherwise.
+ * @returns the executable followed by its arguments.
+ */
+export declare function conversationArgv(spec: AcpConversationSpec, model: string, effort: string | undefined): string[];
+/**
+ * Map an ACP stop reason to the turn outcome.
+ * @param reason - stop reason of `session/prompt`.
+ * @param displayName - engine name for the failure message.
+ * @returns the terminal outcome; an unknown future reason is a failure, never a completion.
+ */
+export declare function stopOutcome(reason: StopReason, displayName: string): HarnessEngineTurnOutcome;
+/**
+ * Forward one session update of the active turn as an engine event.
+ * @param update - the ACP session update.
+ * @param request - the active turn.
+ */
+export declare function forwardUpdate(update: SessionUpdate, request: HarnessEngineTurnRequest): void;
+/**
+ * Open a Session's ACP conversation: start the agent process, initialize, create or resume the ACP session, and
+ * apply the model. A failure releases the process before rejecting.
+ * @param spec - engine process and protocol settings.
+ * @param request - Session, model, directory, environment, recorded conversation, and cancellation.
+ * @returns the live conversation.
+ */
+export declare function openAcpConversation(spec: AcpConversationSpec, request: HarnessEngineOpenRequest): Promise<HarnessEngineConversation>;
+//# sourceMappingURL=conversation.d.ts.map

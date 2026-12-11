@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ACP 引擎 Harness",
+    "description": "把 Antigravity、Grok Build 等 ACP Agent 作为会话 Harness 运行，每个会话保持一个 Agent 对话。"
+  }
+}

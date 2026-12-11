@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness-Bindung",
+    "description": "Bindet jede Sitzung nach ihrer ersten Nachricht an ein Harness und ein Modell und führt externe Agent-Engines als Sitzungs-Harness aus."
+  }
+}

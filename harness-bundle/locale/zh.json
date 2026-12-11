@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话 Harness",
+    "description": "为每个新会话选择 Harness 与模型，并在整个会话中保持不变；新增 Antigravity 与 Grok Build 两个 Harness。"
+  }
+}

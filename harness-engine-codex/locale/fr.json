@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Moteur Codex",
+    "description": "Exécute Codex comme harnais de session, avec un fil app-server par session."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ACP エンジン Harness",
+    "description": "Antigravity や Grok Build などの ACP エージェントをセッションの Harness として実行し、セッションごとに 1 つのエージェント会話を保持します。"
+  }
+}

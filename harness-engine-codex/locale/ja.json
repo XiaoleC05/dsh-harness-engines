@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex エンジン",
+    "description": "Codex をセッションハーネスとして実行し、セッションごとに 1 つの app-server スレッドを保ちます。"
+  }
+}

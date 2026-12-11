@@ -1,0 +1,29 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types",
+    "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
+  },
+  "include": [
+    "src/*.ts"
+  ],
+  "references": [
+    { "path": "../../../vendor/cordis" },
+    { "path": "../../../vendor/schemastery" },
+    { "path": "../../core/agent" },
+    { "path": "../../core/session" },
+    { "path": "../../core/session-store" },
+    { "path": "../../session/session-projection" },
+    { "path": "../../session/working-directory" },
+    { "path": "../../preset/agent-preset-registry" },
+    { "path": "../../api/session-controller/tsconfig.host.json" },
+    { "path": "../../credentials/credentials" },
+    { "path": "../../interaction/permission-presets" },
+    { "path": "../../interaction/user-approval" },
+    { "path": "../../llm/llm" },
+    { "path": "../../util/brand" },
+    { "path": "../../util/error" },
+    { "path": "../../util/timeout" }
+  ]
+}

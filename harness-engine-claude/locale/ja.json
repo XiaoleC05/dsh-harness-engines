@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Claude Code エンジン",
+    "description": "Claude Code をセッションハーネスとして実行し、セッションごとに 1 つの stream-json 会話を保ちます。"
+  }
+}

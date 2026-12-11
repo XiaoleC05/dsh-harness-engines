@@ -1,0 +1,34 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/harness-engine-claude/README.md
+/:
+  en: a275f7cc932c1b61
+  zh: 357c968cd51810cf
+/deepseek-ai-dsh-harness-engine-claude:
+  en: 976e1925e7950de7
+  zh: 903e89ee5622da32
+/deepseek-ai-dsh-harness-engine-claude/summary:
+  en: 69b26221051f2a30
+  zh: ae9dc928b83c23ea
+/deepseek-ai-dsh-harness-engine-claude/table-of-contents:
+  en: 35291ef202af40d0
+  zh: c3ec64b050efd986
+/deepseek-ai-dsh-harness-engine-claude/use-this-package:
+  en: 2e40f9afd475a61b
+  zh: 3e7bc6bd640135d4
+/deepseek-ai-dsh-harness-engine-claude/further-exploration:
+  en: 396f25fbb7a61bce
+  zh: fb97b8d162ff8a5e
+/deepseek-ai-dsh-harness-engine-claude/model-experience:
+  en: 6bc2681625bb63e3
+  zh: ea56e820597aaa1e
+/deepseek-ai-dsh-harness-engine-claude/model-experience/kv-cache-effect:
+  en: 537c48b4b2ebfc66
+  zh: d0312315744d8b38
+/deepseek-ai-dsh-harness-engine-claude/known-limitations-and-deferred-work:
+  en: 637b2efb63ada0dc
+  zh: 5b2ac7f756c2c21d
+/deepseek-ai-dsh-harness-engine-claude/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Claude Code 引擎",
+    "description": "把 Claude Code 作为会话 Harness 运行，每个会话保持一个 stream-json 对话。"
+  }
+}

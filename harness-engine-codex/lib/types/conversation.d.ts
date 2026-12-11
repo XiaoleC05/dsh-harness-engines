@@ -1,0 +1,36 @@
+/**
+ * One Session's Codex conversation: a long-lived `codex app-server --stdio` process.
+ * Each model step is one `turn/start` on a thread created with `thread/start` or reopened with `thread/resume`.
+ * @module
+ */
+import type { HarnessEngineConversation, HarnessEngineOpenRequest } from 'dsh-harness';
+import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess';
+/** Resolved process and teardown settings of one Codex engine. */
+export interface CodexConversationSpec {
+    /** Engine display name used in failure messages. */
+    readonly displayName: string;
+    /** Executable started for each conversation. */
+    readonly command: string;
+    /** Arguments of the executable, normally `app-server` and `--stdio`. */
+    readonly args: readonly string[];
+    /** Bound for startup, in milliseconds. */
+    readonly startTimeoutMs: number;
+    /** Wait for a cancelled turn to finish before the process is released, in milliseconds. */
+    readonly cancelGraceMs: number;
+    /** Grace after stdin EOF before the process range is terminated, in milliseconds. */
+    readonly disposeEofGraceMs: number;
+    /** Grace between termination tiers, in milliseconds. */
+    readonly disposeGraceMs: number;
+    /** Shared subprocess service spawn operation. */
+    readonly spawn: (spec: SubprocessSpawnSpec) => SubprocessHandle;
+    /** Host diagnostic sink. */
+    readonly warn: (message: string, error: unknown) => void;
+}
+/**
+ * Open a Codex app-server conversation. A failure releases the process before rejecting.
+ * @param spec - engine process settings.
+ * @param request - Session, model, directory, environment, recorded thread, and cancellation.
+ * @returns the live conversation.
+ */
+export declare function openCodexConversation(spec: CodexConversationSpec, request: HarnessEngineOpenRequest): Promise<HarnessEngineConversation>;
+//# sourceMappingURL=conversation.d.ts.map

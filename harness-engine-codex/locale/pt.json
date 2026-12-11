@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Motor Codex",
+    "description": "Executa o Codex como harness de sessão, com uma thread app-server por sessão."
+  }
+}

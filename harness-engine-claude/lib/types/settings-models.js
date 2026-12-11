@@ -1,0 +1,122 @@
+/**
+ * Claude Code model catalog read from a shared `settings.json`.
+ * CC Switch writes the active provider into `env`; this reader never starts the CLI.
+ * @module
+ */
+import { readFileSync } from 'node:fs';
+/** Context window used when `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is absent or not a positive integer. */
+export const CLAUDE_SETTINGS_CONTEXT_FALLBACK = 1_000_000;
+const MODEL_SLOTS = [
+    ['ANTHROPIC_MODEL', 'ANTHROPIC_MODEL_NAME'],
+    ['ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME'],
+    ['ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL_NAME'],
+    ['ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME'],
+    ['ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL_NAME'],
+];
+/**
+ * Read model rows from a parsed Claude Code settings document.
+ * Duplicate ids collapse to one row. The display name is the first matching `*_MODEL_NAME`.
+ * The default row is `ANTHROPIC_MODEL` when that id is present, otherwise the first row.
+ * @param value - parsed `settings.json`.
+ * @param contextFallback - context window used when `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is absent or invalid.
+ * @returns the models, or undefined when `env` lists no model id.
+ */
+export function claudeModelsFromSettings(value, contextFallback = CLAUDE_SETTINGS_CONTEXT_FALLBACK) {
+    if (typeof value !== 'object' || value === null)
+        return undefined;
+    const env = Reflect.get(value, 'env');
+    if (typeof env !== 'object' || env === null)
+        return undefined;
+    const contextWindow = positiveInteger(Reflect.get(env, 'CLAUDE_CODE_AUTO_COMPACT_WINDOW')) ?? contextFallback;
+    const rows = [];
+    for (const [idKey, nameKey] of MODEL_SLOTS) {
+        const id = text(Reflect.get(env, idKey));
+        if (id === undefined)
+            continue;
+        const name = text(Reflect.get(env, nameKey));
+        const existing = rows.find(row => row.id === id);
+        if (existing === undefined)
+            rows.push(name === undefined ? { id } : { id, name });
+        else if (existing.name === undefined && name !== undefined)
+            existing.name = name;
+    }
+    if (rows.length === 0)
+        return undefined;
+    const primary = text(Reflect.get(env, 'ANTHROPIC_MODEL'));
+    const defaultId = primary !== undefined && rows.some(row => row.id === primary) ? primary : rows[0].id;
+    return rows.map(row => ({
+        id: row.id,
+        name: row.name ?? row.id,
+        default: row.id === defaultId,
+        contextWindow,
+    }));
+}
+/**
+ * Read effort defaults from a parsed Claude Code settings document.
+ * `modelSettings` entries override the top-level `effortLevel` for that model id.
+ * @param value - parsed `settings.json`.
+ * @returns the effort defaults; both are absent when the document names none.
+ */
+export function claudeEffortFromSettings(value) {
+    if (typeof value !== 'object' || value === null)
+        return { byModel: {} };
+    const effortLevel = text(Reflect.get(value, 'effortLevel'));
+    const byModel = {};
+    const settings = Reflect.get(value, 'modelSettings');
+    if (typeof settings === 'object' && settings !== null) {
+        for (const [id, row] of Object.entries(settings)) {
+            if (typeof row !== 'object' || row === null)
+                continue;
+            const effort = text(Reflect.get(row, 'effortLevel'));
+            if (effort !== undefined)
+                byModel[id] = effort;
+        }
+    }
+    return { byModel, ...effortLevel === undefined ? {} : { effortLevel } };
+}
+/**
+ * Read model rows from a Claude Code `settings.json` file.
+ * @param file - absolute or relative path of `settings.json`.
+ * @param contextFallback - context window used when the compact-window field is absent or invalid.
+ * @returns the models, or undefined when the file is missing, unreadable, invalid, or has no model id.
+ */
+export function readClaudeSettingsFile(file, contextFallback = CLAUDE_SETTINGS_CONTEXT_FALLBACK) {
+    const document = readSettingsDocument(file);
+    return document === undefined ? undefined : claudeModelsFromSettings(document, contextFallback);
+}
+/**
+ * Read effort defaults from a Claude Code `settings.json` file.
+ * @param file - absolute or relative path of `settings.json`.
+ * @returns the effort defaults, or an empty result when the file is missing or invalid.
+ */
+export function readClaudeSettingsEffort(file) {
+    const document = readSettingsDocument(file);
+    return document === undefined ? { byModel: {} } : claudeEffortFromSettings(document);
+}
+function readSettingsDocument(file) {
+    try {
+        return JSON.parse(readFileSync(file, 'utf8'));
+    }
+    catch (error) {
+        // A missing file, a partial write, or invalid JSON keeps the configured models.
+        void error;
+        return undefined;
+    }
+}
+function text(value) {
+    if (typeof value !== 'string')
+        return undefined;
+    const trimmed = value.trim();
+    return trimmed.length === 0 ? undefined : trimmed;
+}
+function positiveInteger(value) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+        return value;
+    if (typeof value === 'string' && /^[1-9]\d*$/u.test(value)) {
+        const parsed = Number(value);
+        if (Number.isSafeInteger(parsed) && parsed > 0)
+            return parsed;
+    }
+    return undefined;
+}
+//# sourceMappingURL=settings-models.js.map

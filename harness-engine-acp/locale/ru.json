@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness движка ACP",
+    "description": "Запускает ACP-агента, например Antigravity или Grok Build, как harness сеанса и сохраняет один диалог агента на сеанс."
+  }
+}

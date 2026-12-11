@@ -1,0 +1,91 @@
+---
+description: "Codex 会话引擎：每个会话一个持久的 codex app-server --stdio 线程，并用 thread/resume 恢复。"
+kind: "package-reference"
+---
+
+# dsh-harness-engine-codex
+
+[English](README.md) | 中文
+
+## 概述
+
+挂载本行即可把 Codex 作为会话 Harness。本行启动 `codex app-server --stdio`，每个会话保持一个 JSON-RPC 线程。每个模型步骤是一次 `turn/start`。进程被释放之后，用 `thread/resume` 重新打开已记录的线程。命令与文件批准由 Harness 权限策略回答。
+
+## 目录
+
+- [使用本包](#use-this-package)
+- [进一步探索](#further-exploration)
+- [模型体验](#model-experience)
+- [已知限制与延期工作](#known-limitations-and-deferred-work)
+
+-----
+
+<a id="use-this-package"></a>
+## 使用本包
+
+本行需要 [`dsh-harness`](../harness/README.zh.md) 的 `ctx.harness` 和 `ctx.subprocess`。[`dsh-harness-bundle`](../harness-bundle/README.zh.md) 会插入一行 `codex`。profile 补丁可以把 `command` 指到绝对路径，并列出该 CLI 的模型：
+
+```yaml
+- id: harness-engine-codex
+  name: 'dsh-harness-engine-codex'
+  config:
+    engine: codex
+    displayName: Codex
+    preset: harness-codex
+    command: codex
+    configFile: config.toml
+    args: [app-server, '--stdio']
+    routes:
+      codex:
+        displayName: Codex
+        models:
+          - id: gpt-6.1-sol
+            name: GPT 6.1 Sol
+            default: true
+            contextWindow: 872000
+            efforts: [low, medium, high, xhigh]
+            defaultEffort: high
+```
+
+`configFile` 是 Codex 的 `config.toml`。每次读取目录时使用第一个表之前的顶层 `model`。设置了 `model_catalog_json` 时，该模型的 `supported_reasoning_levels` 是菜单提供的全部推理强度。`model_reasoning_effort` 在属于这些强度时作为默认强度，否则在目录默认值或路由默认值属于该列表时使用它。上下文窗口取路由、`model_context_window`，以及目录的 `context_window` 与 `max_context_window` 中最大的正整数。已知 id 保留该模型的显示名。文件缺失，或没有顶层 model 时，仍使用 `models`。加载本行不会启动 CLI。之后写入该文件，或写入它旁边的目录文件，会发出 `llm/models-updated`，作曲器重新加载目录。
+
+线程以 `approvalPolicy: on-request` 和 `sandbox: workspace-write` 启动，因此权限请求会到达 Harness。会话选择了推理强度时，`effort` 写在 `turn/start` 上。第一个会话之前先用 Codex CLI 登录。
+
+-----
+
+<a id="further-exploration"></a>
+## 进一步探索
+
+- [Harness 绑定](../harness/README.zh.md)——引擎注册、轮次输入与锁定。
+- [Harness bundle](../harness-bundle/README.zh.md)——插入本行的 profile 层。
+- [Codex 子代理](../../subagent/subagent-codex/README.zh.md)——一次性的 app-server 后端。
+
+-----
+
+<a id="model-experience"></a>
+## 模型体验
+
+间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入原样写成 `turn/start` 文本。
+
+#### KV Cache 效果
+
+app-server 进程在轮次之间保持运行，因此线程保留自己的上下文。空闲释放之后，`thread/resume` 继续已存储的线程。
+
+## 已知限制与延期工作
+
+<a id="known-limitations-and-deferred-work"></a>
+
+- **只有文本轮次** —— 图片不会转给 Codex。
+- **工具调用显示为推理行** —— 命令与文件条目不是结构化工具卡片。
+- **登录留在 CLI** —— 引擎不保存 Codex 凭据。
+- **每个会话一个进程** —— 并发会话各自启动自己的 app-server。
+
+<a id="dev-note"></a>
+### 开发备注
+
+<details>
+<summary>维护者的工作上下文——点击展开</summary>
+
+无。
+
+</details>
