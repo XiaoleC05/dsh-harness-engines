@@ -41,3 +41,12 @@ Codex 引擎只读取 profile 里 `configFile` 指向的现有 `config.toml`，�
 ## 本地依赖
 
 已提交的 `lib/index.js` 在运行时要解析 `@deepseek-ai/cordis` 等宿主包。本机各包下的 `node_modules` 是指向 DeepSeek Harness 安装目录的联接，已写入 `.gitignore`，不会进入 Git。换一台机器时，需要有一份能解析这些宿主包的安装，再把 profile 的 `name` 改成那份检出里的 `lib/index.js`。
+
+## 构建
+
+这些包是从 DeepSeek Harness 工作区的 `packages/<group>/<package>/` 抽出来的，tsconfig 的 `../../../tsconfig.base.json`、`../../core/agent` 和 `harness/tsdown.config.ts` 的 `../../client/tsdown.client.ts` 都按那个深度解析，而且打包器 `tsdown` 只从工作区里解析。所以仓库里不能就地构建。
+
+`npm run build` 走 `scripts/build.mjs`：它沿 `node_modules` 联接找到工作区，把包镜像到 `<工作区>/packages/.build/`（点目录不会被 `packages/*/*` 的 workspace glob 收走），用工作区自带的 `tsc` 与 `tsdown` 编译，把 `lib/` 复制回来，再删掉镜像。可用 `DSH_WORKSPACE` 指定工作区，或 `npm run build -- harness` 只构建一个包。
+
+宿主按绝对路径加载 `lib/index.js`，所以改完源码必须重新构建；`src` 与 `lib` 不同步时，跑起来的仍是旧产物。
+

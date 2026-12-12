@@ -4,7 +4,7 @@
  * @module
  */
 import { z } from 'zod';
-import { readHostRecord } from './host.js';
+import { readHostRecord } from "./host.js";
 /** Record of the binding a Session's first model step wrote. */
 export const BOUND_RECORD = 'plugin:harness/bound';
 /** Record of an external engine conversation opened for a Session. */

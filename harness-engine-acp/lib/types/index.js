@@ -2,7 +2,7 @@
  * Generic ACP engine for the harness: each Session bound to this engine's preset keeps one long-lived ACP agent
  * process and one ACP session, and every model step of the Session is one `session/prompt` turn. One plugin row
  * configures one engine, such as Antigravity (`agy acp`) or Grok Build (`grok agent stdio`).
- * @module @deepseek-ai/dsh-harness-engine-acp
+ * @module dsh-harness-engine-acp
  */
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';

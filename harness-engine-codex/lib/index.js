@@ -514,7 +514,7 @@ var CodexSession = class {
 * Codex engine for the harness. Each Session bound to this engine keeps one `codex app-server --stdio`
 * process. Model steps are `turn/start` requests on a thread, resumed with `thread/resume` after the
 * process is released.
-* @module @deepseek-ai/dsh-harness-engine-codex
+* @module dsh-harness-engine-codex
 */
 const name = "harness-engine-codex";
 const inject = ["harness", "subprocess"];
@@ -724,3 +724,5 @@ function catalogKey(routes) {
 }
 //#endregion
 export { Config, apply, inject, name };
+
+//# sourceMappingURL=index.js.map

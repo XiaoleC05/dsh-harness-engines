@@ -56,19 +56,10 @@ function stepFailure(code, message, cause) {
 * Credential values are read from `ctx.credentials` when that service is mounted.
 * @module
 */
-var __rewriteRelativeImportExtension = function(path, preserveJsx, extraExtensions, ignoreCase) {
-	if (typeof path === "string" && /^\.\.?\//.test(path)) {
-		if (extraExtensions) for (var extension in extraExtensions) {
-			var suffix = path.slice(-extension.length);
-			if (suffix === extension || ignoreCase && suffix.toLowerCase() === extension.toLowerCase()) {
-				var output = extraExtensions[extension];
-				return output === extension ? path : path.slice(0, -extension.length) + output;
-			}
-		}
-		return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
-			return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
-		});
-	}
+var __rewriteRelativeImportExtension = function(path, preserveJsx) {
+	if (typeof path === "string" && /^\.\.?\//.test(path)) return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
+		return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
+	});
 	return path;
 };
 const RECORD_SPECIFIERS = ["@deepseek-ai/dsh-session-store", "@deepseek-ai/dsh-session"];
@@ -878,7 +869,7 @@ function enginesProjection(read) {
 * later steps and Session model selections must keep that route. External agent engines register on
 * `ctx.harness`, which answers their provider routes by running one turn of the Session's engine conversation per
 * model step.
-* @module @deepseek-ai/dsh-harness
+* @module dsh-harness
 */
 /** Engine identity recorded for Sessions whose model steps run on the native Agent loop. */
 const NATIVE_ENGINE_ID = "deepseek-harness";
@@ -1068,3 +1059,5 @@ var HarnessService = class extends Service {
 };
 //#endregion
 export { HarnessEngineError, HarnessService, HarnessService as default };
+
+//# sourceMappingURL=index.js.map

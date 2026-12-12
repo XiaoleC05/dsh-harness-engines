@@ -1,5 +1,5 @@
 import { jsx as _jsx } from "react/jsx-runtime";
-import { routeSummary } from './route.js';
+import { routeSummary } from "./route.js";
 import css from './SessionRouteLabel.module.css';
 /**
  * Render the current engine, model, and reasoning effort beside the session title.

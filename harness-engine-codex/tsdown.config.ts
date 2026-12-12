@@ -10,4 +10,5 @@ export default defineConfig(({ env }) => env?.DSH_BUILD_FACE === 'client' ? [] :
   fixedExtension: false,
   dts: false,
   clean: false,
+  sourcemap: true,
 }])

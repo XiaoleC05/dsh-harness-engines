@@ -608,7 +608,7 @@ function positiveInteger(value) {
 * Claude Code engine for the harness. Each Session bound to this engine keeps one `claude -p` process
 * speaking stream-json. Claude Code does not provide an `acp` command; model steps are user messages on
 * that process, and a released process resumes with `--resume`.
-* @module @deepseek-ai/dsh-harness-engine-claude
+* @module dsh-harness-engine-claude
 */
 const name = "harness-engine-claude";
 const inject = ["harness", "subprocess"];
@@ -835,3 +835,5 @@ function catalogKey(routes) {
 }
 //#endregion
 export { Config, apply, inject, name };
+
+//# sourceMappingURL=index.js.map

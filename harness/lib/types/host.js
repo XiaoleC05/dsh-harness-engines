@@ -5,17 +5,8 @@
  * Credential values are read from `ctx.credentials` when that service is mounted.
  * @module
  */
-var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx, extraExtensions, ignoreCase) {
+var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx) {
     if (typeof path === "string" && /^\.\.?\//.test(path)) {
-        if (extraExtensions) {
-            for (var extension in extraExtensions) {
-                var suffix = path.slice(-extension.length);
-                if (suffix === extension || ignoreCase && suffix.toLowerCase() === extension.toLowerCase()) {
-                    var output = extraExtensions[extension];
-                    return output === extension ? path : path.slice(0, -extension.length) + output;
-                }
-            }
-        }
         return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function (m, tsx, d, ext, cm) {
             return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : (d + ext + "." + cm.toLowerCase() + "js");
         });
@@ -26,7 +17,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { credentialRef } from '@deepseek-ai/dsh-credentials';
-import { useHostLlmError } from './error.js';
+import { useHostLlmError } from "./error.js";
 const RECORD_SPECIFIERS = ['@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session'];
 let workspaceRecords;
 let installedRecords;

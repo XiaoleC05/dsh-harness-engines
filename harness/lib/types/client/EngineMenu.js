@@ -2,7 +2,7 @@ import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 /** Engine row and engine list inside the composer model menu. */
 import { useState } from 'react';
 import { IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
-import { ENGINE_PANE_KEY, activeEngine, pickEngine } from './route.js';
+import { ENGINE_PANE_KEY, activeEngine, pickEngine } from "./route.js";
 import css from './EngineMenu.module.css';
 /**
  * Show the current engine and open its list.

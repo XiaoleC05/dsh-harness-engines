@@ -4,9 +4,9 @@
  * @module
  */
 import { brandString } from '@deepseek-ai/dsh-brand';
-import { resolveCredentialValue } from './host.js';
+import { resolveCredentialValue } from "./host.js";
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
-import { stepFailure } from './error.js';
+import { stepFailure } from "./error.js";
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy');
 /** Chunks produced by engine callbacks, drained by the adapter stream in order. */

@@ -11,7 +11,7 @@ import { HarnessError } from "@deepseek-ai/dsh-error";
 */
 /**
 * Engine failure raised inside the ACP process. Defined here so the row does not import
-* `@deepseek-ai/dsh-harness` at runtime; installed hosts load that plugin by file path.
+* `dsh-harness` at runtime; installed hosts load that plugin by file path.
 */
 var AcpEngineError = class extends HarnessError {
 	/**
@@ -397,7 +397,7 @@ async function openAcpConversation(spec, request) {
 * Generic ACP engine for the harness: each Session bound to this engine's preset keeps one long-lived ACP agent
 * process and one ACP session, and every model step of the Session is one `session/prompt` turn. One plugin row
 * configures one engine, such as Antigravity (`agy acp`) or Grok Build (`grok agent stdio`).
-* @module @deepseek-ai/dsh-harness-engine-acp
+* @module dsh-harness-engine-acp
 */
 const name = "harness-engine-acp";
 const inject = ["harness", "subprocess"];

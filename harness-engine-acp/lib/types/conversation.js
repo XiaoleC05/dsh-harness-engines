@@ -8,7 +8,7 @@ import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION, 
 import { HarnessError } from '@deepseek-ai/dsh-error';
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
- * `@deepseek-ai/dsh-harness` at runtime; installed hosts load that plugin by file path.
+ * `dsh-harness` at runtime; installed hosts load that plugin by file path.
  */
 class AcpEngineError extends HarnessError {
     /**

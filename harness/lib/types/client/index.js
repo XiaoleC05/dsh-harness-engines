@@ -1,8 +1,8 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
-import { EnginePane, EngineRow } from './EngineMenu.js';
-import { SessionRouteLabel } from './SessionRouteLabel.js';
-import { de, en, es, fr, ja, NS, pt, ru, zh } from './locales.js';
-import { engineChoices, visibleProviderIds } from './route.js';
+import { EnginePane, EngineRow } from "./EngineMenu.js";
+import { SessionRouteLabel } from "./SessionRouteLabel.js";
+import { de, en, es, fr, ja, NS, pt, ru, zh } from "./locales.js";
+import { engineChoices, visibleProviderIds } from "./route.js";
 /** Client services required to mount the engine row and header. */
 export const inject = [
     'slots',

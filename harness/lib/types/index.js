@@ -3,16 +3,16 @@
  * later steps and Session model selections must keep that route. External agent engines register on
  * `ctx.harness`, which answers their provider routes by running one turn of the Session's engine conversation per
  * model step.
- * @module @deepseek-ai/dsh-harness
+ * @module dsh-harness
  */
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
-import { appendHostRecord, prepareHostRuntime } from './host.js';
-import { EngineRoute } from './engine.js';
-import { HarnessEngineError, stepFailure } from './error.js';
-import { BOUND_RECORD, bindingProjection, DELIVERED_RECORD, enginesProjection, ENGINE_SESSION_RECORD, engineSessionsProjection, } from './records.js';
-export { HarnessEngineError } from './error.js';
+import { appendHostRecord, prepareHostRuntime } from "./host.js";
+import { EngineRoute } from "./engine.js";
+import { HarnessEngineError, stepFailure } from "./error.js";
+import { BOUND_RECORD, bindingProjection, DELIVERED_RECORD, enginesProjection, ENGINE_SESSION_RECORD, engineSessionsProjection, } from "./records.js";
+export { HarnessEngineError } from "./error.js";
 /** Engine identity recorded for Sessions whose model steps run on the native Agent loop. */
 const NATIVE_ENGINE_ID = 'deepseek-harness';
 /** Display name of the native Agent loop in lock and mismatch messages. */

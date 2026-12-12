@@ -2,14 +2,14 @@
  * Claude Code engine for the harness. Each Session bound to this engine keeps one `claude -p` process
  * speaking stream-json. Claude Code does not provide an `acp` command; model steps are user messages on
  * that process, and a released process resumes with `--resume`.
- * @module @deepseek-ai/dsh-harness-engine-claude
+ * @module dsh-harness-engine-claude
  */
 import { watch } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
-import { openClaudeConversation } from './conversation.js';
-import { readClaudeSettingsEffort, readClaudeSettingsFile } from './settings-models.js';
+import { openClaudeConversation } from "./conversation.js";
+import { readClaudeSettingsEffort, readClaudeSettingsFile } from "./settings-models.js";
 export const name = 'harness-engine-claude';
 export const inject = ['harness', 'subprocess'];
 const STREAM_ARGS = [

@@ -2,14 +2,14 @@
  * Codex engine for the harness. Each Session bound to this engine keeps one `codex app-server --stdio`
  * process. Model steps are `turn/start` requests on a thread, resumed with `thread/resume` after the
  * process is released.
- * @module @deepseek-ai/dsh-harness-engine-codex
+ * @module dsh-harness-engine-codex
  */
 import { watch } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
-import { readCodexCatalogModel, readCodexConfigFile } from './config-model.js';
-import { openCodexConversation } from './conversation.js';
+import { readCodexCatalogModel, readCodexConfigFile } from "./config-model.js";
+import { openCodexConversation } from "./conversation.js";
 export const name = 'harness-engine-codex';
 export const inject = ['harness', 'subprocess'];
 const APP_SERVER_ARGS = ['app-server', '--stdio'];
