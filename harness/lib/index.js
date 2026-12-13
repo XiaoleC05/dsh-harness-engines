@@ -9,6 +9,7 @@ import { HarnessError } from "@deepseek-ai/dsh-error";
 import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import { createHash } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
+import { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { z as z$1 } from "zod";
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -237,6 +238,20 @@ const NO_RETRY = resolveRetryPolicy({
 	mode: "normal",
 	maxRetries: 0
 }, "harness engine route retryPolicy");
+/**
+* Trailing note of the rendered Session prompt: an engine runs its own toolset, so plugin tools
+* named by the preset are unavailable and the model must not pretend to call them.
+* @param displayName - engine name shown in the Session header.
+* @returns the adapter note.
+*/
+function engineNotice(displayName) {
+	return [
+		"## Execution environment",
+		"",
+		`This Session runs on the ${displayName} engine. The rules, stages, and acceptance standards above still govern your work and take precedence over your harness defaults.`,
+		"You can use only the tools this CLI provides. DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it."
+	].join("\n");
+}
 /** Chunks produced by engine callbacks, drained by the adapter stream in order. */
 var ChunkQueue = class {
 	items = [];
@@ -608,6 +623,26 @@ var EngineRoute = class {
 		}, this.engine.idleTimeoutMs);
 		entry.idle.unref();
 	}
+	/**
+	* Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
+	* native loop. Several engines keep their own system prompt: the rendered text is appended there.
+	* @param agent - Agent whose Session and preset the prompt describes.
+	* @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
+	*/
+	async instructionsOf(agent) {
+		const systemPrompt = this.ctx.get("systemPrompt");
+		if (systemPrompt === void 0) return void 0;
+		try {
+			const text = renderPrompt(await systemPrompt.assemble({
+				agent,
+				session: agent.session
+			})).trim();
+			return text.length === 0 ? void 0 : `${text}\n\n${engineNotice(this.engine.displayName)}`;
+		} catch (error) {
+			this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error);
+			return;
+		}
+	}
 	async conversationFor(agent, options, previous, signal) {
 		if (this.closing) throw stepFailure("HARNESS_ENGINE_UNAVAILABLE", `${this.engine.displayName} is unloading.`);
 		const existing = this.entries.get(agent.id);
@@ -620,6 +655,7 @@ var EngineRoute = class {
 		const route = this.route(options.provider);
 		const cwd = previous?.cwd ?? this.directoryOf(agent);
 		const env = await this.environment(route);
+		const instructions = await this.instructionsOf(agent);
 		signal.throwIfAborted();
 		const conversation = await this.engine.open({
 			agent,
@@ -628,6 +664,7 @@ var EngineRoute = class {
 			...options.reasoningEffort === void 0 ? {} : { reasoningEffort: options.reasoningEffort },
 			cwd,
 			env,
+			...instructions === void 0 ? {} : { instructions },
 			...previous === void 0 ? {} : { resume: { externalSessionId: previous.externalSessionId } },
 			signal
 		});

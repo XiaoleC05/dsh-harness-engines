@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { resolveCredentialValue } from './host.ts'
+import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock,
@@ -48,6 +49,21 @@ import type {
 
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY: ResolvedRetryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy')
+
+/**
+ * Trailing note of the rendered Session prompt: an engine runs its own toolset, so plugin tools
+ * named by the preset are unavailable and the model must not pretend to call them.
+ * @param displayName - engine name shown in the Session header.
+ * @returns the adapter note.
+ */
+function engineNotice(displayName: string): string {
+  return [
+    '## Execution environment',
+    '',
+    `This Session runs on the ${displayName} engine. The rules, stages, and acceptance standards above still govern your work and take precedence over your harness defaults.`,
+    'You can use only the tools this CLI provides. DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it.',
+  ].join('\n')
+}
 
 /** Binding and conversation records the harness service owns, passed to each engine route. */
 export interface EngineRecords {
@@ -432,6 +448,25 @@ export class EngineRoute {
     entry.idle.unref()
   }
 
+  /**
+   * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
+   * native loop. Several engines keep their own system prompt: the rendered text is appended there.
+   * @param agent - Agent whose Session and preset the prompt describes.
+   * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
+   */
+  private async instructionsOf(agent: Agent): Promise<string | undefined> {
+    const systemPrompt = this.ctx.get('systemPrompt')
+    if (systemPrompt === undefined) return undefined
+    try {
+      const text = renderPrompt(await systemPrompt.assemble({ agent, session: agent.session })).trim()
+      return text.length === 0 ? undefined : `${text}\n\n${engineNotice(this.engine.displayName)}`
+    } catch (error: unknown) {
+      // A malformed section must not take the engine conversation down with it.
+      this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error)
+      return undefined
+    }
+  }
+
   private async conversationFor(
     agent: Agent,
     options: GenerateOptions,
@@ -449,6 +484,7 @@ export class EngineRoute {
     const route = this.route(options.provider)
     const cwd = previous?.cwd ?? this.directoryOf(agent)
     const env = await this.environment(route)
+    const instructions = await this.instructionsOf(agent)
     signal.throwIfAborted()
     const conversation = await this.engine.open({
       agent,
@@ -457,6 +493,7 @@ export class EngineRoute {
       ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
       cwd,
       env,
+      ...instructions === undefined ? {} : { instructions },
       ...previous === undefined ? {} : { resume: { externalSessionId: previous.externalSessionId } },
       signal,
     })
@@ -481,8 +518,7 @@ export class EngineRoute {
   }
 
   /** Record an engine conversation id once the process has reported one. */
-  private rememberConversation(agent: Agent, externalSessionId: string, cwd: string): void {
-    if (externalSessionId.length === 0) return
+  private rememberConversation(agent: Agent, externalSessionId: string, cwd: string): void {    if (externalSessionId.length === 0) return
     const current = this.records.conversationOf(agent.session, this.engine.id)
     if (current?.externalSessionId === externalSessionId) return
     this.records.recordConversation(agent.session, {

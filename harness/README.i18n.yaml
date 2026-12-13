@@ -1,79 +1,79 @@
 # Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
-#   pnpm run verify-translation-pairing --write packages/experimental/harness/README.md
+#   pnpm run verify-translation-pairing --write ../../05_Code/dsh-harness-engines/harness/README.md
 /:
   en: 7c7ba245a2ad0b37
   zh: 7a8621117c8ace85
-/deepseek-ai-dsh-harness:
-  en: a73399fb86cde74b
-  zh: 0c232726e0c3c1b7
-/deepseek-ai-dsh-harness/summary:
-  en: 88001d89d5787640
-  zh: 42758c1050ad01b6
-/deepseek-ai-dsh-harness/table-of-contents:
+/dsh-harness:
+  en: ef46997f93b091bc
+  zh: a7e712bd5aaa9fc1
+/dsh-harness/summary:
+  en: 190008c97c6bb35c
+  zh: 531126a364836d6d
+/dsh-harness/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
-/deepseek-ai-dsh-harness/use-this-package:
-  en: 1d4de85e042f9c02
-  zh: 54e60477915bb2c1
-/deepseek-ai-dsh-harness/use-this-package/choosing-a-harness-and-a-model:
+/dsh-harness/use-this-package:
+  en: 07e2bc12db0a6954
+  zh: e30f5a8f2a9fff75
+/dsh-harness/use-this-package/choosing-a-harness-and-a-model:
   en: 6e78bc690e1c1a88
   zh: fa3304c546d19eed
-/deepseek-ai-dsh-harness/use-this-package/binding-and-the-lock:
+/dsh-harness/use-this-package/binding-and-the-lock:
   en: d39789809a6e9832
   zh: 24fabe86586499b9
-/deepseek-ai-dsh-harness/use-this-package/engines:
-  en: 051d9734c4288876
-  zh: ec3b63f93689128f
-/deepseek-ai-dsh-harness/use-this-package/failure-and-recovery:
+/dsh-harness/use-this-package/engines:
+  en: 88e23d23bc5f4d44
+  zh: a2db1534988f4d0a
+/dsh-harness/use-this-package/failure-and-recovery:
   en: 32099eaddb3bc1f8
   zh: a267878de92e9fe9
-/deepseek-ai-dsh-harness/understand-the-implementation:
+/dsh-harness/understand-the-implementation:
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
-/deepseek-ai-dsh-harness/understand-the-implementation/source-map:
+/dsh-harness/understand-the-implementation/source-map:
   en: 14c79d6143b1d786
   zh: 524c27d26cf0bc8e
-/deepseek-ai-dsh-harness/understand-the-implementation/records-and-projections:
+/dsh-harness/understand-the-implementation/records-and-projections:
   en: 03f886e211063ac6
   zh: eb1ab1b9adc4bda6
-/deepseek-ai-dsh-harness/understand-the-implementation/guard-and-alignment:
+/dsh-harness/understand-the-implementation/guard-and-alignment:
   en: 04157fc419fc897f
   zh: 047fc01bb03ebc73
-/deepseek-ai-dsh-harness/further-exploration:
-  en: f56c4a1abd6d267b
-  zh: 39d817e113e73316
-/deepseek-ai-dsh-harness/model-experience:
+/dsh-harness/further-exploration:
+  en: a80cdfb941dbd1b5
+  zh: 91ad5f07efa8eede
+/dsh-harness/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
-/deepseek-ai-dsh-harness/model-experience/native-session-binding:
+/dsh-harness/model-experience/native-session-binding:
   en: 8b74ae72f1aa13f6
   zh: 951dd6b5c7a9e8a9
-/deepseek-ai-dsh-harness/model-experience/native-session-binding/what-the-model-sees:
+/dsh-harness/model-experience/native-session-binding/what-the-model-sees:
   en: f7405e7e3f4162a7
   zh: fa38a28bb5040507
-/deepseek-ai-dsh-harness/model-experience/native-session-binding/token-effect:
+/dsh-harness/model-experience/native-session-binding/token-effect:
   en: 7573ad15b2bf3d28
   zh: 89bd615b1d36b8de
-/deepseek-ai-dsh-harness/model-experience/native-session-binding/kv-cache-effect:
+/dsh-harness/model-experience/native-session-binding/kv-cache-effect:
   en: fcdb97759a3c857e
   zh: f697eb4febf05ff0
-/deepseek-ai-dsh-harness/model-experience/engine-turn-input:
+/dsh-harness/model-experience/engine-turn-input:
   en: adc6c638af7b0d1e
   zh: c0f5476da372a584
-/deepseek-ai-dsh-harness/model-experience/engine-turn-input/what-the-model-sees:
-  en: 9f0e9fc047b2f8f9
-  zh: 404d691e10ccc229
-/deepseek-ai-dsh-harness/model-experience/engine-turn-input/token-effect:
-  en: 2f0ee729eaed2db6
-  zh: 81a62839b101f416
-/deepseek-ai-dsh-harness/model-experience/engine-turn-input/kv-cache-effect:
+/dsh-harness/model-experience/engine-turn-input/what-the-model-sees:
+  en: 717dee55617397af
+  zh: 4d772de5305dc934
+/dsh-harness/model-experience/engine-turn-input/token-effect:
+  en: 6259f83e93c3e8a4
+  zh: ea90648c0885836a
+/dsh-harness/model-experience/engine-turn-input/kv-cache-effect:
   en: 37b7cce78179c9cf
   zh: d7629271b177e867
-/deepseek-ai-dsh-harness/known-limitations-and-deferred-work:
-  en: a6c32bde634b0f32
-  zh: e0f9dd255a5da6f8
-/deepseek-ai-dsh-harness/known-limitations-and-deferred-work/dev-note:
+/dsh-harness/known-limitations-and-deferred-work:
+  en: 67e63e16cd31a315
+  zh: 26e764738888ad86
+/dsh-harness/known-limitations-and-deferred-work/dev-note:
   en: b30e03f463dadc7a
   zh: 5b26b404c2140314

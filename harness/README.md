@@ -139,11 +139,11 @@ The lock keeps one model per Session, so no model switch abandons the provider's
 
 #### What the model sees
 
-The engine model receives the text of the Session's new user messages, verbatim and in order, along with file handles and supported images. It receives no harness `system` prompt, tool schemas, runtime context, or earlier history, which the engine conversation already holds.
+The engine model receives the text of the Session's new user messages, verbatim and in order, along with file handles and supported images. Opening a conversation also sends the Session's rendered system prompt — the sections the native loop assembles, plus a note naming the plugin tools this engine does not mount — so the engine follows the Session's mode. An engine that accepts a system prompt appends this text; an engine that accepts none receives it ahead of the first turn. Tool schemas and runtime context stay with the engine conversation.
 
 #### Token effect
 
-The engine pays for its own context and tools; the harness adds no tokens to the engine request.
+The rendered prompt costs tokens once per conversation, not once per turn. The engine still pays for its own system prompt and tool definitions.
 
 #### KV Cache effect
 
@@ -155,6 +155,7 @@ The engine conversation persists across turns, so each turn extends the engine's
 
 - **Forks of engine Sessions do not continue** — a fork inherits its source's engine conversation and fails with `HARNESS_ENGINE_FORK_UNSUPPORTED` at its first step.
 - **Images need a declared model** — a model that lists `image` in `inputModalities` receives the Session's images in its turn; every other model receives text in their place. Other content fails with `HARNESS_ENGINE_UNSUPPORTED_CONTENT`.
+- **Plugin tools stay unmounted** — the prompt tells the engine model which plugin tools are missing, but the engine still runs its own toolset, so a plugin-only step is described rather than executed.
 - **Input during an engine turn waits** — steering reaches the engine as the next turn after the running turn ends.
 - **Engine tool calls appear as reasoning lines** — there is no structured tool card for engine calls.
 - **Harness compaction does not apply to engine Sessions** — the engine manages its own context; engine presets mount no compaction.

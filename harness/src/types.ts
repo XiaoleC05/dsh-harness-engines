@@ -118,6 +118,12 @@ export interface HarnessEngineOpenRequest {
   readonly cwd: string
   /** Process environment entries: the route's `env` plus its resolved credentials. */
   readonly env: Readonly<Record<string, string>>
+  /**
+   * Rendered system prompt of this Session, including an adapter note about the engine's own tools.
+   * Engines append it after their default system prompt; engines that accept no system prompt send
+   * it ahead of the first turn. Absent when the host assembles none.
+   */
+  readonly instructions?: string
   /** Conversation recorded for this Session; the engine resumes it or fails. Absent for a new conversation. */
   readonly resume?: { readonly externalSessionId: string }
   /** Cancellation of the opening step. */

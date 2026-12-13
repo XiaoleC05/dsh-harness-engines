@@ -264,6 +264,16 @@ describe('harness binding', () => {
 })
 
 describe('harness engines', () => {
+  it('hands the Session system prompt to a new engine conversation', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'brief-session', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'hello')
+    const instructions = log.opens[0]?.instructions ?? ''
+    expect(instructions).toContain('DeepSeek Harness')
+    expect(instructions).toContain('## Execution environment')
+    expect(instructions).toContain('Fake Engine')
+  })
+
   it('exposes only the current session’s child identifiers, names and states', async () => {
     const { ctx, log } = await harness()
     const agent = await agentOn(ctx, 'active-session', 'harness-fake', 'fake', 'm1')

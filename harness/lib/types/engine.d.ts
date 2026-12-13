@@ -63,6 +63,13 @@ export declare class EngineRoute {
     close(): Promise<void>;
     private drop;
     private scheduleIdle;
+    /**
+     * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
+     * native loop. Several engines keep their own system prompt: the rendered text is appended there.
+     * @param agent - Agent whose Session and preset the prompt describes.
+     * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
+     */
+    private instructionsOf;
     private conversationFor;
     /** Record an engine conversation id once the process has reported one. */
     private rememberConversation;
