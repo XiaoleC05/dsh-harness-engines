@@ -7,212 +7,1101 @@ import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 import { JsonRpcLineTransport, JsonRpcResponseError } from "@deepseek-ai/dsh-sdk-protocol";
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/error.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+function getLineColFromPtr(string, ptr) {
+	let lines = string.slice(0, ptr).split(/\r?\n/);
+	return [lines.length, lines.pop().length + 1];
+}
+function makeCodeBlock(string, line, column) {
+	let lines = string.split(/\r?\n/);
+	let codeblock = "";
+	let numberLen = (Math.log10(line + 1) | 0) + 1;
+	for (let i = line - 1; i <= line + 1; i++) {
+		let l = lines[i - 1];
+		if (!l) continue;
+		codeblock += i.toString().padEnd(numberLen, " ");
+		codeblock += ":  ";
+		codeblock += l;
+		codeblock += "\n";
+		if (i === line) {
+			codeblock += " ".repeat(numberLen + column + 2);
+			codeblock += "^\n";
+		}
+	}
+	return codeblock;
+}
+var TomlError = class TomlError extends Error {
+	line;
+	column;
+	codeblock;
+	constructor(message, options) {
+		const [line, column] = getLineColFromPtr(options.toml, options.ptr);
+		const codeblock = makeCodeBlock(options.toml, line, column);
+		super(`Invalid TOML document: ${message}\n\n${codeblock}`, options);
+		this.line = line;
+		this.column = column;
+		this.codeblock = codeblock;
+	}
+	/** @internal */
+	static x(message, ctx, ptr) {
+		throw new TomlError(message, {
+			toml: ctx.s,
+			ptr: ptr ?? ctx.p
+		});
+	}
+};
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/primitive.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+/** @internal */
+function parseString(ctx) {
+	let startPtr = ctx.p;
+	let c = ctx.s.charCodeAt(ctx.p++);
+	let first = c;
+	let isLiteral = c === 39;
+	let isMultiline = c === ctx.s.charCodeAt(ctx.p) && c === ctx.s.charCodeAt(ctx.p + 1);
+	if (isMultiline) {
+		if ((c = ctx.s.charCodeAt(ctx.p += 2)) === 10) ctx.p++;
+		else if (c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10) ctx.p += 2;
+	}
+	let parsed = "";
+	let sliceStart = ctx.p;
+	let state = 0;
+	for (; ctx.p < ctx.s.length; ctx.p++) {
+		c = ctx.s.charCodeAt(ctx.p);
+		if (isMultiline && (c === 10 || c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10)) state = state && 3;
+		else if (c < 32 && c !== 9 || c === 127) TomlError.x("control characters are not allowed in strings", ctx);
+		else if ((!state || state === 3) && c === first && (!isMultiline || ctx.s.charCodeAt(ctx.p + 1) === first && ctx.s.charCodeAt(ctx.p + 2) === first)) {
+			if (isMultiline) {
+				if (ctx.s.charCodeAt(ctx.p + 3) === first) ctx.p++;
+				if (ctx.s.charCodeAt(ctx.p + 3) === first) ctx.p++;
+			}
+			if (!state) {
+				let s = ctx.s.slice(sliceStart, ctx.p);
+				parsed = parsed ? parsed + s : s;
+			}
+			ctx.p += isMultiline ? 3 : 1;
+			return parsed;
+		} else if (!state) {
+			if (!isLiteral && c === 92) {
+				parsed += ctx.s.slice(sliceStart, sliceStart = ctx.p);
+				state = 1;
+			}
+		} else if (state === 1) if (c === 120 || c === 117 || c === 85) {
+			let errPtr = ctx.p++ - 1;
+			let value = 0;
+			let len = c === 120 ? 2 : c === 117 ? 4 : 8;
+			for (let j = 0; j < len; j++, ctx.p++) {
+				let hex = ctx.s.charCodeAt(ctx.p);
+				let digit = hex >= 48 && hex <= 57 ? hex - 48 : hex >= 65 && hex <= 70 ? hex - 65 + 10 : hex >= 97 && hex <= 102 ? hex - 97 + 10 : -1;
+				if (digit < 0) TomlError.x("invalid non-hex character in unicode escape", ctx);
+				value = value << 4 | digit;
+			}
+			if (value < 0 || value > 1114111 || value >= 55296 && value <= 57343) TomlError.x("invalid unicode escape", ctx, errPtr);
+			parsed += String.fromCodePoint(value);
+			sliceStart = ctx.p--;
+			state = 0;
+		} else if (isMultiline && (c === 32 || c === 9)) state = 2;
+		else {
+			if (c === 98) parsed += "\b";
+			else if (c === 116) parsed += "	";
+			else if (c === 110) parsed += "\n";
+			else if (c === 102) parsed += "\f";
+			else if (c === 114) parsed += "\r";
+			else if (c === 101) parsed += "\x1B";
+			else if (c === 34) parsed += "\"";
+			else if (c === 92) parsed += "\\";
+			else TomlError.x("unrecognised escape sequence", ctx);
+			sliceStart = ctx.p + 1;
+			state = 0;
+		}
+		else if (c !== 32 && c !== 9) {
+			if (state === 2) TomlError.x("invalid escape: only line-ending whitespace may be escaped", ctx, sliceStart);
+			state = !isLiteral && c === 92 ? 1 : 0;
+			sliceStart = ctx.p;
+		}
+	}
+	TomlError.x("unfinished string", ctx, startPtr);
+}
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/date.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+let DATE_TIME_RE = /^(\d{4}-\d{2}-\d{2})?[Tt ]?(?:(\d{2}):\d{2}(?::\d{2}(?:\.\d+)?)?)?(Z|z|[-+]\d{2}:\d{2})?$/i;
+var TomlDate = class TomlDate extends Date {
+	#hasDate = false;
+	#hasTime = false;
+	#offset = null;
+	constructor(date, fasttype, unsafeDelim) {
+		let hasDate = true;
+		let hasTime = true;
+		let offset = "Z";
+		let c;
+		if (typeof date === "string") if (fasttype) prep: {
+			if (fasttype < 3) {
+				if (+date.slice(11, 13) > 23) {
+					date = "";
+					break prep;
+				}
+				if (fasttype === 2) {
+					offset = null;
+					date += "Z";
+				} else if ((c = date.charCodeAt(date.length - 1)) !== 90 && c !== 122) offset = date.slice(date.length - 6);
+				if (unsafeDelim) date = date.slice(0, 10) + "T" + date.slice(11);
+			} else if (fasttype === 4) date = +date.slice(0, 2) > 23 ? "" : `0000-01-01T${date}Z`;
+			hasDate = fasttype !== 4;
+			hasTime = fasttype !== 3;
+		}
+		else {
+			let match = date.match(DATE_TIME_RE);
+			if (match) {
+				if (!match[1]) {
+					hasDate = false;
+					date = `0000-01-01T${date}`;
+				}
+				hasTime = !!match[2];
+				hasTime && date[10] === " " && (date = date.replace(" ", "T"));
+				if (match[2] && +match[2] > 23) date = "";
+				else {
+					offset = match[3] || null;
+					if (!offset && hasTime) date += "Z";
+				}
+			} else date = "";
+		}
+		super(date);
+		if (!isNaN(this.getTime())) {
+			this.#hasDate = hasDate;
+			this.#hasTime = hasTime;
+			this.#offset = offset;
+		}
+	}
+	isDateTime() {
+		return this.#hasDate && this.#hasTime;
+	}
+	isLocal() {
+		return !this.#hasDate || !this.#hasTime || !this.#offset;
+	}
+	isDate() {
+		return this.#hasDate && !this.#hasTime;
+	}
+	isTime() {
+		return this.#hasTime && !this.#hasDate;
+	}
+	isValid() {
+		return this.#hasDate || this.#hasTime;
+	}
+	toISOString() {
+		let iso = super.toISOString();
+		if (this.isDate()) return iso.slice(0, 10);
+		if (this.isTime()) return iso.slice(11, 23);
+		if (this.#offset === null) return iso.slice(0, -1);
+		if (this.#offset === "Z" || this.#offset === "z") return iso;
+		let offset = +this.#offset.slice(1, 3) * 60 + +this.#offset.slice(4, 6);
+		offset = this.#offset[0] === "-" ? offset : -offset;
+		return (/* @__PURE__ */ new Date(this.getTime() - offset * 6e4)).toISOString().slice(0, -1) + this.#offset;
+	}
+	static wrapAsOffsetDateTime(jsDate, offset = "Z") {
+		let date = new TomlDate(jsDate);
+		date.#offset = offset;
+		return date;
+	}
+	static wrapAsLocalDateTime(jsDate) {
+		let date = new TomlDate(jsDate);
+		date.#offset = null;
+		return date;
+	}
+	static wrapAsLocalDate(jsDate) {
+		let date = new TomlDate(jsDate);
+		date.#hasTime = false;
+		date.#offset = null;
+		return date;
+	}
+	static wrapAsLocalTime(jsDate) {
+		let date = new TomlDate(jsDate);
+		date.#hasDate = false;
+		date.#offset = null;
+		return date;
+	}
+};
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/extract.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+function isDigit(char, base = 10) {
+	return base === 16 ? char > 47 && char < 58 || char > 64 && char < 71 || char > 96 && char < 103 : char > 47 && char < 48 + base;
+}
+function isEndOfValue(char, delim) {
+	return char === 32 || char === 9 || char === 10 || char === 13 || delim && (char === delim || char === 44) || char === 35;
+}
+/** @internal */
+function extractValue(ctx, end) {
+	let errPtr = ctx.p;
+	let c = ctx.s.charCodeAt(ctx.p);
+	if (c === 91 || c === 123) {
+		ctx.d-- || TomlError.x("document contains excessively nested structures. aborting.", ctx);
+		let value = c === 91 ? parseArray(ctx) : parseInlineTable(ctx);
+		ctx.d++;
+		return value;
+	}
+	if (c === 34 || c === 39) return parseString(ctx);
+	if (c === 116) {
+		if (ctx.s.charCodeAt(++ctx.p) !== 114 || ctx.s.charCodeAt(++ctx.p) !== 117 || ctx.s.charCodeAt(++ctx.p) !== 101) TomlError.x("invalid value", ctx, errPtr);
+		return ctx.p++, true;
+	}
+	if (c === 102) {
+		if (ctx.s.charCodeAt(++ctx.p) !== 97 || ctx.s.charCodeAt(++ctx.p) !== 108 || ctx.s.charCodeAt(++ctx.p) !== 115 || ctx.s.charCodeAt(++ctx.p) !== 101) TomlError.x("invalid value", ctx, errPtr);
+		return ctx.p++, false;
+	}
+	if (c === 43 || c === 45) return parseNumber(ctx, ctx.p, ctx.s.charCodeAt(++ctx.p), 44 - c, end);
+	if (ctx.s.charCodeAt(ctx.p + 4) === 45 && ctx.s.charCodeAt(ctx.p + 7) === 45) return parseDate(ctx, c, end);
+	if (ctx.s.charCodeAt(ctx.p + 2) === 58) return parseTime(ctx, c, end);
+	return parseNumber(ctx, ctx.p, c, 0, end);
+}
+function parseNumber(ctx, startPtr, startChr, sign, endChr) {
+	let c = startChr;
+	let state = 0;
+	let hasUnderscores = false;
+	if (c === 105) {
+		if (ctx.s.charCodeAt(++ctx.p) !== 110 || ctx.s.charCodeAt(++ctx.p) !== 102) TomlError.x("invalid value", ctx, startPtr);
+		return ctx.p++, (sign || 1) / 0;
+	}
+	if (c === 110) {
+		if (ctx.s.charCodeAt(++ctx.p) !== 97 || ctx.s.charCodeAt(++ctx.p) !== 110) TomlError.x("invalid value", ctx, startPtr);
+		return ctx.p++, NaN;
+	}
+	if (c === 48) {
+		if (++ctx.p >= ctx.s.length || isEndOfValue(c = ctx.s.charCodeAt(ctx.p), endChr)) return ctx.bi === true ? 0n : 0;
+		if (!sign) {
+			if (c === 120) return parseIntegerBaseN(ctx, startPtr, 16, endChr);
+			else if (c === 98) return parseIntegerBaseN(ctx, startPtr, 2, endChr);
+			else if (c === 111) return parseIntegerBaseN(ctx, startPtr, 8, endChr);
+		}
+		if (c === 46) state = 2;
+		else if (c === 101 || c === 69) state = 4;
+		else TomlError.x("illegal leading zero", ctx, startPtr);
+	} else if (!isDigit(c)) TomlError.x("invalid value", ctx, startPtr);
+	while (++ctx.p < ctx.s.length && (c = ctx.s.charCodeAt(ctx.p), !isEndOfValue(c, endChr))) {
+		if (!state) state = 1;
+		if (c === 95) {
+			if (!(state & 1)) TomlError.x("illegal underscore", ctx);
+			state += 11;
+			hasUnderscores = true;
+		} else if (state === 1 && c === 46) state = 2;
+		else if ((state === 1 || state === 3) && (c === 101 || c === 69)) state = 4;
+		else if (state === 4 && (c === 43 || c === 45)) {} else if (!isDigit(c)) TomlError.x(`illegal character in numeric literal`, ctx);
+		else if (state > 9) state -= 11;
+		else if (!(state & 1)) state++;
+	}
+	if (!state) {
+		let val = (startChr - 48) * (sign || 1);
+		return ctx.bi === true ? BigInt(val) : val;
+	}
+	if (!(state & 1)) TomlError.x("unfinished numeric value", ctx, startPtr);
+	let str = ctx.s.slice(startPtr, ctx.p);
+	if (hasUnderscores) str = str.replaceAll("_", "");
+	return state > 1 ? parseFloat(str) : parseInteger(ctx, str, 10, startPtr);
+}
+function parseIntegerBaseN(ctx, startPtr, base, endChr) {
+	let c, underscore = 1;
+	while (++ctx.p < ctx.s.length && (c = ctx.s.charCodeAt(ctx.p), !isEndOfValue(c, endChr))) if (c === 95) {
+		if (underscore & 1) TomlError.x("illegal underscore", ctx);
+		underscore = 3;
+	} else if (!isDigit(c, base)) TomlError.x(`illegal character in numeric literal`, ctx);
+	else if (underscore & 1) underscore--;
+	if (underscore & 1) TomlError.x("unfinished numeric value", ctx);
+	let str = ctx.s.slice(startPtr + 2, ctx.p);
+	if (underscore) str = str.replaceAll("_", "");
+	return parseInteger(ctx, str, base, startPtr);
+}
+function parseInteger(ctx, str, base, startPtr) {
+	if (ctx.bi !== true) int: {
+		let val = parseInt(str, base);
+		if (!Number.isSafeInteger(val)) {
+			if (ctx.bi) break int;
+			TomlError.x("integer value cannot be represented losslessly", ctx, startPtr);
+		}
+		return val;
+	}
+	return base === 10 ? BigInt(str) : BigInt((base === 2 ? "0b" : base === 8 ? "0o" : "0x") + str);
+}
+function parseDate(ctx, c, endChr) {
+	let startPtr = ctx.p++, unsafeSeparator;
+	if (!isDigit(c) || !isDigit(ctx.s.charCodeAt(ctx.p++)) || !isDigit(ctx.s.charCodeAt(ctx.p++)) || !isDigit(ctx.s.charCodeAt(ctx.p++))) return parseNumber(ctx, ctx.p = startPtr, c, 0, endChr);
+	ctx.p += 5;
+	if (!isDigit(ctx.s.charCodeAt(ctx.p++))) TomlError.x("invalid date-time: date part is malformed", ctx, startPtr);
+	if (ctx.p >= ctx.s.length || ((c = ctx.s.charCodeAt(ctx.p)) !== 32 || (unsafeSeparator = true, !isDigit(ctx.s.charCodeAt(ctx.p + 1)))) && c !== 84 && c !== 116) return readDate(ctx, ctx.s.slice(startPtr, ctx.p), 3, false, startPtr);
+	if (ctx.s.charCodeAt(ctx.p += 3) !== 58) TomlError.x("invalid date-time: time part is malformed", ctx, startPtr);
+	if (ctx.s.charCodeAt(ctx.p += 3) === 58) ctx.p += 3;
+	if (ctx.s.charCodeAt(ctx.p) === 46) while (isDigit(ctx.s.charCodeAt(++ctx.p)));
+	if (c = ctx.s.charCodeAt(ctx.p)) {
+		if (c === 90 || c === 122) return readDate(ctx, ctx.s.slice(startPtr, ++ctx.p), 1, unsafeSeparator, startPtr, "[+00:00]");
+		if (c === 43 || c === 45) return readDate(ctx, ctx.s.slice(startPtr, ctx.p += 6), 1, unsafeSeparator, startPtr, !ctx.ld && "[" + ctx.s.slice(ctx.p - 6, ctx.p) + "]");
+	}
+	return readDate(ctx, ctx.s.slice(startPtr, ctx.p), 2, unsafeSeparator, startPtr);
+}
+function parseTime(ctx, c, endChr) {
+	let start = ctx.p;
+	if (!isDigit(c) || !isDigit(ctx.s.charCodeAt(++ctx.p))) return parseNumber(ctx, --ctx.p, c, 0, endChr);
+	if (ctx.s.charCodeAt(ctx.p += 4) === 58) ctx.p += 3;
+	if (ctx.s.charCodeAt(ctx.p) === 46) while (isDigit(ctx.s.charCodeAt(++ctx.p)));
+	return readDate(ctx, ctx.s.slice(start, ctx.p), 4, false, start);
+}
+function readDate(ctx, str, type, unsafeDelim, errPtr, temporalSuffix) {
+	if (ctx.ld) {
+		let date = new TomlDate(str, type, unsafeDelim);
+		if (!date.isValid()) TomlError.x("invalid date", ctx, errPtr);
+		return date;
+	}
+	try {
+		if (temporalSuffix) str += temporalSuffix;
+		switch (type) {
+			case 1: return Temporal.ZonedDateTime.from(str);
+			case 2: return Temporal.PlainDateTime.from(str);
+			case 3: return Temporal.PlainDate.from(str);
+			case 4: return Temporal.PlainTime.from(str);
+		}
+	} catch (e) {
+		TomlError.x(e instanceof Error ? e.message : "" + e, ctx, errPtr);
+	}
+}
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/util.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+/** @internal */
+function skipComment(ctx) {
+	for (; ctx.p < ctx.s.length; ctx.p++) {
+		let c = ctx.s.charCodeAt(ctx.p);
+		if (c === 10) break;
+		if (c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10) {
+			ctx.p++;
+			break;
+		}
+		if (c < 32 && c !== 9 || c === 127) TomlError.x("control characters are not allowed in comments", ctx);
+	}
+}
+/** @internal */
+function skipVoid(ctx, banNewLines, banComments) {
+	let c;
+	while (ctx.p < ctx.s.length) {
+		while (ctx.p < ctx.s.length && ((c = ctx.s.charCodeAt(ctx.p)) === 32 || c === 9 || !banNewLines && (c === 10 || c === 13 && ctx.s.charCodeAt(ctx.p + 1) === 10))) ctx.p++;
+		if (banComments || c !== 35) break;
+		skipComment(ctx);
+	}
+}
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/struct.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+/** @internal */
+function parseKey(ctx, end = 61) {
+	let startPtr;
+	let state = 0;
+	let parsed = [];
+	let sliceStart;
+	let c = ctx.s.charCodeAt(startPtr = ctx.p);
+	do
+		if (c === end) {
+			if (!state) TomlError.x("unexpected end of key", ctx);
+			if (state === 1) parsed.push(ctx.s.slice(sliceStart, ctx.p));
+			return ctx.p++, parsed;
+		} else if (c === 46) {
+			if (!state) TomlError.x("illegal empty bare key", ctx);
+			if (state === 1) parsed.push(ctx.s.slice(sliceStart, ctx.p));
+			state = 0;
+		} else if (!state && (c === 34 || c === 39)) {
+			if (c === ctx.s.charCodeAt(ctx.p + 1) && c === ctx.s.charCodeAt(ctx.p + 2)) TomlError.x("illegal quoted key: multiline strings are not allowed", ctx);
+			parsed.push(parseString(ctx));
+			state = 2;
+			ctx.p--;
+		} else if (c === 32 || c === 9) {
+			if (state === 1) {
+				parsed.push(ctx.s.slice(sliceStart, ctx.p));
+				state = 2;
+			}
+		} else if (state === 2 || c < 48 && c !== 45 || c > 57 && c < 65 || c > 90 && c < 97 && c !== 95 || c > 122) TomlError.x("illegal character in key", ctx);
+		else if (!state) {
+			state = 1;
+			sliceStart = ctx.p;
+		}
+	while (c = ctx.s.charCodeAt(++ctx.p));
+	TomlError.x("incomplete key-value: cannot find end of key", ctx, startPtr);
+}
+/** @internal */
+function parseInlineTable(ctx) {
+	let startPtr = ctx.p++;
+	let res = Object.create(null);
+	let seen = /* @__PURE__ */ new Set();
+	let c;
+	while (ctx.p < ctx.s.length) {
+		skipVoid(ctx);
+		if ((c = ctx.s.charCodeAt(ctx.p)) === 125) {
+			ctx.p++;
+			return res;
+		}
+		let k;
+		let t = res;
+		let hasOwn = false;
+		let errPtr = ctx.p;
+		let key = parseKey(ctx);
+		for (let i = 0; i < key.length; i++) {
+			if (i) t = hasOwn ? t[k] : t[k] = Object.create(null);
+			k = key[i];
+			if ((hasOwn = Object.hasOwn(t, k)) && (typeof t[k] !== "object" || seen.has(t[k]))) TomlError.x("trying to redefine an already defined value", ctx, errPtr);
+			let unsafe = k === "__proto__";
+			if (ctx.uk && (unsafe || k === "constructor")) {
+				t = ctx.uk !== 1 && TomlError.x("document contains an unsafe property", ctx, errPtr);
+				break;
+			}
+			if (!hasOwn && unsafe) Object.defineProperty(t, k, {
+				enumerable: true,
+				configurable: true,
+				writable: true
+			});
+		}
+		if (hasOwn) TomlError.x("trying to redefine an already defined value", ctx, errPtr);
+		skipVoid(ctx, true, true);
+		let value = extractValue(ctx, 125);
+		if (t && typeof (t[k] = value) === "object") seen.add(value);
+		skipVoid(ctx);
+		if ((c = ctx.s.charCodeAt(ctx.p++)) === 125) return res;
+		if (c !== 44) TomlError.x("expected comma or end of structure", ctx, ctx.p - 1);
+	}
+	TomlError.x("unfinished table", ctx, startPtr);
+}
+/** @internal */
+function parseArray(ctx) {
+	let startPtr = ctx.p++;
+	let res = [];
+	let c;
+	while (ctx.p < ctx.s.length) {
+		skipVoid(ctx);
+		if ((c = ctx.s.charCodeAt(ctx.p)) === 93) {
+			ctx.p++;
+			return res;
+		}
+		res.push(extractValue(ctx, 93));
+		skipVoid(ctx);
+		if ((c = ctx.s.charCodeAt(ctx.p++)) === 93) return res;
+		if (c !== 44) TomlError.x("expected comma or end of structure", ctx, ctx.p - 1);
+	}
+	TomlError.x("unfinished array", ctx, startPtr);
+}
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/parse.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+function peekTable(ctx, key, table, meta, type) {
+	let t = table;
+	let m = meta;
+	let k;
+	let hasOwn = false;
+	let state;
+	for (let i = 0; i < key.length; i++) {
+		if (i) {
+			t = hasOwn ? t[k] : t[k] = Object.create(null);
+			m = (state = m[k]).c;
+			if (type === 0 && (state.t === 1 || state.t === 2)) return null;
+			if (state.t === 2) {
+				let l = t.length - 1;
+				t = t[l];
+				m = m[l].c;
+			}
+		}
+		k = key[i];
+		if ((hasOwn = Object.hasOwn(t, k)) && m[k]?.t === 0 && m[k]?.d) return null;
+		if (!hasOwn) {
+			let unsafe = k === "__proto__";
+			if (ctx.uk && (unsafe || k === "constructor")) return false;
+			if (unsafe) {
+				Object.defineProperty(t, k, {
+					enumerable: true,
+					configurable: true,
+					writable: true
+				});
+				Object.defineProperty(m, k, {
+					enumerable: true,
+					configurable: true,
+					writable: true
+				});
+			}
+			m[k] = {
+				t: i < key.length - 1 && type === 2 ? 3 : type,
+				d: false,
+				i: 0,
+				c: Object.create(null)
+			};
+		}
+	}
+	state = m[k];
+	if (state.t !== type && !(type === 1 && state.t === 3)) return null;
+	if (type === 2) {
+		if (!state.d) {
+			state.d = true;
+			t[k] = [];
+		}
+		t[k].push(t = Object.create(null));
+		state.c[state.i++] = state = {
+			t: 1,
+			d: false,
+			i: 0,
+			c: Object.create(null)
+		};
+	}
+	if (state.d) return null;
+	state.d = true;
+	if (type === 1) t = hasOwn ? t[k] : t[k] = Object.create(null);
+	else if (type === 0 && hasOwn) return null;
+	return [
+		k,
+		t,
+		state.c
+	];
+}
+function validateTablePeek(ctx, peek, ptr) {
+	if (peek === null || ctx.uk === 2) TomlError.x(peek === null ? "trying to redefine an already defined table or value" : "document contains an unsafe property", ctx, ptr);
+}
+function parse(toml, options = {}) {
+	let ctx = {
+		s: toml,
+		p: 0,
+		d: options.maxDepth ?? 1e3,
+		bi: options.integersAsBigInt ?? false,
+		ld: options.useLegacyDate ?? true,
+		uk: options.unsafeKeyBehaviour === "throw" ? 2 : options.unsafeKeyBehaviour === "drop" ? 1 : 0
+	};
+	let res = Object.create(null);
+	let meta = Object.create(null);
+	let tmp;
+	let skipping = false;
+	let tbl = res;
+	let m = meta;
+	if (toml.charCodeAt(0) === 65279) ctx.p++;
+	skipVoid(ctx);
+	while (ctx.p < toml.length) {
+		if (toml.charCodeAt(ctx.p) === 91) {
+			let isTableArray = toml.charCodeAt(++ctx.p) === 91;
+			tmp = ctx.p += +isTableArray;
+			skipping = false;
+			let k = parseKey(ctx, 93);
+			if (isTableArray) {
+				if (toml.charCodeAt(ctx.p) !== 93) TomlError.x("expected end of table array declaration", ctx);
+				ctx.p++;
+			}
+			let p = peekTable(ctx, k, res, meta, isTableArray ? 2 : 1);
+			if (!p) {
+				validateTablePeek(ctx, p, tmp);
+				skipping = true;
+			} else {
+				m = p[2];
+				tbl = p[1];
+			}
+		} else {
+			tmp = ctx.p;
+			let p = peekTable(ctx, parseKey(ctx), tbl, m, 0);
+			if (!p && !skipping) validateTablePeek(ctx, p, tmp);
+			skipVoid(ctx, true, true);
+			let v = extractValue(ctx, void 0);
+			if (p && !skipping) p[1][p[0]] = v;
+		}
+		skipVoid(ctx, true);
+		if (ctx.p < toml.length && (tmp = toml.charCodeAt(ctx.p)) !== 10 && (tmp !== 13 || toml.charCodeAt(ctx.p + 1) !== 10)) TomlError.x("each key-value declaration must be followed by an end-of-line", ctx);
+		skipVoid(ctx);
+	}
+	return res;
+}
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+"".isWellFormed;
+//#endregion
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/index.js
+/*!
+* Copyright (c) Squirrel Chat et al., All rights reserved.
+* SPDX-License-Identifier: BSD-3-Clause
+*
+* Redistribution and use in source and binary forms, with or without
+* modification, are permitted provided that the following conditions are met:
+*
+* 1. Redistributions of source code must retain the above copyright notice, this
+*    list of conditions and the following disclaimer.
+* 2. Redistributions in binary form must reproduce the above copyright notice,
+*    this list of conditions and the following disclaimer in the
+*    documentation and/or other materials provided with the distribution.
+* 3. Neither the name of the copyright holder nor the names of its contributors
+*    may be used to endorse or promote products derived from this software without
+*    specific prior written permission.
+*
+* THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+* ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+* WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+* DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+* FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+* SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+* CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+* OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+* OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+*/
+//#endregion
 //#region lib/types/config-model.js
 /**
-* Codex model catalog read from a shared `config.toml`.
-* Only the top-level `model` field, before the first table, is a catalog id.
-* The reader never starts the CLI and does not return other fields.
+* Read only model metadata from Codex settings and model catalogs. Never retain
+* the raw TOML (provider credentials) or catalog prompts in the file cache.
 * @module
 */
-/** Most cached files kept; one process reads a handful of config and catalog paths. */
-const MAX_CACHED_FILES = 8;
-/**
-* File contents by absolute path. The catalog is read on every model query (selection, roster,
-* resolution), so each file is read and parsed once per change instead of once per query.
-*/
-const texts = /* @__PURE__ */ new Map();
-const documents = /* @__PURE__ */ new Map();
-/**
-* Forget the cached contents of one file, or of every file.
-* @param file - absolute path whose entry is dropped; omission drops all.
-*/
+const configs = /* @__PURE__ */ new Map();
+const catalogs = /* @__PURE__ */ new Map();
 function invalidateCodexConfig(file) {
-	if (file === void 0) {
-		texts.clear();
-		documents.clear();
-		return;
-	}
-	texts.delete(file);
-	documents.delete(file);
+	for (const cache of [configs, catalogs]) if (file === void 0) cache.clear();
+	else cache.delete(file);
 }
-/** Read one file, reusing the text while its modification time and size are unchanged. */
-function readText(file) {
+function readCached(file, cache, decode) {
 	try {
-		const stats = statSync(file);
-		const cached = texts.get(file);
-		if (cached !== void 0 && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.text;
-		const text = readFileSync(file, "utf8");
-		if (texts.size >= MAX_CACHED_FILES) {
-			const oldest = texts.keys().next();
-			if (oldest.done !== true) texts.delete(oldest.value);
+		const { mtimeMs, size } = statSync(file);
+		const cached = cache.get(file);
+		if (cached !== void 0 && cached.mtimeMs === mtimeMs && cached.size === size) return cached.value;
+		const value = decode(readFileSync(file, "utf8").replace(/^\uFEFF/u, ""));
+		if (cache.size >= 8) {
+			const oldest = cache.keys().next();
+			if (!oldest.done) cache.delete(oldest.value);
 		}
-		texts.set(file, {
-			mtimeMs: stats.mtimeMs,
-			size: stats.size,
-			text
-		});
-		return text;
-	} catch (error) {
-		texts.delete(file);
-		return;
-	}
-}
-/** Read and parse one JSON file, reusing the document while the file is unchanged. */
-function readDocument(file) {
-	try {
-		const stats = statSync(file);
-		const cached = documents.get(file);
-		if (cached !== void 0 && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value;
-		const value = JSON.parse(readFileSync(file, "utf8"));
-		if (documents.size >= MAX_CACHED_FILES) {
-			const oldest = documents.keys().next();
-			if (oldest.done !== true) documents.delete(oldest.value);
-		}
-		documents.set(file, {
-			mtimeMs: stats.mtimeMs,
-			size: stats.size,
+		cache.set(file, {
+			mtimeMs,
+			size,
 			value
 		});
 		return value;
-	} catch (error) {
-		documents.delete(file);
+	} catch {
+		cache.delete(file);
 		return;
 	}
 }
-/**
-* Read the top-level model from Codex config text.
-* Lines inside `[tables]` are ignored, so provider credentials there are not catalog fields.
-* @param text - `config.toml` text.
-* @returns the model, or undefined when no top-level `model` is set.
-*/
-function codexModelFromConfig(text) {
-	let id;
-	let contextWindow;
-	let effort;
-	let catalogFile;
-	for (const line of text.split(/\r?\n/u)) {
-		const trimmed = line.trim();
-		if (trimmed.startsWith("[")) break;
-		if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-		const eq = trimmed.indexOf("=");
-		if (eq <= 0) continue;
-		const key = trimmed.slice(0, eq).trim();
-		const raw = trimmed.slice(eq + 1).trim();
-		if (key === "model") id = scalar(raw);
-		else if (key === "model_context_window") contextWindow = positiveInteger(scalar(raw));
-		else if (key === "model_reasoning_effort") effort = scalar(raw);
-		else if (key === "model_catalog_json") catalogFile = scalar(raw);
-	}
-	if (id === void 0) return void 0;
-	return {
-		id,
-		...contextWindow === void 0 ? {} : { contextWindow },
-		...effort === void 0 ? {} : { effort },
-		...catalogFile === void 0 ? {} : { catalogFile }
-	};
-}
-/**
-* Read one model's advertised efforts from a CC Switch Codex catalog document.
-* @param value - parsed catalog JSON.
-* @param modelId - the top-level Codex model id.
-* @returns that model's efforts and context window, or undefined when neither is available.
-*/
-function codexCatalogModel(value, modelId) {
-	if (typeof value !== "object" || value === null) return void 0;
-	const models = Reflect.get(value, "models");
-	if (!Array.isArray(models)) return void 0;
-	const row = models.find((item) => {
-		if (typeof item !== "object" || item === null) return false;
-		return Reflect.get(item, "slug") === modelId || Reflect.get(item, "id") === modelId;
-	});
-	if (typeof row !== "object" || row === null) return void 0;
-	const levels = Reflect.get(row, "supported_reasoning_levels");
-	const efforts = [];
-	if (Array.isArray(levels)) for (const level of levels) {
-		if (typeof level !== "object" || level === null) continue;
-		const effort = text(Reflect.get(level, "effort"));
-		if (effort !== void 0 && !efforts.includes(effort)) efforts.push(effort);
-	}
-	const preferred = text(Reflect.get(row, "default_reasoning_level"));
-	const contextWindow = widest$1(positiveNumber(Reflect.get(row, "context_window")), positiveNumber(Reflect.get(row, "max_context_window")));
-	if (efforts.length === 0 && contextWindow === void 0) return void 0;
-	return {
-		efforts,
-		...preferred !== void 0 && efforts.includes(preferred) ? { defaultEffort: preferred } : {},
-		...contextWindow === void 0 ? {} : { contextWindow }
-	};
-}
-/**
-* Read one model's advertised efforts from a CC Switch catalog file.
-* @param file - absolute or relative path of the catalog JSON.
-* @param modelId - the top-level Codex model id.
-* @returns that model's efforts, or undefined when the file is missing, invalid, or has no matching row.
-*/
-function readCodexCatalogModel(file, modelId) {
-	const parsed = readDocument(file);
-	return parsed === void 0 ? void 0 : codexCatalogModel(parsed, modelId);
-}
-/**
-* Read the top-level model from a Codex `config.toml` file.
-* @param file - absolute or relative path of `config.toml`.
-* @returns the model, or undefined when the file is missing, unreadable, or has no top-level model.
-*/
-function readCodexConfigFile(file) {
-	const text = readText(file);
-	if (text === void 0) return void 0;
-	const found = codexModelFromConfig(text);
-	if (found?.catalogFile === void 0) return found;
-	const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile);
-	return {
-		...found,
-		catalogFile
-	};
-}
-function scalar(raw) {
-	if (raw.startsWith("'")) {
-		const end = raw.indexOf("'", 1);
-		if (end <= 1) return void 0;
-		return raw.slice(1, end);
-	}
-	if (raw.startsWith("\"")) {
-		let value = "";
-		for (let i = 1; i < raw.length; i += 1) {
-			const char = raw[i];
-			if (char === "\\") {
-				const next = raw[i + 1];
-				if (next === void 0) return void 0;
-				value += next;
-				i += 1;
-				continue;
-			}
-			if (char === "\"") return value.length === 0 ? void 0 : value;
-			value += char;
-		}
-		return;
-	}
-	const bare = raw.split(/\s+/u)[0] ?? "";
-	const cleaned = bare.startsWith("#") ? "" : bare;
-	return cleaned.length === 0 ? void 0 : cleaned;
-}
-function positiveInteger(value) {
-	if (value === void 0 || !/^[1-9](?:_?\d)*$/u.test(value)) return void 0;
-	const parsed = Number(value.replaceAll("_", ""));
-	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : void 0;
-}
-function positiveNumber(value) {
-	if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
-	return typeof value === "string" ? positiveInteger(value) : void 0;
+function record$1(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function text(value) {
 	if (typeof value !== "string") return void 0;
-	const trimmed = value.trim();
-	return trimmed.length === 0 ? void 0 : trimmed;
+	return value.trim() || void 0;
 }
-function widest$1(...values) {
-	let best;
-	for (const value of values) if (value !== void 0 && (best === void 0 || value > best)) best = value;
-	return best;
+function positiveNumber(value) {
+	const number = typeof value === "string" && /^[1-9](?:_?\d)*$/u.test(value) ? Number(value.replaceAll("_", "")) : value;
+	return typeof number === "number" && Number.isSafeInteger(number) && number > 0 ? number : void 0;
 }
+function configModel(settings) {
+	const id = text(settings.model);
+	if (id === void 0) return void 0;
+	const contextWindow = positiveNumber(settings.model_context_window);
+	const effort = text(settings.model_reasoning_effort);
+	return {
+		id,
+		...contextWindow === void 0 ? {} : { contextWindow },
+		...effort === void 0 ? {} : { effort }
+	};
+}
+function configModels(source) {
+	let settings;
+	try {
+		settings = parse(source);
+	} catch (error) {
+		const quoted = source.replace(/^([ \t]*model[ \t]*=[ \t]*)([a-zA-Z][\w./:-]*)(?=[ \t]*(?:#|$))/gmu, "$1\"$2\"");
+		if (source === quoted) throw error;
+		settings = parse(quoted);
+	}
+	const profiles = record$1(settings.profiles) ? settings.profiles : {};
+	const selected = text(settings.profile);
+	const active = selected === void 0 ? void 0 : profiles[selected];
+	const primary = configModel(record$1(active) ? {
+		...settings,
+		...active
+	} : settings);
+	const catalogFile = (record$1(active) ? text(active.model_catalog_json) : void 0) ?? text(settings.model_catalog_json);
+	const models = /* @__PURE__ */ new Map();
+	for (const candidate of [
+		primary,
+		configModel(settings),
+		...Object.values(profiles).filter(record$1).map(configModel)
+	]) if (candidate && !models.has(candidate.id)) models.set(candidate.id, candidate);
+	return {
+		models,
+		...primary && { primary },
+		...catalogFile && { catalogFile }
+	};
+}
+function readCodexModels(file) {
+	return readCached(file, configs, (source) => {
+		const found = configModels(source);
+		return found.catalogFile ? {
+			...found,
+			catalogFile: resolve(dirname(file), found.catalogFile)
+		} : found;
+	});
+}
+function catalogEntries(value) {
+	const models = record$1(value) ? value.models : value;
+	const entries = /* @__PURE__ */ new Map();
+	if (!Array.isArray(models)) return entries;
+	for (const row of models) {
+		if (!record$1(row)) continue;
+		const id = text(row.slug) ?? text(row.id);
+		if (id === void 0 || entries.has(id)) continue;
+		const name = text(row.display_name) ?? text(row.name);
+		const efforts = [];
+		if (Array.isArray(row.supported_reasoning_levels)) for (const level of row.supported_reasoning_levels) {
+			const effort = record$1(level) ? text(level.effort) : void 0;
+			if (effort && !efforts.includes(effort)) efforts.push(effort);
+		}
+		const preferred = text(row.default_reasoning_level);
+		const contextWindow = Math.max(positiveNumber(row.context_window) ?? 0, positiveNumber(row.max_context_window) ?? 0);
+		const inputModalities = Array.isArray(row.input_modalities) ? row.input_modalities.filter((input) => input === "text" || input === "image") : [];
+		entries.set(id, {
+			efforts,
+			hidden: row.visibility === "hide" || row.visibility === "hidden" || row.hidden === true,
+			...name && { name },
+			...preferred && efforts.includes(preferred) && { defaultEffort: preferred },
+			...contextWindow > 0 && { contextWindow },
+			...inputModalities.length > 0 && { inputModalities }
+		});
+	}
+	return entries;
+}
+function readCodexCatalog(file) {
+	return readCached(file, catalogs, (source) => catalogEntries(JSON.parse(source)));
+}
+//#endregion
+//#region lib/types/subagents.js
+const RECENT_LIMIT = 8;
+function record(value) {
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) return value;
+}
+function label(value) {
+	const name = typeof value === "string" ? value.trim() : "";
+	return /^[\p{L}\p{N}_.: -]{1,64}$/u.test(name) ? name : void 0;
+}
+function pathName(value) {
+	return typeof value === "string" ? label(value.split("/").at(-1)) : void 0;
+}
+function collabStatus(status) {
+	switch (status) {
+		case "pendingInit": return "starting";
+		case "running": return "running";
+		case "completed": return "completed";
+		case "errored": return "failed";
+		case "interrupted":
+		case "notFound":
+		case "shutdown": return "stopped";
+		default: return;
+	}
+}
+function finished(status) {
+	return status === "completed" || status === "stopped" || status === "failed";
+}
+function threadStatus(value) {
+	const status = record(value);
+	switch (status?.type) {
+		case "active": {
+			const flags = status.activeFlags;
+			return Array.isArray(flags) && (flags.includes("waitingOnApproval") || flags.includes("waitingOnUserInput")) ? "waiting" : "running";
+		}
+		case "systemError": return "failed";
+		case "notLoaded": return "stopped";
+		case "idle": return "completed";
+		default: return;
+	}
+}
+/** Multiple tool calls and thread events can report the same child. Key by its thread, never by a tool id. */
+var CodexSubagents = class {
+	agents = /* @__PURE__ */ new Map();
+	snapshot() {
+		const active = [];
+		const recent = [];
+		for (const agent of this.agents.values()) if (finished(agent.status)) recent.push(agent);
+		else active.push(agent);
+		return [...active, ...recent];
+	}
+	update(id, status, name = this.agents.get(id)?.name) {
+		const previous = this.agents.get(id);
+		if (previous?.status === status && previous.name === name) return;
+		if (finished(status)) this.agents.delete(id);
+		this.agents.set(id, {
+			id,
+			status,
+			...name && { name }
+		});
+		if (finished(status) && this.agents.size > RECENT_LIMIT) {
+			const recent = [...this.agents.values()].filter((agent) => finished(agent.status));
+			if (recent.length > RECENT_LIMIT) this.agents.delete(recent[0].id);
+		}
+	}
+	/** The parent tool's status describes the request. Child outcomes are in agentsStates. */
+	item(parent, value, late = false) {
+		const item = record(value);
+		if (item?.type === "subAgentActivity") {
+			const id = item.agentThreadId;
+			if (typeof id !== "string" || !id || id === parent) return;
+			if (late && (!this.agents.has(id) || item.kind !== "completed" && item.kind !== "interrupted")) return;
+			const name = pathName(item.agentPath);
+			switch (item.kind) {
+				case "started":
+				case "interacted":
+					this.update(id, "running", name);
+					break;
+				case "completed":
+					this.update(id, "completed", name);
+					break;
+				case "interrupted":
+					this.update(id, "stopped", name);
+					break;
+			}
+			return;
+		}
+		if (late || item?.type !== "collabAgentToolCall" || item.senderThreadId !== parent) return;
+		const states = record(item.agentsStates) ?? {};
+		for (const [id, state] of Object.entries(states)) {
+			const status = collabStatus(record(state)?.status);
+			if (id && id !== parent && status !== void 0) this.update(id, status);
+		}
+		if (item.status !== "completed" || !Array.isArray(item.receiverThreadIds)) return;
+		for (const id of item.receiverThreadIds) {
+			if (typeof id !== "string" || !id || id === parent) continue;
+			if (item.tool === "closeAgent" || item.tool === "interruptAgent") this.update(id, "stopped");
+			else if (!Object.hasOwn(states, id) && (item.tool === "spawnAgent" || item.tool === "resumeAgent" || item.tool === "sendInput" || item.tool === "followupTask")) this.update(id, "running");
+		}
+	}
+	/** Child notifications have their own turn ids and can arrive while the parent is idle. */
+	thread(parent, method, params) {
+		if (method === "thread/started") {
+			const thread = record(params.thread);
+			const id = thread?.id;
+			if (!thread || typeof id !== "string" || !id || id === parent) return;
+			const spawn = record(record(record(thread.source)?.subAgent)?.thread_spawn);
+			if ((thread.parentThreadId ?? spawn?.parent_thread_id) !== parent) return;
+			const previous = this.agents.get(id);
+			const name = pathName(spawn?.agent_path) ?? previous?.name ?? label(thread.agentNickname) ?? label(spawn?.agent_nickname) ?? label(thread.agentRole) ?? label(spawn?.agent_role);
+			const initial = threadStatus(thread.status);
+			this.update(id, initial === "completed" || !initial ? previous?.status ?? "starting" : initial, name);
+			return;
+		}
+		const id = params.threadId;
+		if (typeof id !== "string") return;
+		const agent = this.agents.get(id);
+		if (!agent) return;
+		if (method === "turn/started") this.update(id, "running");
+		if (method === "turn/completed") {
+			const status = record(params.turn)?.status;
+			if (status === "completed") this.update(id, "completed");
+			if (status === "failed") this.update(id, "failed");
+			if (status === "interrupted") this.update(id, "stopped");
+		}
+		if (method === "thread/closed" && !finished(agent.status)) this.update(id, "stopped");
+		if (method !== "thread/status/changed") return;
+		const status = threadStatus(params.status);
+		if (status === void 0 || finished(agent.status) && (status === "completed" || status === "stopped")) return;
+		this.update(id, status);
+	}
+};
 //#endregion
 //#region lib/types/conversation.js
 /**
@@ -241,6 +1130,25 @@ function detailOf(error) {
 	const detail = typeof error === "object" && error !== null ? Reflect.get(error, "message") : void 0;
 	const message = typeof detail === "string" ? detail : String(error);
 	return message.length <= 500 ? message : `${message.slice(0, 499)}…`;
+}
+function count(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** The latest model call gives the prompt size. Thread totals include prior prompts. */
+function lastUsage(value) {
+	if (typeof value !== "object" || value === null || !("last" in value)) return void 0;
+	const last = value.last;
+	if (typeof last !== "object" || last === null) return void 0;
+	const { inputTokens, outputTokens, cachedInputTokens = 0, cacheWriteInputTokens = 0, reasoningOutputTokens } = last;
+	if (!count(inputTokens) || !count(outputTokens) || !count(cachedInputTokens) || !count(cacheWriteInputTokens) || cachedInputTokens + cacheWriteInputTokens > inputTokens || !count(inputTokens + outputTokens)) return void 0;
+	return {
+		inputTokens: inputTokens - cachedInputTokens - cacheWriteInputTokens,
+		outputTokens,
+		cacheReadTokens: cachedInputTokens,
+		cacheWriteTokens: cacheWriteInputTokens,
+		totalTokens: inputTokens + outputTokens,
+		...count(reasoningOutputTokens) && reasoningOutputTokens <= outputTokens ? { reasoningTokens: reasoningOutputTokens } : {}
+	};
 }
 /** File extension of one image media type. */
 function imageExtension(mediaType) {
@@ -294,6 +1202,18 @@ async function openCodexConversation(spec, request) {
 	try {
 		return {
 			externalSessionId: await session.opened(request),
+			get childCount() {
+				return session.commands.size;
+			},
+			get subagents() {
+				return session.subagents.snapshot();
+			},
+			get contextUsed() {
+				return session.contextUsed;
+			},
+			get contextWindow() {
+				return session.contextWindow;
+			},
 			closed: session.closed,
 			close: () => session.close(),
 			turn: (turn) => session.turn(turn)
@@ -312,6 +1232,11 @@ var CodexSession = class {
 	spec;
 	child;
 	closed;
+	contextUsed;
+	contextWindow;
+	/** Only keep command ids. Completion may arrive while another turn is active. */
+	commands = /* @__PURE__ */ new Map();
+	subagents = new CodexSubagents();
 	transport;
 	threadId;
 	active;
@@ -489,6 +1414,7 @@ var CodexSession = class {
 				message: `${this.spec.displayName} failed the turn: ${detailOf(error)}`
 			};
 		} finally {
+			if (request.signal.aborted) this.clearTurnCommands(active);
 			this.active = void 0;
 			if (timer !== void 0) clearTimeout(timer);
 			request.signal.removeEventListener("abort", onAbort);
@@ -567,17 +1493,59 @@ var CodexSession = class {
 		};
 		throw new JsonRpcResponseError(-32601, `${this.spec.displayName} does not handle ${method}`);
 	}
+	clearTurnCommands(turn) {
+		for (const [id, owner] of this.commands) if (owner === turn.turnId) this.commands.delete(id);
+	}
 	onNotification(method, params) {
 		const turn = this.active;
-		if (turn === void 0 || params.threadId !== this.threadId) return;
+		if (this.threadId === void 0) return;
+		if (params.threadId !== this.threadId) {
+			if (method === "thread/started" || method === "thread/status/changed" || method === "thread/closed" || method === "turn/started" || method === "turn/completed") if (turn && turn.turnId === void 0) turn.early.push({
+				method,
+				params
+			});
+			else this.subagents.thread(this.threadId, method, params);
+			return;
+		}
+		if (method === "item/completed" && typeof params.item === "object" && params.item !== null && Reflect.get(params.item, "type") === "commandExecution") {
+			const id = Reflect.get(params.item, "id");
+			if (typeof id === "string" && (params.turnId === void 0 || this.commands.get(id) === params.turnId)) this.commands.delete(id);
+		}
+		if (turn === void 0) {
+			if (method === "item/completed") this.subagents.item(this.threadId, params.item, true);
+			return;
+		}
 		if (turn.turnId === void 0) {
-			if (method === "item/agentMessage/delta" || method === "item/completed" || method === "turn/completed") turn.early.push({
+			if (method === "item/agentMessage/delta" || method === "item/started" || method === "item/completed" || method === "turn/completed" || method === "thread/tokenUsage/updated") turn.early.push({
 				method,
 				params
 			});
 			return;
 		}
 		if (params.turnId !== void 0 && params.turnId !== turn.turnId) return;
+		if (method === "item/started" || method === "item/completed") this.subagents.item(this.threadId, params.item);
+		if (method === "thread/tokenUsage/updated") {
+			if (params.turnId !== turn.turnId) return;
+			const sample = params.tokenUsage;
+			if (typeof sample === "object" && sample !== null && "modelContextWindow" in sample && count(sample.modelContextWindow) && sample.modelContextWindow > 0) this.contextWindow = sample.modelContextWindow;
+			const usage = lastUsage(sample);
+			if (usage !== void 0) {
+				this.contextUsed = usage.totalTokens;
+				turn.request.emit({
+					kind: "usage",
+					usage
+				});
+			}
+			return;
+		}
+		if (method === "item/started") {
+			const item = params.item;
+			if (typeof item === "object" && item !== null && Reflect.get(item, "type") === "commandExecution") {
+				const id = Reflect.get(item, "id");
+				if (typeof id === "string" && id !== "") this.commands.set(id, turn.turnId);
+			}
+			return;
+		}
 		if (method === "item/agentMessage/delta") {
 			const text = typeof params.delta === "string" ? params.delta : void 0;
 			if (text !== void 0 && text.length > 0) {
@@ -598,6 +1566,7 @@ var CodexSession = class {
 		const completed = objectOf(params.turn, "turn");
 		if (completed.id !== void 0 && completed.id !== turn.turnId) return;
 		const status = completed.status;
+		if (status !== "completed") this.clearTurnCommands(turn);
 		if (turn.request.signal.aborted || status === "interrupted") {
 			turn.done.resolve({ kind: "cancelled" });
 			return;
@@ -676,7 +1645,7 @@ const Config = z.object({
 	displayName: z.string().min(1).required().description("Display name in lock and failure messages."),
 	preset: z.string().min(1).required().description("Agent preset whose sessions this engine serves."),
 	command: z.string().min(1).required().description("Codex executable."),
-	configFile: z.string().min(1).description("Codex config.toml. The catalog model is its top-level model field; route models are the fallback."),
+	configFile: z.string().min(1).description("Codex config.toml. Its model, profiles and catalog supplement the route models."),
 	args: z.array(z.string()).default(APP_SERVER_ARGS).description("Arguments of the executable. Omission starts app-server --stdio."),
 	routes: z.dict(Route).required().description("Provider routes of the engine, keyed by route name."),
 	auxiliaryRoute: z.union([z.object({
@@ -713,27 +1682,34 @@ function policyModel(models) {
 function included(efforts, preferred) {
 	return preferred !== void 0 && efforts.includes(preferred) ? preferred : void 0;
 }
-function widest(...values) {
-	let best;
-	for (const value of values) if (value !== void 0 && (best === void 0 || value > best)) best = value;
-	return best;
+function catalogPath(file, configured) {
+	return configured ?? join(dirname(file), "models_cache.json");
 }
-function fromConfig(found, fallback) {
-	const known = fallback.find((model) => model.id === found.id);
+function fromConfig(found, catalog, fallback) {
 	const policy = policyModel(fallback);
-	const catalog = found.catalogFile === void 0 ? void 0 : readCodexCatalogModel(found.catalogFile, found.id);
-	const efforts = [...catalog?.efforts.length ? catalog.efforts : known?.efforts ?? policy?.efforts ?? []];
-	const defaultEffort = included(efforts, found.effort) ?? included(efforts, catalog?.defaultEffort) ?? included(efforts, known?.defaultEffort ?? policy?.defaultEffort);
-	const contextWindow = widest(found.contextWindow, known?.contextWindow, policy?.contextWindow, catalog?.contextWindow);
-	return [{
-		id: found.id,
-		name: known?.name ?? found.id,
-		default: true,
-		...contextWindow === void 0 ? {} : { contextWindow },
-		...efforts.length === 0 ? {} : { efforts },
-		...defaultEffort === void 0 ? {} : { defaultEffort },
-		inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ["text"]
-	}];
+	const configured = new Map(fallback.map((model) => [model.id, model]));
+	const ids = /* @__PURE__ */ new Set();
+	if (found.primary) ids.add(found.primary.id);
+	for (const id of configured.keys()) ids.add(id);
+	for (const id of found.models.keys()) ids.add(id);
+	for (const [id, row] of catalog ?? []) if (!row.hidden) ids.add(id);
+	return Array.from(ids, (id) => {
+		const known = configured.get(id);
+		const settings = found.models.get(id);
+		const row = catalog?.get(id);
+		const efforts = [...row?.efforts.length ? row.efforts : known?.efforts ?? policy?.efforts ?? []];
+		const defaultEffort = included(efforts, settings?.effort) ?? included(efforts, row?.defaultEffort) ?? included(efforts, (known ?? policy)?.defaultEffort);
+		const contextWindow = Math.max(settings?.contextWindow ?? 0, known?.contextWindow ?? 0, row?.contextWindow ?? 0);
+		return {
+			id,
+			name: known?.name ?? row?.name ?? id,
+			default: found.primary ? found.primary.id === id : known?.default === true,
+			...contextWindow > 0 && { contextWindow },
+			...efforts.length > 0 && { efforts },
+			...defaultEffort && { defaultEffort },
+			inputModalities: known?.inputModalities ?? row?.inputModalities ?? policy?.inputModalities ?? ["text"]
+		};
+	});
 }
 function harnessRoutes(routes, read) {
 	return Object.fromEntries(Object.entries(routes).map(([provider, route]) => [provider, {
@@ -775,16 +1751,16 @@ function apply(ctx, config) {
 	let reportedFallback = false;
 	const read = (route) => {
 		if (configFile === void 0) return route.models;
-		const derived = readCodexConfigFile(configFile);
+		const derived = readCodexModels(configFile);
 		if (derived === void 0) {
 			if (!reportedFallback) {
 				reportedFallback = true;
-				ctx.logger.warn(`harness-engine-codex "${resolved.engine}": ${configFile} has no usable model; using configured models`);
+				ctx.logger.warn(`harness-engine-codex "${resolved.engine}": cannot read ${configFile}; using configured models`);
 			}
 			return route.models;
 		}
 		reportedFallback = false;
-		return fromConfig(derived, route.models);
+		return fromConfig(derived, readCodexCatalog(catalogPath(configFile, derived.catalogFile)), route.models);
 	};
 	const routes = harnessRoutes(resolved.routes, read);
 	const spec = {
@@ -795,7 +1771,13 @@ function apply(ctx, config) {
 		cancelGraceMs: resolved.cancelGraceMs,
 		disposeEofGraceMs: resolved.disposeEofGraceMs,
 		disposeGraceMs: resolved.disposeGraceMs,
-		spawn: (request) => ctx.subprocess.spawn(request),
+		spawn: (request) => ctx.subprocess.spawn(configFile && request.env?.CODEX_HOME === void 0 ? {
+			...request,
+			env: {
+				...request.env,
+				CODEX_HOME: dirname(configFile)
+			}
+		} : request),
 		warn: (message, error) => {
 			ctx.logger.warn(`harness-engine-codex "${resolved.engine}": ${message}: %o`, error);
 		}
@@ -824,7 +1806,7 @@ function watchConfig(ctx, engine, file, routes) {
 	let previous = catalogKey(routes);
 	let timer;
 	const watchers = /* @__PURE__ */ new Map();
-	let catalog = readCodexConfigFile(file)?.catalogFile;
+	let catalog = catalogPath(file, readCodexModels(file)?.catalogFile);
 	function changed(dir, filename) {
 		const path = filename === null ? void 0 : join(dir, filename.toString());
 		if (path !== void 0 && path !== file && path !== catalog) return;
@@ -832,8 +1814,8 @@ function watchConfig(ctx, engine, file, routes) {
 		timer = setTimeout(() => {
 			timer = void 0;
 			invalidateCodexConfig(file);
-			catalog = readCodexConfigFile(file)?.catalogFile;
-			if (catalog !== void 0) invalidateCodexConfig(catalog);
+			catalog = catalogPath(file, readCodexModels(file)?.catalogFile);
+			invalidateCodexConfig(catalog);
 			updateWatchers();
 			const next = catalogKey(routes);
 			if (next === previous) return;
@@ -842,8 +1824,7 @@ function watchConfig(ctx, engine, file, routes) {
 		}, 200);
 	}
 	function updateWatchers() {
-		const dirs = new Set([dirname(file)]);
-		if (catalog !== void 0) dirs.add(dirname(catalog));
+		const dirs = new Set([dirname(file), dirname(catalog)]);
 		for (const [dir, watcher] of watchers) {
 			if (dirs.has(dir)) continue;
 			watcher.close();

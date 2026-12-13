@@ -65,8 +65,8 @@ export interface Config {
     /** Codex executable. `codex` uses `PATH`; an installed profile can pass an absolute path. */
     command: string;
     /**
-     * Codex `config.toml`. When set, every catalog read uses its top-level `model` field.
-     * `routes` keep the models used when the file is missing or has no model. The CLI is not started to read it.
+     * Codex `config.toml`. Merge its model, profile models and catalog into each configured route.
+     * Discovery reads local files without starting the CLI.
      */
     configFile?: string;
     /** Arguments of the executable. Omission starts `app-server --stdio`. */

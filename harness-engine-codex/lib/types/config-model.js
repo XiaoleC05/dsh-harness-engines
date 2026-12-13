@@ -1,235 +1,154 @@
 /**
- * Codex model catalog read from a shared `config.toml`.
- * Only the top-level `model` field, before the first table, is a catalog id.
- * The reader never starts the CLI and does not return other fields.
+ * Read only model metadata from Codex settings and model catalogs. Never retain
+ * the raw TOML (provider credentials) or catalog prompts in the file cache.
  * @module
  */
 import { readFileSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
-/** Most cached files kept; one process reads a handful of config and catalog paths. */
-const MAX_CACHED_FILES = 8;
-/**
- * File contents by absolute path. The catalog is read on every model query (selection, roster,
- * resolution), so each file is read and parsed once per change instead of once per query.
- */
-const texts = new Map();
-const documents = new Map();
-/**
- * Forget the cached contents of one file, or of every file.
- * @param file - absolute path whose entry is dropped; omission drops all.
- */
+import { dirname, resolve } from 'node:path';
+import { parse } from 'smol-toml';
+const configs = new Map();
+const catalogs = new Map();
 export function invalidateCodexConfig(file) {
-    if (file === undefined) {
-        texts.clear();
-        documents.clear();
-        return;
-    }
-    texts.delete(file);
-    documents.delete(file);
-}
-/** Read one file, reusing the text while its modification time and size are unchanged. */
-function readText(file) {
-    try {
-        const stats = statSync(file);
-        const cached = texts.get(file);
-        if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size)
-            return cached.text;
-        const text = readFileSync(file, 'utf8');
-        if (texts.size >= MAX_CACHED_FILES) {
-            const oldest = texts.keys().next();
-            if (oldest.done !== true)
-                texts.delete(oldest.value);
-        }
-        texts.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, text });
-        return text;
-    }
-    catch (error) {
-        // A missing file or a partial write keeps the route's models.
-        void error;
-        texts.delete(file);
-        return undefined;
+    for (const cache of [configs, catalogs]) {
+        if (file === undefined)
+            cache.clear();
+        else
+            cache.delete(file);
     }
 }
-/** Read and parse one JSON file, reusing the document while the file is unchanged. */
-function readDocument(file) {
+function readCached(file, cache, decode) {
     try {
-        const stats = statSync(file);
-        const cached = documents.get(file);
-        if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size)
+        const { mtimeMs, size } = statSync(file);
+        const cached = cache.get(file);
+        if (cached !== undefined && cached.mtimeMs === mtimeMs && cached.size === size)
             return cached.value;
-        const value = JSON.parse(readFileSync(file, 'utf8'));
-        if (documents.size >= MAX_CACHED_FILES) {
-            const oldest = documents.keys().next();
-            if (oldest.done !== true)
-                documents.delete(oldest.value);
+        const value = decode(readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''));
+        if (cache.size >= 8) {
+            const oldest = cache.keys().next();
+            if (!oldest.done)
+                cache.delete(oldest.value);
         }
-        documents.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value });
+        cache.set(file, { mtimeMs, size, value });
         return value;
     }
-    catch (error) {
-        // A missing catalog or a partial write keeps the route's efforts.
-        void error;
-        documents.delete(file);
+    catch {
+        // A missing file or a partial write leaves other model sources available.
+        cache.delete(file);
         return undefined;
     }
 }
-/**
- * Read the top-level model from Codex config text.
- * Lines inside `[tables]` are ignored, so provider credentials there are not catalog fields.
- * @param text - `config.toml` text.
- * @returns the model, or undefined when no top-level `model` is set.
- */
-export function codexModelFromConfig(text) {
-    let id;
-    let contextWindow;
-    let effort;
-    let catalogFile;
-    for (const line of text.split(/\r?\n/u)) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('['))
-            break;
-        if (trimmed.length === 0 || trimmed.startsWith('#'))
-            continue;
-        const eq = trimmed.indexOf('=');
-        if (eq <= 0)
-            continue;
-        const key = trimmed.slice(0, eq).trim();
-        const raw = trimmed.slice(eq + 1).trim();
-        if (key === 'model')
-            id = scalar(raw);
-        else if (key === 'model_context_window')
-            contextWindow = positiveInteger(scalar(raw));
-        else if (key === 'model_reasoning_effort')
-            effort = scalar(raw);
-        else if (key === 'model_catalog_json')
-            catalogFile = scalar(raw);
-    }
-    if (id === undefined)
-        return undefined;
-    return {
-        id,
-        ...contextWindow === undefined ? {} : { contextWindow },
-        ...effort === undefined ? {} : { effort },
-        ...catalogFile === undefined ? {} : { catalogFile },
-    };
-}
-/**
- * Read one model's advertised efforts from a CC Switch Codex catalog document.
- * @param value - parsed catalog JSON.
- * @param modelId - the top-level Codex model id.
- * @returns that model's efforts and context window, or undefined when neither is available.
- */
-export function codexCatalogModel(value, modelId) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    const models = Reflect.get(value, 'models');
-    if (!Array.isArray(models))
-        return undefined;
-    const row = models.find(item => {
-        if (typeof item !== 'object' || item === null)
-            return false;
-        return Reflect.get(item, 'slug') === modelId || Reflect.get(item, 'id') === modelId;
-    });
-    if (typeof row !== 'object' || row === null)
-        return undefined;
-    const levels = Reflect.get(row, 'supported_reasoning_levels');
-    const efforts = [];
-    if (Array.isArray(levels)) {
-        for (const level of levels) {
-            if (typeof level !== 'object' || level === null)
-                continue;
-            const effort = text(Reflect.get(level, 'effort'));
-            if (effort !== undefined && !efforts.includes(effort))
-                efforts.push(effort);
-        }
-    }
-    const preferred = text(Reflect.get(row, 'default_reasoning_level'));
-    const contextWindow = widest(positiveNumber(Reflect.get(row, 'context_window')), positiveNumber(Reflect.get(row, 'max_context_window')));
-    if (efforts.length === 0 && contextWindow === undefined)
-        return undefined;
-    return {
-        efforts,
-        ...preferred !== undefined && efforts.includes(preferred) ? { defaultEffort: preferred } : {},
-        ...contextWindow === undefined ? {} : { contextWindow },
-    };
-}
-/**
- * Read one model's advertised efforts from a CC Switch catalog file.
- * @param file - absolute or relative path of the catalog JSON.
- * @param modelId - the top-level Codex model id.
- * @returns that model's efforts, or undefined when the file is missing, invalid, or has no matching row.
- */
-export function readCodexCatalogModel(file, modelId) {
-    const parsed = readDocument(file);
-    return parsed === undefined ? undefined : codexCatalogModel(parsed, modelId);
-}
-/**
- * Read the top-level model from a Codex `config.toml` file.
- * @param file - absolute or relative path of `config.toml`.
- * @returns the model, or undefined when the file is missing, unreadable, or has no top-level model.
- */
-export function readCodexConfigFile(file) {
-    const text = readText(file);
-    if (text === undefined)
-        return undefined;
-    const found = codexModelFromConfig(text);
-    if (found?.catalogFile === undefined)
-        return found;
-    const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile);
-    return { ...found, catalogFile };
-}
-function scalar(raw) {
-    if (raw.startsWith('\'')) {
-        const end = raw.indexOf('\'', 1);
-        if (end <= 1)
-            return undefined;
-        return raw.slice(1, end);
-    }
-    if (raw.startsWith('"')) {
-        let value = '';
-        for (let i = 1; i < raw.length; i += 1) {
-            const char = raw[i];
-            if (char === '\\') {
-                const next = raw[i + 1];
-                if (next === undefined)
-                    return undefined;
-                value += next;
-                i += 1;
-                continue;
-            }
-            if (char === '"')
-                return value.length === 0 ? undefined : value;
-            value += char;
-        }
-        return undefined;
-    }
-    const bare = raw.split(/\s+/u)[0] ?? '';
-    const cleaned = bare.startsWith('#') ? '' : bare;
-    return cleaned.length === 0 ? undefined : cleaned;
-}
-function positiveInteger(value) {
-    if (value === undefined || !/^[1-9](?:_?\d)*$/u.test(value))
-        return undefined;
-    const parsed = Number(value.replaceAll('_', ''));
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-}
-function positiveNumber(value) {
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
-        return value;
-    return typeof value === 'string' ? positiveInteger(value) : undefined;
+function record(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function text(value) {
     if (typeof value !== 'string')
         return undefined;
-    const trimmed = value.trim();
-    return trimmed.length === 0 ? undefined : trimmed;
+    return value.trim() || undefined;
 }
-function widest(...values) {
-    let best;
-    for (const value of values) {
-        if (value !== undefined && (best === undefined || value > best))
-            best = value;
+function positiveNumber(value) {
+    const number = typeof value === 'string' && /^[1-9](?:_?\d)*$/u.test(value) ? Number(value.replaceAll('_', '')) : value;
+    return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+function configModel(settings) {
+    const id = text(settings.model);
+    if (id === undefined)
+        return undefined;
+    const contextWindow = positiveNumber(settings.model_context_window);
+    const effort = text(settings.model_reasoning_effort);
+    return { id, ...contextWindow === undefined ? {} : { contextWindow }, ...effort === undefined ? {} : { effort } };
+}
+function configModels(source) {
+    let settings;
+    try {
+        settings = parse(source);
     }
-    return best;
+    catch (error) {
+        // Older profiles accepted an unquoted model id. Keep that narrow compatibility.
+        const quoted = source.replace(/^([ \t]*model[ \t]*=[ \t]*)([a-zA-Z][\w./:-]*)(?=[ \t]*(?:#|$))/gmu, '$1"$2"');
+        if (source === quoted)
+            throw error;
+        settings = parse(quoted);
+    }
+    const profiles = record(settings.profiles) ? settings.profiles : {};
+    const selected = text(settings.profile);
+    const active = selected === undefined ? undefined : profiles[selected];
+    const primary = configModel(record(active) ? { ...settings, ...active } : settings);
+    const catalogFile = (record(active) ? text(active.model_catalog_json) : undefined) ?? text(settings.model_catalog_json);
+    const models = new Map();
+    for (const candidate of [primary, configModel(settings), ...Object.values(profiles).filter(record).map(configModel)]) {
+        if (candidate && !models.has(candidate.id))
+            models.set(candidate.id, candidate);
+    }
+    return { models, ...primary && { primary }, ...catalogFile && { catalogFile } };
+}
+export function codexModelFromConfig(source) {
+    try {
+        const { primary, catalogFile } = configModels(source);
+        return primary && { ...primary, ...catalogFile && { catalogFile } };
+    }
+    catch {
+        return undefined;
+    }
+}
+export function readCodexModels(file) {
+    return readCached(file, configs, source => {
+        const found = configModels(source);
+        return found.catalogFile ? { ...found, catalogFile: resolve(dirname(file), found.catalogFile) } : found;
+    });
+}
+export function readCodexConfigFile(file) {
+    const found = readCodexModels(file);
+    return found?.primary && { ...found.primary, ...found.catalogFile && { catalogFile: found.catalogFile } };
+}
+function catalogEntries(value) {
+    const models = record(value) ? value.models : value;
+    const entries = new Map();
+    if (!Array.isArray(models))
+        return entries;
+    for (const row of models) {
+        if (!record(row))
+            continue;
+        const id = text(row.slug) ?? text(row.id);
+        if (id === undefined || entries.has(id))
+            continue;
+        const name = text(row.display_name) ?? text(row.name);
+        const efforts = [];
+        if (Array.isArray(row.supported_reasoning_levels)) {
+            for (const level of row.supported_reasoning_levels) {
+                const effort = record(level) ? text(level.effort) : undefined;
+                if (effort && !efforts.includes(effort))
+                    efforts.push(effort);
+            }
+        }
+        const preferred = text(row.default_reasoning_level);
+        const contextWindow = Math.max(positiveNumber(row.context_window) ?? 0, positiveNumber(row.max_context_window) ?? 0);
+        const inputModalities = Array.isArray(row.input_modalities)
+            ? row.input_modalities.filter((input) => input === 'text' || input === 'image')
+            : [];
+        entries.set(id, {
+            efforts,
+            hidden: row.visibility === 'hide' || row.visibility === 'hidden' || row.hidden === true,
+            ...name && { name },
+            ...preferred && efforts.includes(preferred) && { defaultEffort: preferred },
+            ...contextWindow > 0 && { contextWindow },
+            ...inputModalities.length > 0 && { inputModalities },
+        });
+    }
+    return entries;
+}
+export function readCodexCatalog(file) {
+    return readCached(file, catalogs, source => catalogEntries(JSON.parse(source)));
+}
+function metadata(entry) {
+    if (!entry || (entry.efforts.length === 0 && entry.contextWindow === undefined))
+        return undefined;
+    const { efforts, defaultEffort, contextWindow } = entry;
+    return { efforts, ...defaultEffort && { defaultEffort }, ...contextWindow && { contextWindow } };
+}
+export function codexCatalogModel(value, modelId) {
+    return metadata(catalogEntries(value).get(modelId));
+}
+export function readCodexCatalogModel(file, modelId) {
+    return metadata(readCodexCatalog(file)?.get(modelId));
 }
 //# sourceMappingURL=config-model.js.map

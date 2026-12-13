@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { HarnessError } from '@deepseek-ai/dsh-error'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
   HarnessEngineConversation,
   HarnessEngineImage,
@@ -19,6 +20,7 @@ import type {
 } from 'dsh-harness'
 import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
+import { CodexSubagents } from './subagents.ts'
 
 /** Failure raised by the Codex app-server process. */
 class CodexEngineError extends HarnessError {
@@ -73,6 +75,32 @@ function detailOf(error: unknown): string {
   const detail: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined
   const message = typeof detail === 'string' ? detail : String(error)
   return message.length <= 500 ? message : `${message.slice(0, 499)}…`
+}
+
+function count(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+/** The latest model call gives the prompt size. Thread totals include prior prompts. */
+function lastUsage(value: unknown): TokenUsage | undefined {
+  if (typeof value !== 'object' || value === null || !('last' in value)) return undefined
+  const last = value.last
+  if (typeof last !== 'object' || last === null) return undefined
+  const {
+    inputTokens, outputTokens, cachedInputTokens = 0, cacheWriteInputTokens = 0, reasoningOutputTokens,
+  } = last as Record<string, unknown>
+  if (!count(inputTokens) || !count(outputTokens) || !count(cachedInputTokens) || !count(cacheWriteInputTokens)
+    || cachedInputTokens + cacheWriteInputTokens > inputTokens || !count(inputTokens + outputTokens)) return undefined
+  // Codex includes cache hits in inputTokens and reasoning in outputTokens.
+  // Harness expects separate buckets for cache reads and writes.
+  return {
+    inputTokens: inputTokens - cachedInputTokens - cacheWriteInputTokens,
+    outputTokens,
+    cacheReadTokens: cachedInputTokens,
+    cacheWriteTokens: cacheWriteInputTokens,
+    totalTokens: inputTokens + outputTokens,
+    ...count(reasoningOutputTokens) && reasoningOutputTokens <= outputTokens ? { reasoningTokens: reasoningOutputTokens } : {},
+  }
 }
 
 /** File extension of one image media type. */
@@ -141,6 +169,10 @@ export async function openCodexConversation(
     const externalSessionId = await session.opened(request)
     return {
       externalSessionId,
+      get childCount() { return session.commands.size },
+      get subagents() { return session.subagents.snapshot() },
+      get contextUsed() { return session.contextUsed },
+      get contextWindow() { return session.contextWindow },
       closed: session.closed,
       close: () => session.close(),
       turn: turn => session.turn(turn),
@@ -158,6 +190,11 @@ export async function openCodexConversation(
 /** JSON-RPC session for one Codex app-server process. */
 class CodexSession {
   readonly closed: Promise<void>
+  contextUsed: number | undefined
+  contextWindow: number | undefined
+  /** Only keep command ids. Completion may arrive while another turn is active. */
+  readonly commands = new Map<string, string>()
+  readonly subagents = new CodexSubagents()
   private readonly transport: JsonRpcLineTransport
   private threadId: string | undefined
   private active: ActiveTurn | undefined
@@ -317,6 +354,7 @@ class CodexSession {
       }
       return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} failed the turn: ${detailOf(error)}` }
     } finally {
+      if (request.signal.aborted) this.clearTurnCommands(active)
       this.active = undefined
       if (timer !== undefined) clearTimeout(timer)
       request.signal.removeEventListener('abort', onAbort)
@@ -389,17 +427,64 @@ class CodexSession {
     throw new JsonRpcResponseError(-32601, `${this.spec.displayName} does not handle ${method}`)
   }
 
+  private clearTurnCommands(turn: ActiveTurn): void {
+    for (const [id, owner] of this.commands) {
+      if (owner === turn.turnId) this.commands.delete(id)
+    }
+  }
+
   private onNotification(method: string, params: Record<string, unknown>): void {
     const turn = this.active
-    if (turn === undefined || params.threadId !== this.threadId) return
+    if (this.threadId === undefined) return
+    if (params.threadId !== this.threadId) {
+      // Only metadata events for children belong here. Never route their text, tools or usage to the parent.
+      if (method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
+        || method === 'turn/started' || method === 'turn/completed') {
+        if (turn && turn.turnId === undefined) turn.early.push({ method, params })
+        else this.subagents.thread(this.threadId, method, params)
+      }
+      return
+    }
+    if (method === 'item/completed' && typeof params.item === 'object' && params.item !== null
+      && Reflect.get(params.item, 'type') === 'commandExecution') {
+      const id: unknown = Reflect.get(params.item, 'id')
+      if (typeof id === 'string' && (params.turnId === undefined || this.commands.get(id) === params.turnId)) this.commands.delete(id)
+    }
+    if (turn === undefined) {
+      // Children can finish after the parent's turn has settled.
+      if (method === 'item/completed') this.subagents.item(this.threadId, params.item, true)
+      return
+    }
     if (turn.turnId === undefined) {
       // A single transport read may contain notifications and the turn/start reply in any order.
-      if (method === 'item/agentMessage/delta' || method === 'item/completed' || method === 'turn/completed') {
+      if (method === 'item/agentMessage/delta' || method === 'item/started' || method === 'item/completed'
+        || method === 'turn/completed' || method === 'thread/tokenUsage/updated') {
         turn.early.push({ method, params })
       }
       return
     }
     if (params.turnId !== undefined && params.turnId !== turn.turnId) return
+    if (method === 'item/started' || method === 'item/completed') this.subagents.item(this.threadId, params.item)
+    if (method === 'thread/tokenUsage/updated') {
+      if (params.turnId !== turn.turnId) return
+      const sample = params.tokenUsage
+      if (typeof sample === 'object' && sample !== null && 'modelContextWindow' in sample
+        && count(sample.modelContextWindow) && sample.modelContextWindow > 0) this.contextWindow = sample.modelContextWindow
+      const usage = lastUsage(sample)
+      if (usage !== undefined) {
+        this.contextUsed = usage.totalTokens
+        turn.request.emit({ kind: 'usage', usage })
+      }
+      return
+    }
+    if (method === 'item/started') {
+      const item = params.item
+      if (typeof item === 'object' && item !== null && Reflect.get(item, 'type') === 'commandExecution') {
+        const id: unknown = Reflect.get(item, 'id')
+        if (typeof id === 'string' && id !== '') this.commands.set(id, turn.turnId)
+      }
+      return
+    }
     if (method === 'item/agentMessage/delta') {
       const text = typeof params.delta === 'string' ? params.delta : undefined
       if (text !== undefined && text.length > 0) {
@@ -417,6 +502,7 @@ class CodexSession {
     const completed = objectOf(params.turn, 'turn')
     if (completed.id !== undefined && completed.id !== turn.turnId) return
     const status = completed.status
+    if (status !== 'completed') this.clearTurnCommands(turn)
     if (turn.request.signal.aborted || status === 'interrupted') {
       turn.done.resolve({ kind: 'cancelled' })
       return

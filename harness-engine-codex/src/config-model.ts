@@ -1,255 +1,184 @@
 /**
- * Codex model catalog read from a shared `config.toml`.
- * Only the top-level `model` field, before the first table, is a catalog id.
- * The reader never starts the CLI and does not return other fields.
+ * Read only model metadata from Codex settings and model catalogs. Never retain
+ * the raw TOML (provider credentials) or catalog prompts in the file cache.
  * @module
  */
-
 import { readFileSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
+import { parse } from 'smol-toml'
 
-/** Most cached files kept; one process reads a handful of config and catalog paths. */
-const MAX_CACHED_FILES = 8
-
-/** One file's text and the state it was read from. */
-interface CachedText {
+interface Cached<T> {
   readonly mtimeMs: number
   readonly size: number
-  readonly text: string
+  readonly value: T
 }
 
-/** One parsed JSON document and the state it was read from. */
-interface CachedDocument {
-  readonly mtimeMs: number
-  readonly size: number
-  readonly value: unknown
-}
+const configs = new Map<string, Cached<CodexModels>>()
+const catalogs = new Map<string, Cached<ReadonlyMap<string, CodexCatalogEntry>>>()
 
-/**
- * File contents by absolute path. The catalog is read on every model query (selection, roster,
- * resolution), so each file is read and parsed once per change instead of once per query.
- */
-const texts = new Map<string, CachedText>()
-const documents = new Map<string, CachedDocument>()
-
-/**
- * Forget the cached contents of one file, or of every file.
- * @param file - absolute path whose entry is dropped; omission drops all.
- */
 export function invalidateCodexConfig(file?: string): void {
-  if (file === undefined) {
-    texts.clear()
-    documents.clear()
-    return
-  }
-  texts.delete(file)
-  documents.delete(file)
-}
-
-/** Read one file, reusing the text while its modification time and size are unchanged. */
-function readText(file: string): string | undefined {
-  try {
-    const stats = statSync(file)
-    const cached = texts.get(file)
-    if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.text
-    const text = readFileSync(file, 'utf8')
-    if (texts.size >= MAX_CACHED_FILES) {
-      const oldest = texts.keys().next()
-      if (oldest.done !== true) texts.delete(oldest.value)
-    }
-    texts.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, text })
-    return text
-  } catch (error: unknown) {
-    // A missing file or a partial write keeps the route's models.
-    void error
-    texts.delete(file)
-    return undefined
+  for (const cache of [configs, catalogs]) {
+    if (file === undefined) cache.clear()
+    else cache.delete(file)
   }
 }
 
-/** Read and parse one JSON file, reusing the document while the file is unchanged. */
-function readDocument(file: string): unknown {
+function readCached<T>(file: string, cache: Map<string, Cached<T>>, decode: (source: string) => T): T | undefined {
   try {
-    const stats = statSync(file)
-    const cached = documents.get(file)
-    if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value
-    const value: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    if (documents.size >= MAX_CACHED_FILES) {
-      const oldest = documents.keys().next()
-      if (oldest.done !== true) documents.delete(oldest.value)
+    const { mtimeMs, size } = statSync(file)
+    const cached = cache.get(file)
+    if (cached !== undefined && cached.mtimeMs === mtimeMs && cached.size === size) return cached.value
+    const value = decode(readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''))
+    if (cache.size >= 8) {
+      const oldest = cache.keys().next()
+      if (!oldest.done) cache.delete(oldest.value)
     }
-    documents.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value })
+    cache.set(file, { mtimeMs, size, value })
     return value
-  } catch (error: unknown) {
-    // A missing catalog or a partial write keeps the route's efforts.
-    void error
-    documents.delete(file)
+  } catch {
+    // A missing file or a partial write leaves other model sources available.
+    cache.delete(file)
     return undefined
   }
 }
 
-/** The model named by a Codex `config.toml`. */
 export interface CodexConfigModel {
-  /** Model id passed to the Codex thread. */
   readonly id: string
-  /** `model_context_window` when it is a positive integer. */
   readonly contextWindow?: number
-  /** `model_reasoning_effort` when it is a non-empty string. */
   readonly effort?: string
-  /** `model_catalog_json` path when it is a non-empty string. */
   readonly catalogFile?: string
 }
 
-/** Efforts one Codex catalog row advertises for a model. */
+interface CodexModels {
+  readonly primary?: CodexConfigModel
+  readonly models: ReadonlyMap<string, CodexConfigModel>
+  readonly catalogFile?: string
+}
+
 export interface CodexCatalogModel {
-  /** `supported_reasoning_levels`, in catalog order. */
   readonly efforts: readonly string[]
-  /** `default_reasoning_level` when it is one of `efforts`. */
   readonly defaultEffort?: string
-  /** The greater of `context_window` and `max_context_window` when either is a positive integer. */
   readonly contextWindow?: number
 }
 
-/**
- * Read the top-level model from Codex config text.
- * Lines inside `[tables]` are ignored, so provider credentials there are not catalog fields.
- * @param text - `config.toml` text.
- * @returns the model, or undefined when no top-level `model` is set.
- */
-export function codexModelFromConfig(text: string): CodexConfigModel | undefined {
-  let id: string | undefined
-  let contextWindow: number | undefined
-  let effort: string | undefined
-  let catalogFile: string | undefined
-  for (const line of text.split(/\r?\n/u)) {
-    const trimmed = line.trim()
-    if (trimmed.startsWith('[')) break
-    if (trimmed.length === 0 || trimmed.startsWith('#')) continue
-    const eq = trimmed.indexOf('=')
-    if (eq <= 0) continue
-    const key = trimmed.slice(0, eq).trim()
-    const raw = trimmed.slice(eq + 1).trim()
-    if (key === 'model') id = scalar(raw)
-    else if (key === 'model_context_window') contextWindow = positiveInteger(scalar(raw))
-    else if (key === 'model_reasoning_effort') effort = scalar(raw)
-    else if (key === 'model_catalog_json') catalogFile = scalar(raw)
-  }
-  if (id === undefined) return undefined
-  return {
-    id,
-    ...contextWindow === undefined ? {} : { contextWindow },
-    ...effort === undefined ? {} : { effort },
-    ...catalogFile === undefined ? {} : { catalogFile },
-  }
+interface CodexCatalogEntry extends CodexCatalogModel {
+  readonly name?: string
+  readonly inputModalities?: ('text' | 'image')[]
+  readonly hidden: boolean
 }
 
-/**
- * Read one model's advertised efforts from a CC Switch Codex catalog document.
- * @param value - parsed catalog JSON.
- * @param modelId - the top-level Codex model id.
- * @returns that model's efforts and context window, or undefined when neither is available.
- */
-export function codexCatalogModel(value: unknown, modelId: string): CodexCatalogModel | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const models: unknown = Reflect.get(value, 'models')
-  if (!Array.isArray(models)) return undefined
-  const row = models.find(item => {
-    if (typeof item !== 'object' || item === null) return false
-    return Reflect.get(item, 'slug') === modelId || Reflect.get(item, 'id') === modelId
-  })
-  if (typeof row !== 'object' || row === null) return undefined
-  const levels: unknown = Reflect.get(row, 'supported_reasoning_levels')
-  const efforts: string[] = []
-  if (Array.isArray(levels)) {
-    for (const level of levels) {
-      if (typeof level !== 'object' || level === null) continue
-      const effort = text(Reflect.get(level, 'effort'))
-      if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort)
-    }
-  }
-  const preferred = text(Reflect.get(row, 'default_reasoning_level'))
-  const contextWindow = widest(positiveNumber(Reflect.get(row, 'context_window')), positiveNumber(Reflect.get(row, 'max_context_window')))
-  if (efforts.length === 0 && contextWindow === undefined) return undefined
-  return {
-    efforts,
-    ...preferred !== undefined && efforts.includes(preferred) ? { defaultEffort: preferred } : {},
-    ...contextWindow === undefined ? {} : { contextWindow },
-  }
-}
-
-/**
- * Read one model's advertised efforts from a CC Switch catalog file.
- * @param file - absolute or relative path of the catalog JSON.
- * @param modelId - the top-level Codex model id.
- * @returns that model's efforts, or undefined when the file is missing, invalid, or has no matching row.
- */
-export function readCodexCatalogModel(file: string, modelId: string): CodexCatalogModel | undefined {
-  const parsed = readDocument(file)
-  return parsed === undefined ? undefined : codexCatalogModel(parsed, modelId)
-}
-
-/**
- * Read the top-level model from a Codex `config.toml` file.
- * @param file - absolute or relative path of `config.toml`.
- * @returns the model, or undefined when the file is missing, unreadable, or has no top-level model.
- */
-export function readCodexConfigFile(file: string): CodexConfigModel | undefined {
-  const text = readText(file)
-  if (text === undefined) return undefined
-  const found = codexModelFromConfig(text)
-  if (found?.catalogFile === undefined) return found
-  const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile)
-  return { ...found, catalogFile }
-}
-
-function scalar(raw: string): string | undefined {
-  if (raw.startsWith('\'')) {
-    const end = raw.indexOf('\'', 1)
-    if (end <= 1) return undefined
-    return raw.slice(1, end)
-  }
-  if (raw.startsWith('"')) {
-    let value = ''
-    for (let i = 1; i < raw.length; i += 1) {
-      const char = raw[i]!
-      if (char === '\\') {
-        const next = raw[i + 1]
-        if (next === undefined) return undefined
-        value += next
-        i += 1
-        continue
-      }
-      if (char === '"') return value.length === 0 ? undefined : value
-      value += char
-    }
-    return undefined
-  }
-  const bare = raw.split(/\s+/u)[0] ?? ''
-  const cleaned = bare.startsWith('#') ? '' : bare
-  return cleaned.length === 0 ? undefined : cleaned
-}
-
-function positiveInteger(value: string | undefined): number | undefined {
-  if (value === undefined || !/^[1-9](?:_?\d)*$/u.test(value)) return undefined
-  const parsed = Number(value.replaceAll('_', ''))
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
-}
-
-function positiveNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return value
-  return typeof value === 'string' ? positiveInteger(value) : undefined
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function text(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  return trimmed.length === 0 ? undefined : trimmed
+  return value.trim() || undefined
 }
 
-function widest(...values: Array<number | undefined>): number | undefined {
-  let best: number | undefined
-  for (const value of values) {
-    if (value !== undefined && (best === undefined || value > best)) best = value
+function positiveNumber(value: unknown): number | undefined {
+  const number = typeof value === 'string' && /^[1-9](?:_?\d)*$/u.test(value) ? Number(value.replaceAll('_', '')) : value
+  return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : undefined
+}
+
+function configModel(settings: Record<string, unknown>): CodexConfigModel | undefined {
+  const id = text(settings.model)
+  if (id === undefined) return undefined
+  const contextWindow = positiveNumber(settings.model_context_window)
+  const effort = text(settings.model_reasoning_effort)
+  return { id, ...contextWindow === undefined ? {} : { contextWindow }, ...effort === undefined ? {} : { effort } }
+}
+
+function configModels(source: string): CodexModels {
+  let settings: Record<string, unknown>
+  try {
+    settings = parse(source)
+  } catch (error) {
+    // Older profiles accepted an unquoted model id. Keep that narrow compatibility.
+    const quoted = source.replace(/^([ \t]*model[ \t]*=[ \t]*)([a-zA-Z][\w./:-]*)(?=[ \t]*(?:#|$))/gmu, '$1"$2"')
+    if (source === quoted) throw error
+    settings = parse(quoted)
   }
-  return best
+  const profiles = record(settings.profiles) ? settings.profiles : {}
+  const selected = text(settings.profile)
+  const active = selected === undefined ? undefined : profiles[selected]
+  const primary = configModel(record(active) ? { ...settings, ...active } : settings)
+  const catalogFile = (record(active) ? text(active.model_catalog_json) : undefined) ?? text(settings.model_catalog_json)
+  const models = new Map<string, CodexConfigModel>()
+  for (const candidate of [primary, configModel(settings), ...Object.values(profiles).filter(record).map(configModel)]) {
+    if (candidate && !models.has(candidate.id)) models.set(candidate.id, candidate)
+  }
+  return { models, ...primary && { primary }, ...catalogFile && { catalogFile } }
+}
+
+export function codexModelFromConfig(source: string): CodexConfigModel | undefined {
+  try {
+    const { primary, catalogFile } = configModels(source)
+    return primary && { ...primary, ...catalogFile && { catalogFile } }
+  } catch {
+    return undefined
+  }
+}
+
+export function readCodexModels(file: string): CodexModels | undefined {
+  return readCached(file, configs, source => {
+    const found = configModels(source)
+    return found.catalogFile ? { ...found, catalogFile: resolve(dirname(file), found.catalogFile) } : found
+  })
+}
+
+export function readCodexConfigFile(file: string): CodexConfigModel | undefined {
+  const found = readCodexModels(file)
+  return found?.primary && { ...found.primary, ...found.catalogFile && { catalogFile: found.catalogFile } }
+}
+
+function catalogEntries(value: unknown): ReadonlyMap<string, CodexCatalogEntry> {
+  const models = record(value) ? value.models : value
+  const entries = new Map<string, CodexCatalogEntry>()
+  if (!Array.isArray(models)) return entries
+  for (const row of models) {
+    if (!record(row)) continue
+    const id = text(row.slug) ?? text(row.id)
+    if (id === undefined || entries.has(id)) continue
+    const name = text(row.display_name) ?? text(row.name)
+    const efforts: string[] = []
+    if (Array.isArray(row.supported_reasoning_levels)) {
+      for (const level of row.supported_reasoning_levels) {
+        const effort = record(level) ? text(level.effort) : undefined
+        if (effort && !efforts.includes(effort)) efforts.push(effort)
+      }
+    }
+    const preferred = text(row.default_reasoning_level)
+    const contextWindow = Math.max(positiveNumber(row.context_window) ?? 0, positiveNumber(row.max_context_window) ?? 0)
+    const inputModalities = Array.isArray(row.input_modalities)
+      ? row.input_modalities.filter((input): input is 'text' | 'image' => input === 'text' || input === 'image')
+      : []
+    entries.set(id, {
+      efforts,
+      hidden: row.visibility === 'hide' || row.visibility === 'hidden' || row.hidden === true,
+      ...name && { name },
+      ...preferred && efforts.includes(preferred) && { defaultEffort: preferred },
+      ...contextWindow > 0 && { contextWindow },
+      ...inputModalities.length > 0 && { inputModalities },
+    })
+  }
+  return entries
+}
+
+export function readCodexCatalog(file: string): ReadonlyMap<string, CodexCatalogEntry> | undefined {
+  return readCached(file, catalogs, source => catalogEntries(JSON.parse(source)))
+}
+
+function metadata(entry: CodexCatalogEntry | undefined): CodexCatalogModel | undefined {
+  if (!entry || (entry.efforts.length === 0 && entry.contextWindow === undefined)) return undefined
+  const { efforts, defaultEffort, contextWindow } = entry
+  return { efforts, ...defaultEffort && { defaultEffort }, ...contextWindow && { contextWindow } }
+}
+
+export function codexCatalogModel(value: unknown, modelId: string): CodexCatalogModel | undefined {
+  return metadata(catalogEntries(value).get(modelId))
+}
+
+export function readCodexCatalogModel(file: string, modelId: string): CodexCatalogModel | undefined {
+  return metadata(readCodexCatalog(file)?.get(modelId))
 }

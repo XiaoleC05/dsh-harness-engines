@@ -8,7 +8,7 @@ import { watch } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
-import { invalidateCodexConfig, readCodexCatalogModel, readCodexConfigFile } from "./config-model.js";
+import { invalidateCodexConfig, readCodexCatalog, readCodexModels } from "./config-model.js";
 import { openCodexConversation } from "./conversation.js";
 export const name = 'harness-engine-codex';
 export const inject = ['harness', 'subprocess'];
@@ -34,7 +34,7 @@ export const Config = z.object({
     displayName: z.string().min(1).required().description('Display name in lock and failure messages.'),
     preset: z.string().min(1).required().description('Agent preset whose sessions this engine serves.'),
     command: z.string().min(1).required().description('Codex executable.'),
-    configFile: z.string().min(1).description('Codex config.toml. The catalog model is its top-level model field; route models are the fallback.'),
+    configFile: z.string().min(1).description('Codex config.toml. Its model, profiles and catalog supplement the route models.'),
     args: z.array(z.string()).default(APP_SERVER_ARGS).description('Arguments of the executable. Omission starts app-server --stdio.'),
     routes: z.dict(Route).required().description('Provider routes of the engine, keyed by route name.'),
     auxiliaryRoute: z.union([z.object({
@@ -68,32 +68,42 @@ function policyModel(models) {
 function included(efforts, preferred) {
     return preferred !== undefined && efforts.includes(preferred) ? preferred : undefined;
 }
-function widest(...values) {
-    let best;
-    for (const value of values) {
-        if (value !== undefined && (best === undefined || value > best))
-            best = value;
-    }
-    return best;
+function catalogPath(file, configured) {
+    return configured ?? join(dirname(file), 'models_cache.json');
 }
-function fromConfig(found, fallback) {
-    const known = fallback.find(model => model.id === found.id);
+function fromConfig(found, catalog, fallback) {
     const policy = policyModel(fallback);
-    const catalog = found.catalogFile === undefined ? undefined : readCodexCatalogModel(found.catalogFile, found.id);
-    const efforts = [...(catalog?.efforts.length ? catalog.efforts : known?.efforts ?? policy?.efforts ?? [])];
-    const defaultEffort = included(efforts, found.effort)
-        ?? included(efforts, catalog?.defaultEffort)
-        ?? included(efforts, known?.defaultEffort ?? policy?.defaultEffort);
-    const contextWindow = widest(found.contextWindow, known?.contextWindow, policy?.contextWindow, catalog?.contextWindow);
-    return [{
-            id: found.id,
-            name: known?.name ?? found.id,
-            default: true,
-            ...contextWindow === undefined ? {} : { contextWindow },
-            ...efforts.length === 0 ? {} : { efforts },
-            ...defaultEffort === undefined ? {} : { defaultEffort },
-            inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ['text'],
-        }];
+    const configured = new Map(fallback.map(model => [model.id, model]));
+    // The current selection leads the menu. Without one, retain the route's order and default.
+    const ids = new Set();
+    if (found.primary)
+        ids.add(found.primary.id);
+    for (const id of configured.keys())
+        ids.add(id);
+    for (const id of found.models.keys())
+        ids.add(id);
+    for (const [id, row] of catalog ?? [])
+        if (!row.hidden)
+            ids.add(id);
+    return Array.from(ids, id => {
+        const known = configured.get(id);
+        const settings = found.models.get(id);
+        const row = catalog?.get(id);
+        const efforts = [...(row?.efforts.length ? row.efforts : known?.efforts ?? policy?.efforts ?? [])];
+        const defaultEffort = included(efforts, settings?.effort)
+            ?? included(efforts, row?.defaultEffort)
+            ?? included(efforts, (known ?? policy)?.defaultEffort);
+        const contextWindow = Math.max(settings?.contextWindow ?? 0, known?.contextWindow ?? 0, row?.contextWindow ?? 0);
+        return {
+            id,
+            name: known?.name ?? row?.name ?? id,
+            default: found.primary ? found.primary.id === id : known?.default === true,
+            ...contextWindow > 0 && { contextWindow },
+            ...efforts.length > 0 && { efforts },
+            ...defaultEffort && { defaultEffort },
+            inputModalities: known?.inputModalities ?? row?.inputModalities ?? policy?.inputModalities ?? ['text'],
+        };
+    });
 }
 function harnessRoutes(routes, read) {
     return Object.fromEntries(Object.entries(routes).map(([provider, route]) => [provider, {
@@ -130,16 +140,16 @@ export function apply(ctx, config) {
     const read = (route) => {
         if (configFile === undefined)
             return route.models;
-        const derived = readCodexConfigFile(configFile);
+        const derived = readCodexModels(configFile);
         if (derived === undefined) {
             if (!reportedFallback) {
                 reportedFallback = true;
-                ctx.logger.warn(`harness-engine-codex "${resolved.engine}": ${configFile} has no usable model; using configured models`);
+                ctx.logger.warn(`harness-engine-codex "${resolved.engine}": cannot read ${configFile}; using configured models`);
             }
             return route.models;
         }
         reportedFallback = false;
-        return fromConfig(derived, route.models);
+        return fromConfig(derived, readCodexCatalog(catalogPath(configFile, derived.catalogFile)), route.models);
     };
     const routes = harnessRoutes(resolved.routes, read);
     const spec = {
@@ -150,7 +160,9 @@ export function apply(ctx, config) {
         cancelGraceMs: resolved.cancelGraceMs,
         disposeEofGraceMs: resolved.disposeEofGraceMs,
         disposeGraceMs: resolved.disposeGraceMs,
-        spawn: request => ctx.subprocess.spawn(request),
+        spawn: request => ctx.subprocess.spawn(configFile && request.env?.CODEX_HOME === undefined
+            ? { ...request, env: { ...request.env, CODEX_HOME: dirname(configFile) } }
+            : request),
         warn: (message, error) => { ctx.logger.warn(`harness-engine-codex "${resolved.engine}": ${message}: %o`, error); },
     };
     ctx.harness.registerEngine({
@@ -173,7 +185,7 @@ function watchConfig(ctx, engine, file, routes) {
     let previous = catalogKey(routes);
     let timer;
     const watchers = new Map();
-    let catalog = readCodexConfigFile(file)?.catalogFile;
+    let catalog = catalogPath(file, readCodexModels(file)?.catalogFile);
     function changed(dir, filename) {
         const path = filename === null ? undefined : join(dir, filename.toString());
         if (path !== undefined && path !== file && path !== catalog)
@@ -183,9 +195,8 @@ function watchConfig(ctx, engine, file, routes) {
         timer = setTimeout(() => {
             timer = undefined;
             invalidateCodexConfig(file);
-            catalog = readCodexConfigFile(file)?.catalogFile;
-            if (catalog !== undefined)
-                invalidateCodexConfig(catalog);
+            catalog = catalogPath(file, readCodexModels(file)?.catalogFile);
+            invalidateCodexConfig(catalog);
             updateWatchers();
             const next = catalogKey(routes);
             if (next === previous)
@@ -196,9 +207,7 @@ function watchConfig(ctx, engine, file, routes) {
         }, 200);
     }
     function updateWatchers() {
-        const dirs = new Set([dirname(file)]);
-        if (catalog !== undefined)
-            dirs.add(dirname(catalog));
+        const dirs = new Set([dirname(file), dirname(catalog)]);
         for (const [dir, watcher] of watchers) {
             if (dirs.has(dir))
                 continue;

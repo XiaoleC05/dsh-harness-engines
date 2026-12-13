@@ -8,6 +8,7 @@ import { join } from 'node:path'
 
 const state = process.env['MOCK_STATE_DIR']
 if (state !== undefined) appendFileSync(join(state, 'starts.log'), 'start\n')
+if (state !== undefined && process.env.CODEX_HOME) writeFileSync(join(state, 'config-dir'), process.env.CODEX_HOME)
 if (process.env['MOCK_EXIT'] === '1') process.exit(1)
 
 interface Rpc {
@@ -91,6 +92,38 @@ async function finishTurn(message: Rpc): Promise<void> {
   }
   const imageNote = images.length === 0 ? '' : `:images=${images.length}:${images.map(item => item.path?.split(/[\\/]/).pop() ?? '?').join(',')}`
   const prefix = lastOpen === 'resume' ? 'resumed' : 'fresh'
+  if (text === 'spawn-agents' || text === 'finish-agents') {
+    const notify = (method: string, params: object) => send({ jsonrpc: '2.0', method, params })
+    const collab = { type: 'collabAgentToolCall', id: 'call', senderThreadId: threadId, status: 'completed',
+      receiverThreadIds: ['child'], prompt: 'private child instructions' }
+    if (text === 'spawn-agents') {
+      notify('thread/started', { thread: { id: 'unrelated', parentThreadId: 'other', agentNickname: 'Other' } })
+      notify('thread/started', { thread: { id: 'child', parentThreadId: threadId, agentNickname: 'Ada', preview: 'private' } })
+      notify('item/completed', { threadId, turnId: 'old', item: { ...collab, tool: 'spawnAgent', receiverThreadIds: ['stale'] } })
+      notify('item/completed', { threadId, turnId: 'turn-1', item: {
+        ...collab, tool: 'spawnAgent', agentsStates: { child: { status: 'running', message: 'private output' } },
+      } })
+      notify('thread/status/changed', { threadId: 'child', status: { type: 'active', activeFlags: ['waitingOnApproval'] } })
+      for (const method of ['item/started', 'item/completed']) {
+        notify(method, { threadId, turnId: 'turn-1', item: { type: 'subAgentActivity', id: 'sub', agentThreadId: 'second',
+          agentPath: '/root/review', kind: 'started' } })
+      }
+      notify('item/agentMessage/delta', { threadId: 'child', turnId: 'turn-1', delta: 'private output' })
+    } else {
+      notify('turn/completed', { threadId: 'child', turn: { id: 'turn-1', status: 'failed' } })
+      notify('thread/status/changed', { threadId: 'child', status: { type: 'idle' } })
+      notify('item/completed', { threadId, turnId: 'turn-1', item: {
+        ...collab, tool: 'wait', receiverThreadIds: ['second'], agentsStates: { second: { status: 'completed', message: 'private' } },
+      } })
+    }
+  }
+  if (text === 'start-command' || text === 'stop-command') {
+    const method = text === 'start-command' ? 'item/started' : 'item/completed'
+    for (const [id, type, turnId] of [['live', 'commandExecution', 'turn-1'], ['live', 'commandExecution', 'turn-1'],
+      ['file', 'fileChange', 'turn-1'], ['old', 'commandExecution', 'old']]) {
+      send({ jsonrpc: '2.0', method, params: { threadId, turnId, item: { type, id, command: 'private command' } } })
+    }
+  }
   delayedStart = text === 'late-start'
   if (delayedStart || text === 'hang') {
     if (state !== undefined) appendFileSync(join(state, 'busy'), text)
@@ -100,6 +133,23 @@ async function finishTurn(message: Rpc): Promise<void> {
   }
   if (text === 'mixed') {
     send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turn: { id: 'old', status: 'failed' } } })
+  }
+  if (text === 'usage') {
+    const report = (turnId: string, inputTokens: number) => send({
+      jsonrpc: '2.0', method: 'thread/tokenUsage/updated',
+      params: {
+        threadId, turnId,
+        tokenUsage: {
+          modelContextWindow: turnId === 'old' ? 999_000 : 128_000,
+          total: { inputTokens: 40_000, outputTokens: 2000 },
+          last: { inputTokens, outputTokens: 255, cachedInputTokens: 2300, cacheWriteInputTokens: 100, reasoningOutputTokens: 70 },
+        },
+      },
+    })
+    report('turn-1', 5000)
+    report('turn-1', 6000)
+    report('old', 3000)
+    report('turn-1', 10)
   }
   send({ jsonrpc: '2.0', id: message.id, result: { turn: { id: 'turn-1', status: 'in_progress' } } })
   if (text === 'mixed') {

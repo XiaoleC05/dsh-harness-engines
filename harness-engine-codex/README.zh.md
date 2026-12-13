@@ -47,7 +47,9 @@ kind: "package-reference"
             defaultEffort: high
 ```
 
-`configFile` 是 Codex 的 `config.toml`。每次读取目录时使用第一个表之前的顶层 `model`。设置了 `model_catalog_json` 时，该模型的 `supported_reasoning_levels` 是菜单提供的全部推理强度。`model_reasoning_effort` 在属于这些强度时作为默认强度，否则在目录默认值或路由默认值属于该列表时使用它。上下文窗口取路由、`model_context_window`，以及目录的 `context_window` 与 `max_context_window` 中最大的正整数。已知 id 保留该模型的显示名。文件缺失，或没有顶层 model 时，仍使用 `models`。加载本行不会启动 CLI。之后写入该文件，或写入它引用的模型目录文件，会发出 `llm/models-updated`，作曲器重新加载目录。
+指定 `configFile` 后，插件会按模型 ID 合并当前 profile、顶层模型、其他 profile、路由配置和 `model_catalog_json` 里的可见模型。未指定目录时，会查找配置文件旁的 `models_cache.json`。除非路由显式设置 `CODEX_HOME`，CLI 会使用配置文件所在目录。配置文件不可读时仍保留路由模型。修改文件会刷新菜单，无需启动 CLI。
+
+每个模型独立读取上下文上限和支持的推理档位。`model_reasoning_effort` 受支持时优先于目录和路由默认值。菜单显示同一 ID 对应的最大有效窗口。输入框右下角的上下文用量指示器优先采用运行中上报的 `modelContextWindow`，用量按最后一次请求计算。
 
 线程以 `approvalPolicy: on-request` 和 `sandbox: workspace-write` 启动，因此权限请求会到达 Harness。会话选择了推理强度时，`effort` 写在 `turn/start` 上。第一个会话之前先用 Codex CLI 登录。
 

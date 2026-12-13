@@ -113,13 +113,60 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness Codex engine', () => {
+  it('starts the engine with the same Codex directory as the discovered catalog', async () => {
+    const root = directory('dsh-codex-home-')
+    const configFile = join(root, 'config.toml')
+    writeFileSync(configFile, 'model = "m1"\n')
+    const { create, state } = await rig({ configFile })
+    const { agent } = await create('codex-config-dir')
+    await send(agent, 'hello')
+    expect(readFileSync(join(state, 'config-dir'), 'utf8')).toBe(root)
+  })
+
+  it('isolates live commands by session across turns and removes them on completion and release', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('codex-processes')
+    const { agent: other } = await create('codex-unrelated')
+    const status = (target: Agent) => ctx.harness.processStatus(target.id)
+    expect(status(agent)).toBeNull()
+    await send(agent, 'start-command')
+    expect(status(agent)).toMatchObject({ engine: 'Codex', busy: false, children: 1 })
+    expect(status(agent)?.subagents ?? []).toEqual([])
+    expect(status(other)).toBeNull()
+    await send(agent, 'stop-command')
+    expect(status(agent)).toMatchObject({ engine: 'Codex', busy: false, children: 0 })
+    expect(status(agent)?.subagents ?? []).toEqual([])
+  })
+
+  it('tracks child agents separately from commands and never forwards their prompts or messages', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('codex-subagents')
+    const status = () => ctx.harness.processStatus(agent.id)
+    await send(agent, 'spawn-agents')
+    expect(status()?.children).toBe(0)
+    expect(status()?.subagents).toEqual([
+      { id: 'child', name: 'Ada', status: 'waiting' },
+      { id: 'second', name: 'review', status: 'running' },
+    ])
+    await send(agent, 'finish-agents')
+    expect(status()?.subagents).toEqual([
+      { id: 'child', name: 'Ada', status: 'failed' },
+      { id: 'second', name: 'review', status: 'completed' },
+    ])
+    expect(texts(agent)).toEqual(['fresh:spawn-agents', 'fresh:finish-agents'])
+  })
+
   it('releases a process that ignores interruption and resumes on the next turn', { timeout: TIMEOUT }, async () => {
-    const { create, starts, state } = await rig()
+    const { ctx, create, starts, state } = await rig()
     const { agent } = await create('codex-interrupt')
     const pending = send(agent, 'hang')
     await vi.waitFor(() => expect(existsSync(join(state, 'busy'))).toBe(true), { timeout: 10_000 })
+    const status = () => ctx.harness.processStatus(agent.id)
+    expect(status()).toMatchObject({ engine: 'Codex', busy: true, children: 0 })
+    expect(status()?.subagents ?? []).toEqual([])
     agent.cancel({ kind: 'user' })
     await pending
+    expect(status()).toBeNull()
     expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'aborted' } })
     await send(agent, 'next')
     expect(texts(agent).at(-1)).toBe('resumed:next')
@@ -165,6 +212,18 @@ describe('harness Codex engine', () => {
     expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
   })
 
+  it('records only the last valid prompt, disjoint from cache hits, even before the start reply', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('codex-usage')
+    await send(agent, 'usage')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextWindow: 128_000, contextUsed: 6255 })
+    const settled = (await agent.session.readEvents()).find(event => event.type === 'assistant/message')
+    expect(settled?.data.usage).toEqual({
+      inputTokens: 3600, outputTokens: 255, cacheReadTokens: 2300, cacheWriteTokens: 100,
+      reasoningTokens: 70, totalTokens: 6255,
+    })
+  })
+
   it('accepts a command when the harness policy allows it', { timeout: TIMEOUT }, async () => {
     const { create } = await rig({ permission: { presets: {}, fallback: 'allow' } })
     const { agent } = await create('codex-permission')
@@ -186,7 +245,7 @@ describe('harness Codex engine', () => {
     ].join('\n'))
     const { ctx, starts } = await rig({ configFile: file })
     const models = await ctx.llm.listModels('mock')
-    expect(models.map(model => [model.id, model.name])).toEqual([['switch-model', 'switch-model']])
+    expect(models.map(model => [model.id, model.name])).toEqual([['switch-model', 'switch-model'], ['m1', 'Mock']])
     expect(JSON.stringify(models)).not.toContain('secret-token')
     expect(JSON.stringify(models)).not.toContain('hidden-model')
     const resolved = await ctx.llm.resolveModelInfo('mock', 'switch-model')
@@ -201,6 +260,78 @@ describe('harness Codex engine', () => {
     expect((await ctx.llm.listModels('mock')).map(model => [model.id, model.name])).toEqual([['m1', 'Mock']])
     rmSync(file)
     expect((await ctx.llm.listModels('mock')).map(model => model.id)).toEqual(['m1'])
+  })
+
+  it('merges individual catalog rows, profiles and route models by id, keeping only model metadata', async () => {
+    const root = directory('dsh-codex-merged-')
+    const file = join(root, 'config.toml')
+    const catalog = join(root, 'catalog.json')
+    writeFileSync(file, [
+      'model = "primary"',
+      'model_context_window = 1000000',
+      'model_catalog_json = "catalog.json"',
+      'profile = "fast"',
+      '[profiles.fast]',
+      'model = "m1"',
+      'model_context_window = 64000',
+      'model_reasoning_effort = "low"',
+      '[profiles."another.model"]',
+      'model = "from-profile"',
+      'model_context_window = 32000',
+      '[profiles.fast.provider]',
+      'model = "nested"',
+      '[model_providers.example]',
+      'model = "ignored"',
+    ].join('\n'))
+    writeFileSync(catalog, JSON.stringify({ models: [
+      { slug: 'm1', display_name: 'Duplicate', context_window: 8000 },
+      { slug: 'primary' },
+      { slug: ' extra ', display_name: 'Extra', context_window: 128000, max_context_window: 256000,
+        supported_reasoning_levels: [{ effort: 'medium' }], default_reasoning_level: 'medium',
+        input_modalities: ['text', 'image', 'audio'], instructions: 'never displayed' },
+      { id: 'extra', context_window: 999999 },
+      { id: 'bare' },
+      null, { slug: '   ' }, { slug: 'hidden', visibility: 'hide' },
+    ] }))
+    const { ctx, starts } = await rig({ configFile: file })
+    const rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => [row.id, row.name])).toEqual([
+      ['m1', 'Mock'], ['primary', 'primary'], ['from-profile', 'from-profile'], ['extra', 'Extra'], ['bare', 'bare'],
+    ])
+    expect(JSON.stringify(rows)).not.toContain('never displayed')
+    const info = await Promise.all(rows.map(row => ctx.llm.resolveModelInfo('mock', row.id)))
+    expect(info.map(row => row.context?.contextWindow)).toEqual([64000, 1000000, 32000, 256000, undefined])
+    expect(info[0]?.reasoning?.defaultEffort).toBe('low')
+    expect(info[3]?.reasoning?.efforts.map(level => level.id)).toEqual(['medium'])
+    expect(info[3]?.reasoning?.defaultEffort).toBe('medium')
+    expect(info[3]?.inputModalities).toEqual(['text', 'image'])
+    expect(starts()).toEqual([])
+  })
+
+  it('reads a catalog without a primary model and watches additions, removals and path changes', async () => {
+    const root = directory('dsh-codex-catalog-only-')
+    const file = join(root, 'config.toml')
+    const catalog = join(root, 'catalog.json')
+    writeFileSync(file, 'model_catalog_json = "catalog.json"\n')
+    writeFileSync(catalog, JSON.stringify({ models: [{ id: 'extra' }] }))
+    writeFileSync(join(root, 'models_cache.json'), JSON.stringify({ models: [{ id: 'cached' }] }))
+    const { ctx } = await rig({ configFile: file })
+    const ids = async () => (await ctx.llm.listModels('mock')).map(row => row.id)
+    expect(await ids()).toEqual(['m1', 'extra'])
+
+    const updates = vi.fn()
+    ctx.on('llm/models-updated', updates)
+    writeFileSync(catalog, JSON.stringify({ models: [{ id: 'extra' }, { slug: 'added' }] }))
+    await vi.waitFor(() => expect(updates).toHaveBeenCalledWith('mock'), { timeout: 3_000 })
+    expect(await ids()).toEqual(['m1', 'extra', 'added'])
+    writeFileSync(catalog, '{')
+    expect(await ids()).toEqual(['m1'])
+    updates.mockClear()
+    writeFileSync(file, '# default catalog\n')
+    await vi.waitFor(() => expect(updates).toHaveBeenCalledWith('mock'), { timeout: 3_000 })
+    expect(await ids()).toEqual(['m1', 'cached'])
+    writeFileSync(file, 'model = "unterminated')
+    expect(await ids()).toEqual(['m1'])
   })
 
   it('uses a catalog window even when efforts come from the route', async () => {

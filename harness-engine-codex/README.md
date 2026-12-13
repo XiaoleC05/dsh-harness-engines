@@ -47,7 +47,9 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
             defaultEffort: high
 ```
 
-`configFile` is a Codex `config.toml`. Each catalog read uses the top-level `model` field, the one before the first table. `model_catalog_json`, when set, supplies that model's `supported_reasoning_levels`; those are the only efforts the menu offers. `model_reasoning_effort` is the default when it is one of those efforts, and otherwise the catalog default or the route default is when that value is listed. The context window is the greatest positive window among the route, `model_context_window`, and the catalog's `context_window` and `max_context_window`. A known id keeps that model's display name. A missing file, or a file with no top-level model, keeps `models`. Loading the row does not start the CLI. A later write of that file, or of its referenced catalog in another directory, emits `llm/models-updated`, and the composer reloads the catalog.
+When `configFile` is set, the catalog merges the active profile, top-level model, other profiles, configured routes, and visible `model_catalog_json` entries by model ID. Without an explicit catalog, it checks `models_cache.json` alongside the config. The CLI uses the config directory as `CODEX_HOME` unless the route sets it. Unreadable configuration leaves the route models available. File changes refresh the menu without starting the CLI.
+
+Each model keeps its own context capacity and advertised reasoning levels. A supported `model_reasoning_effort` takes precedence over catalog and route defaults. The listed limit uses the greatest positive window for that ID. The meter at the lower right of the composer prefers the live `modelContextWindow` and uses the most recent request's token count.
 
 The thread is started with `approvalPolicy: on-request` and `sandbox: workspace-write`, so permission requests reach the harness. `effort` is sent on `turn/start` when the Session chose one. Sign in with the Codex CLI before the first Session.
 
