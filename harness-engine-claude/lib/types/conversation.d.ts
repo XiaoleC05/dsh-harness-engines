@@ -35,9 +35,10 @@ export interface ClaudeConversationSpec {
  * @param effort - the Session's effort, when chosen.
  * @param resume - recorded Claude session id, when reopening.
  * @param systemPromptFile - file holding the Session's rendered prompt, appended to Claude's own.
+ * @param mcpConfigFile - file holding the MCP servers of this conversation, when the Host offers any.
  * @returns the executable followed by its arguments.
  */
-export declare function claudeArgv(spec: ClaudeConversationSpec, model: string, effort: string | undefined, resume: string | undefined, systemPromptFile?: string): string[];
+export declare function claudeArgv(spec: ClaudeConversationSpec, model: string, effort: string | undefined, resume: string | undefined, systemPromptFile?: string, mcpConfigFile?: string): string[];
 /**
  * Open a Claude Code conversation. A failure releases the process before rejecting.
  * @param spec - engine process settings.

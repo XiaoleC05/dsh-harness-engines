@@ -8,6 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { Session } from '@deepseek-ai/dsh-session';
+import type { HarnessMcpBridge } from './mcp.ts';
 import type { EngineProcessStatus } from './preferences.ts';
 import type { HarnessBinding, HarnessDeliveredRecord, HarnessEngine, HarnessEngineRoute, HarnessEngineSessionRecord, HarnessEngineSessionState } from './types.ts';
 /** Binding and conversation records the harness service owns, passed to each engine route. */
@@ -22,6 +23,7 @@ export declare class EngineRoute {
     private readonly ctx;
     readonly engine: HarnessEngine;
     private readonly records;
+    private readonly bridge;
     /** The adapter registered on `ctx.llm` for every route of the engine. */
     readonly adapter: LlmAdapter;
     private readonly entries;
@@ -32,8 +34,9 @@ export declare class EngineRoute {
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
      * @param engine - validated engine registration.
      * @param records - binding and conversation records owned by the harness service.
+     * @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
      */
-    constructor(ctx: Context, engine: HarnessEngine, records: EngineRecords);
+    constructor(ctx: Context, engine: HarnessEngine, records: EngineRecords, bridge?: HarnessMcpBridge | undefined);
     /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
     processStatus(sessionId: string): EngineProcessStatus | null;
     /**
@@ -67,6 +70,7 @@ export declare class EngineRoute {
      * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
      * native loop. Several engines keep their own system prompt: the rendered text is appended there.
      * @param agent - Agent whose Session and preset the prompt describes.
+     * @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
      * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
      */
     private instructionsOf;

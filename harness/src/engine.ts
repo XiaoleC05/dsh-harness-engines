@@ -28,6 +28,7 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { stepFailure } from './error.ts'
+import type { HarnessMcpBridge } from './mcp.ts'
 import type { EngineProcessStatus } from './preferences.ts'
 import { formatContextWindow } from './context-window.ts'
 import type {
@@ -51,17 +52,21 @@ import type {
 const NO_RETRY: ResolvedRetryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy')
 
 /**
- * Trailing note of the rendered Session prompt: an engine runs its own toolset, so plugin tools
- * named by the preset are unavailable and the model must not pretend to call them.
+ * Trailing note of the rendered Session prompt: an engine runs its own toolset, so the note names
+ * either the mounted plugin tools or the ones this engine cannot reach.
  * @param displayName - engine name shown in the Session header.
+ * @param mcpMounted - whether the Host mounted its plugin tools as an MCP server for this conversation.
  * @returns the adapter note.
  */
-function engineNotice(displayName: string): string {
+function engineNotice(displayName: string, mcpMounted: boolean): string {
+  const tools = mcpMounted
+    ? 'DeepSeek Harness plugin tools are mounted as the MCP server `dsh` (some clients prefix their names, such as `mcp__dsh__memory_search`): memory, confluence, skill, web, github_workflow and todo_write run inside this very Session, so call them like any other tool.'
+    : 'DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it.'
   return [
     '## Execution environment',
     '',
     `This Session runs on the ${displayName} engine. The rules, stages, and acceptance standards above still govern your work and take precedence over your harness defaults.`,
-    'You can use only the tools this CLI provides. DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it.',
+    tools,
   ].join('\n')
 }
 
@@ -270,11 +275,13 @@ export class EngineRoute {
    * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
    * @param engine - validated engine registration.
    * @param records - binding and conversation records owned by the harness service.
+   * @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
    */
   constructor(
     private readonly ctx: Context,
     readonly engine: HarnessEngine,
     private readonly records: EngineRecords,
+    private readonly bridge: HarnessMcpBridge | undefined = undefined,
   ) {
     this.adapter = new EngineRouteAdapter(this)
   }
@@ -452,14 +459,15 @@ export class EngineRoute {
    * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
    * native loop. Several engines keep their own system prompt: the rendered text is appended there.
    * @param agent - Agent whose Session and preset the prompt describes.
+   * @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
    * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
    */
-  private async instructionsOf(agent: Agent): Promise<string | undefined> {
+  private async instructionsOf(agent: Agent, mcpMounted: boolean): Promise<string | undefined> {
     const systemPrompt = this.ctx.get('systemPrompt')
     if (systemPrompt === undefined) return undefined
     try {
       const text = renderPrompt(await systemPrompt.assemble({ agent, session: agent.session })).trim()
-      return text.length === 0 ? undefined : `${text}\n\n${engineNotice(this.engine.displayName)}`
+      return text.length === 0 ? undefined : `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`
     } catch (error: unknown) {
       // A malformed section must not take the engine conversation down with it.
       this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error)
@@ -484,7 +492,8 @@ export class EngineRoute {
     const route = this.route(options.provider)
     const cwd = previous?.cwd ?? this.directoryOf(agent)
     const env = await this.environment(route)
-    const instructions = await this.instructionsOf(agent)
+    const endpoint = await this.bridge?.endpointFor(agent)
+    const instructions = await this.instructionsOf(agent, endpoint !== undefined)
     signal.throwIfAborted()
     const conversation = await this.engine.open({
       agent,
@@ -494,9 +503,11 @@ export class EngineRoute {
       cwd,
       env,
       ...instructions === undefined ? {} : { instructions },
+      ...endpoint === undefined ? {} : { mcpServers: [{ name: 'dsh', url: endpoint.url, headers: endpoint.headers }] },
       ...previous === undefined ? {} : { resume: { externalSessionId: previous.externalSessionId } },
       signal,
     })
+    if (endpoint !== undefined) void conversation.closed.then(() => { void endpoint.close() })
     try {
       signal.throwIfAborted()
       if (this.closing || this.ctx.agents.get(agent.id) !== agent) {
@@ -505,6 +516,7 @@ export class EngineRoute {
       this.rememberConversation(agent, conversation.externalSessionId, cwd)
     } catch (error: unknown) {
       await conversation.close()
+      await endpoint?.close()
       throw error
     }
     const entry: PoolEntry = { agent, conversation, cwd, idle: undefined }

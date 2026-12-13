@@ -75,6 +75,10 @@ Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), whic
 
 The thread receives the Session's rendered prompt as `developerInstructions` on both `thread/start` and `thread/resume`, so a resumed thread keeps the same mode. Codex keeps its own base instructions and tool set.
 
+#### MCP servers
+
+Tools the Host offers for this conversation ride the command line as `-c mcp_servers.<name>.url=...`, because the process runs with the Session's own Codex directory. The endpoint URL carries its token, so no header entry is needed.
+
 #### KV Cache effect
 
 The app-server process stays up between turns, so the thread keeps its context. After an idle release, `thread/resume` continues the stored thread.

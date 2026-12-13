@@ -26,6 +26,9 @@
 /dsh-harness-engine-codex/model-experience/system-prompt:
   en: 509769fa3ff1f0aa
   zh: 523845abd02bdda1
+/dsh-harness-engine-codex/model-experience/mcp-servers:
+  en: 255990c4c6bb815a
+  zh: 923aac572038fcf5
 /dsh-harness-engine-codex/model-experience/kv-cache-effect:
   en: d5141eb5a9798c6e
   zh: e067bee7346b24cf

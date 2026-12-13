@@ -128,6 +128,15 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness ACP engine', () => {
+  it('mounts the Host tool endpoint on the session it creates', async () => {
+    const { state, create } = await rig()
+    const { agent } = await create('acp-mcp')
+    await send(agent, 'hello')
+    expect(JSON.parse(readFileSync(join(state, 'mcp.json'), 'utf8'))).toEqual([
+      { type: 'http', name: 'dsh', url: expect.stringContaining('/mcp?token='), headers: [] },
+    ])
+  })
+
   it('replaces the context reading after compaction without billing it as a new request', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('acp-usage')

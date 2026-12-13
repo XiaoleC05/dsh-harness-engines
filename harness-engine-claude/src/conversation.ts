@@ -14,6 +14,7 @@ import type { Readable, Writable } from 'node:stream'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import type {
   HarnessEngineConversation,
+  HarnessEngineMcpServer,
   HarnessEngineOpenRequest,
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
@@ -72,6 +73,7 @@ interface ActiveTurn {
  * @param effort - the Session's effort, when chosen.
  * @param resume - recorded Claude session id, when reopening.
  * @param systemPromptFile - file holding the Session's rendered prompt, appended to Claude's own.
+ * @param mcpConfigFile - file holding the MCP servers of this conversation, when the Host offers any.
  * @returns the executable followed by its arguments.
  */
 export function claudeArgv(
@@ -80,13 +82,44 @@ export function claudeArgv(
   effort: string | undefined,
   resume: string | undefined,
   systemPromptFile?: string,
+  mcpConfigFile?: string,
 ): string[] {
   const args = [...spec.args, '--model', model]
   if (effort !== undefined) args.push('--effort', effort)
   if (resume !== undefined) args.push('--resume', resume)
   // A file keeps a long prompt off the command line, which Windows caps at about 32k characters.
   if (systemPromptFile !== undefined) args.push('--append-system-prompt-file', systemPromptFile)
+  // The profile's own MCP servers stay, because the config is not declared strict.
+  if (mcpConfigFile !== undefined) args.push('--mcp-config', mcpConfigFile)
   return [spec.command, ...args]
+}
+
+/**
+ * Write a temporary file holding conversation settings that must not sit on the command line.
+ * @param contents - file contents.
+ * @param suffix - file extension that names the format.
+ * @returns the absolute file path.
+ */
+async function writeTemporary(contents: string, suffix: string): Promise<string> {
+  const file = join(tmpdir(), `dsh-harness-${process.pid}-${randomUUID()}${suffix}`)
+  await writeFile(file, contents, 'utf8')
+  return file
+}
+
+/**
+ * The Claude Code MCP configuration of this conversation.
+ * @param servers - endpoints the Host offers, if any.
+ * @returns file contents, or undefined when a conversation mounts none.
+ */
+function mcpConfig(servers: readonly HarnessEngineMcpServer[] | undefined): string | undefined {
+  if (servers === undefined || servers.length === 0) return undefined
+  return JSON.stringify({
+    mcpServers: Object.fromEntries(servers.map(server => [server.name, {
+      type: 'http',
+      url: server.url,
+      ...server.headers === undefined ? {} : { headers: server.headers },
+    }])),
+  })
 }
 
 /**
@@ -96,16 +129,14 @@ export function claudeArgv(
  */
 async function writeInstructions(instructions: string | undefined): Promise<string | undefined> {
   if (instructions === undefined) return undefined
-  const file = join(tmpdir(), `dsh-harness-brief-${process.pid}-${randomUUID()}.md`)
-  await writeFile(file, instructions, 'utf8')
-  return file
+  return writeTemporary(instructions, '.md')
 }
 
 /**
- * Remove a prompt file; a file already gone needs no report.
- * @param file - path written by {@link writeInstructions}.
+ * Remove a temporary file; a file already gone needs no report.
+ * @param file - path written by {@link writeTemporary}.
  */
-async function removeInstructions(file: string | undefined): Promise<void> {
+async function removeFile(file: string | undefined): Promise<void> {
   if (file === undefined) return
   await rm(file, { force: true }).catch(() => undefined)
 }
@@ -267,20 +298,28 @@ export async function openClaudeConversation(
   request: HarnessEngineOpenRequest,
 ): Promise<HarnessEngineConversation> {
   request.signal.throwIfAborted()
-  const brief = await writeInstructions(request.instructions).catch((error: unknown) => {
-    throw new ClaudeEngineError(`${spec.displayName} could not prepare its system prompt: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error })
-  })
+  let brief: string | undefined
+  let mcpFile: string | undefined
+  try {
+    brief = await writeInstructions(request.instructions)
+    const config = mcpConfig(request.mcpServers)
+    mcpFile = config === undefined ? undefined : await writeTemporary(config, '.json')
+  } catch (error: unknown) {
+    await removeFile(brief)
+    throw new ClaudeEngineError(`${spec.displayName} could not prepare its conversation settings: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error })
+  }
   let child: SubprocessHandle
   try {
     child = spec.spawn({
-      argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief),
+      argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief, mcpFile),
       cwd: request.cwd,
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
       graceMs: spec.disposeGraceMs,
       env: request.env,
     })
   } catch (error: unknown) {
-    await removeInstructions(brief)
+    await removeFile(brief)
+    await removeFile(mcpFile)
     throw new ClaudeEngineError(`${spec.displayName} could not start: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error })
   }
   if (child.stdin === undefined || child.stdout === undefined) {
@@ -301,7 +340,8 @@ export async function openClaudeConversation(
         try {
           await session.close()
         } finally {
-          await removeInstructions(brief)
+          await removeFile(brief)
+          await removeFile(mcpFile)
         }
       },
       turn: turn => session.turn(turn),
@@ -312,7 +352,8 @@ export async function openClaudeConversation(
     } catch (closeError: unknown) {
       spec.warn(`${spec.displayName} startup cleanup failed`, closeError)
     }
-    await removeInstructions(brief)
+    await removeFile(brief)
+    await removeFile(mcpFile)
     throw error
   }
 }

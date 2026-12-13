@@ -120,6 +120,10 @@ Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), whic
 
 ACP carries no system prompt, so a new session's first `session/prompt` leads with the Session's rendered prompt; a resumed session keeps the copy already in its history. The agent keeps its own system prompt and tool set.
 
+#### MCP servers
+
+Tools the Host offers for this conversation travel in the `mcpServers` list of `session/new`, `session/resume`, and `session/load`, each as an `http` server named `dsh`. The URL already carries its token, so the header list stays empty; the agent mounts them itself and keeps its own servers.
+
 #### KV Cache effect
 
 The agent process and its ACP session persist between turns, so the agent can reuse its cache; after an idle release, the resumed session continues the agent's stored context.

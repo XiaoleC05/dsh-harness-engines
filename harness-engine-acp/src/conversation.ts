@@ -12,6 +12,7 @@ import {
   PROTOCOL_VERSION,
   type ContentBlock as AcpContentBlock,
   type InitializeResponse,
+  type McpServer,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
@@ -359,12 +360,12 @@ export async function openAcpConversation(
       if (method === 'load' && capabilities?.loadSession !== true) continue
       try {
         if (method === 'resume') {
-          const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session resume')
+          const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers }), 'session resume')
           return result.configOptions
         } else {
           loading = true
           try {
-            const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session load')
+            const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers }), 'session load')
             return result?.configOptions
           } finally {
             loading = false
@@ -385,6 +386,14 @@ export async function openAcpConversation(
     )
   }
 
+  // Endpoints the Host offers ride the session, where ACP mounts its MCP servers. The URL already
+  // carries the endpoint token, so the header list stays empty.
+  const mcpServers: McpServer[] = (request.mcpServers ?? []).map(server => ({
+    type: 'http' as const,
+    name: server.name,
+    url: server.url,
+    headers: [],
+  }))
   try {
     const initialized = await during(agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
@@ -393,7 +402,7 @@ export async function openAcpConversation(
     acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true
     let advertised: SessionConfigOption[] | null | undefined
     if (request.resume === undefined) {
-      const created = await authenticated(() => agent.request(methods.agent.session.new, { cwd: request.cwd, mcpServers: [] }), 'session creation')
+      const created = await authenticated(() => agent.request(methods.agent.session.new, { cwd: request.cwd, mcpServers }), 'session creation')
       const id: unknown = Reflect.get(created, 'sessionId')
       if (typeof id !== 'string' || id.length === 0) {
         throw new AcpEngineError(`${spec.displayName} created a session without an id.`, 'HARNESS_ENGINE_START_FAILED')

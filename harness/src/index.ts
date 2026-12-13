@@ -31,6 +31,7 @@ import {
   type HarnessEngineChoice,
   type HarnessEngineRoster,
 } from './records.ts'
+import { DEFAULT_MCP_TOOLS, HarnessMcpBridge } from './mcp.ts'
 import type { HarnessBinding, HarnessEngine } from './types.ts'
 
 export { HarnessEngineError } from './error.ts'
@@ -68,6 +69,16 @@ export interface Config {
   nativeDefault?: ConfiguredModel | undefined
   /** Per-engine defaults and model edits in the active desktop profile. */
   enginePreferences?: EnginePreferences[]
+  /**
+   * Loopback MCP endpoint that offers Host tools to engine conversations.
+   * Enabled unless `enabled` is false; `tools` replaces the default name list.
+   */
+  mcp?: {
+    /** Whether engine conversations receive the endpoint. */
+    enabled?: boolean
+    /** Candidate tool names; a name no tool registers for the Session is skipped. */
+    tools?: readonly string[]
+  } | undefined
 }
 
 /** One registered engine and the route that answers it. */
@@ -112,25 +123,37 @@ export class HarnessService extends Service {
       model: z.string().min(1).required(),
       reasoningEffort: z.string().min(1),
     }), z.const(undefined)]).description('Model the engine button records when DeepSeek Harness is chosen.'),
+    mcp: z.object({
+      enabled: z.boolean(),
+      tools: z.array(z.string().min(1)),
+    }).description('Offer Host tools to engine conversations over a loopback MCP endpoint.'),
   })
 
   private bindingHandle!: ProjectionHandle<BindingState | null>
   private conversationHandle!: ProjectionHandle<EngineSessionsState>
   private readonly owner: Context
   private readonly engines = new Map<string, EngineEntry>()
+  private readonly bridge: HarnessMcpBridge | undefined
 
   /**
    * @param ctx - Host context carrying Agents, LLM, and Session projections.
    * @param config - validated harness settings.
    */
-  constructor(ctx: Context, public config: Pick<Config, 'nativeDefault'> & { enginePreferences: Volatile<EnginePreferences[]> }) {
+  constructor(ctx: Context, public config: Pick<Config, 'nativeDefault' | 'mcp'> & { enginePreferences: Volatile<EnginePreferences[]> }) {
     super(ctx, 'harness')
     this.owner = ctx
+    this.bridge = (config.mcp?.enabled ?? true)
+      ? new HarnessMcpBridge(ctx, {
+        tools: config.mcp?.tools ?? DEFAULT_MCP_TOOLS,
+        warn: (message, error) => { ctx.logger.warn(`${message}: %o`, error) },
+      })
+      : undefined
   }
 
   protected async [Service.init](): Promise<void> {
     const ctx = this.owner
     await prepareHostRuntime(ctx)
+    ctx.effect(() => () => this.bridge?.stop(), 'harness mcp bridge')
     this.bindingHandle = await ctx.sessionProjections.register(bindingProjection)
     this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection)
     await ctx.sessionProjections.register(enginesProjection(() => this.roster()))
@@ -203,7 +226,7 @@ export class HarnessService extends Service {
     }
     return this.ctx.effect(() => {
       this.assertRegistrable(engine)
-      const route = new EngineRoute(this.owner, engine, records)
+      const route = new EngineRoute(this.owner, engine, records, this.bridge)
       const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter)
       this.engines.set(engine.id, { engine, route, source })
       return async () => {

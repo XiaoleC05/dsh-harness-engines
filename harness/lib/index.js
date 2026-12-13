@@ -7,13 +7,16 @@ import { pathToFileURL } from "node:url";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
 import { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { z as z$1 } from "zod";
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
+import { createServer } from "node:http";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { Server } from "@modelcontextprotocol/server";
 //#region lib/types/error.js
 /** Machine-routable harness binding and engine failures. @module */
 /** `LlmError` of the Host that owns the agent loop, so `instanceof` keeps the harness code. */
@@ -239,17 +242,19 @@ const NO_RETRY = resolveRetryPolicy({
 	maxRetries: 0
 }, "harness engine route retryPolicy");
 /**
-* Trailing note of the rendered Session prompt: an engine runs its own toolset, so plugin tools
-* named by the preset are unavailable and the model must not pretend to call them.
+* Trailing note of the rendered Session prompt: an engine runs its own toolset, so the note names
+* either the mounted plugin tools or the ones this engine cannot reach.
 * @param displayName - engine name shown in the Session header.
+* @param mcpMounted - whether the Host mounted its plugin tools as an MCP server for this conversation.
 * @returns the adapter note.
 */
-function engineNotice(displayName) {
+function engineNotice(displayName, mcpMounted) {
+	const tools = mcpMounted ? "DeepSeek Harness plugin tools are mounted as the MCP server `dsh` (some clients prefix their names, such as `mcp__dsh__memory_search`): memory, confluence, skill, web, github_workflow and todo_write run inside this very Session, so call them like any other tool." : "DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it.";
 	return [
 		"## Execution environment",
 		"",
 		`This Session runs on the ${displayName} engine. The rules, stages, and acceptance standards above still govern your work and take precedence over your harness defaults.`,
-		"You can use only the tools this CLI provides. DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it."
+		tools
 	].join("\n");
 }
 /** Chunks produced by engine callbacks, drained by the adapter stream in order. */
@@ -455,6 +460,7 @@ var EngineRoute = class {
 	ctx;
 	engine;
 	records;
+	bridge;
 	/** The adapter registered on `ctx.llm` for every route of the engine. */
 	adapter;
 	entries = /* @__PURE__ */ new Map();
@@ -465,11 +471,13 @@ var EngineRoute = class {
 	* @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
 	* @param engine - validated engine registration.
 	* @param records - binding and conversation records owned by the harness service.
+	* @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
 	*/
-	constructor(ctx, engine, records) {
+	constructor(ctx, engine, records, bridge = void 0) {
 		this.ctx = ctx;
 		this.engine = engine;
 		this.records = records;
+		this.bridge = bridge;
 		this.adapter = new EngineRouteAdapter(this);
 	}
 	/** Observe only the live engine for this Session. This never opens or wakes a conversation. */
@@ -627,9 +635,10 @@ var EngineRoute = class {
 	* Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
 	* native loop. Several engines keep their own system prompt: the rendered text is appended there.
 	* @param agent - Agent whose Session and preset the prompt describes.
+	* @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
 	* @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
 	*/
-	async instructionsOf(agent) {
+	async instructionsOf(agent, mcpMounted) {
 		const systemPrompt = this.ctx.get("systemPrompt");
 		if (systemPrompt === void 0) return void 0;
 		try {
@@ -637,7 +646,7 @@ var EngineRoute = class {
 				agent,
 				session: agent.session
 			})).trim();
-			return text.length === 0 ? void 0 : `${text}\n\n${engineNotice(this.engine.displayName)}`;
+			return text.length === 0 ? void 0 : `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`;
 		} catch (error) {
 			this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error);
 			return;
@@ -655,7 +664,8 @@ var EngineRoute = class {
 		const route = this.route(options.provider);
 		const cwd = previous?.cwd ?? this.directoryOf(agent);
 		const env = await this.environment(route);
-		const instructions = await this.instructionsOf(agent);
+		const endpoint = await this.bridge?.endpointFor(agent);
+		const instructions = await this.instructionsOf(agent, endpoint !== void 0);
 		signal.throwIfAborted();
 		const conversation = await this.engine.open({
 			agent,
@@ -665,8 +675,16 @@ var EngineRoute = class {
 			cwd,
 			env,
 			...instructions === void 0 ? {} : { instructions },
+			...endpoint === void 0 ? {} : { mcpServers: [{
+				name: "dsh",
+				url: endpoint.url,
+				headers: endpoint.headers
+			}] },
 			...previous === void 0 ? {} : { resume: { externalSessionId: previous.externalSessionId } },
 			signal
+		});
+		if (endpoint !== void 0) conversation.closed.then(() => {
+			endpoint.close();
 		});
 		try {
 			signal.throwIfAborted();
@@ -674,6 +692,7 @@ var EngineRoute = class {
 			this.rememberConversation(agent, conversation.externalSessionId, cwd);
 		} catch (error) {
 			await conversation.close();
+			await endpoint?.close();
 			throw error;
 		}
 		const entry = {
@@ -1287,6 +1306,278 @@ function enginesProjection(read) {
 	};
 }
 //#endregion
+//#region lib/types/mcp.js
+/**
+* Loopback MCP endpoint that offers selected Host tools to one engine conversation.
+*
+* An engine runs its own toolset, so the Session's plugin tools are unreachable from it. Each
+* conversation receives the address of this endpoint, whose bearer token names the Agent the
+* calls run for: a tool call lands in the Session the engine is answering, not in a helper Agent.
+* @module
+*/
+/** Tool names the bridge offers when a profile configures none. */
+const DEFAULT_MCP_TOOLS = [
+	"memory_search",
+	"memory_save",
+	"memory_list",
+	"memory_read",
+	"confluence_board",
+	"confluence_context",
+	"confluence_inbox",
+	"confluence_memory",
+	"confluence_profile",
+	"confluence_recall",
+	"confluence_send",
+	"confluence_style",
+	"skill",
+	"web_search",
+	"web_fetch",
+	"github_workflow",
+	"todo_write"
+];
+const MCP_PATH = "/mcp";
+const SERVER_NAME = "dsh_harness";
+const INSTRUCTIONS = "DeepSeek Harness tools for this Session: memory, confluence, skill, web, github_workflow and todo_write run inside the Session the conversation answers. Call them like any other tool; a call that needs a decision from the user waits for one.";
+/** The bearer token of a request, from the Authorization header or the `token` query parameter. */
+function tokenOf(request, url) {
+	const header = request.headers.authorization;
+	if (header !== void 0) {
+		const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+		if (match?.[1] !== void 0) return match[1];
+	}
+	return url.searchParams.get("token") ?? "";
+}
+/** Present one canonical tool result as MCP content; blocks MCP cannot carry are sent as JSON text. */
+function callResult(content, isError) {
+	const blocks = content.map((block) => block.type === "text" ? {
+		type: "text",
+		text: block.text
+	} : {
+		type: "text",
+		text: JSON.stringify(block)
+	});
+	return {
+		content: blocks.length === 0 ? [{
+			type: "text",
+			text: isError ? "The tool failed without output." : "Done."
+		}] : blocks,
+		...isError ? { isError: true } : {}
+	};
+}
+/**
+* One loopback MCP endpoint per engine conversation. The listener starts on the first request for an
+* endpoint, binds 127.0.0.1 on a free port, and every request is answered by a fresh stateless
+* protocol connection scoped to that token's Agent.
+*/
+var HarnessMcpBridge = class {
+	ctx;
+	options;
+	records = /* @__PURE__ */ new Map();
+	byAgent = /* @__PURE__ */ new Map();
+	listener;
+	origin;
+	starting;
+	/**
+	* @param ctx - Host context with the tool registry the calls run against.
+	* @param options - Candidate tool names and the diagnostic sink.
+	*/
+	constructor(ctx, options) {
+		this.ctx = ctx;
+		this.options = options;
+	}
+	/**
+	* The address of one Agent's endpoint, started on first use.
+	* @param agent - Agent whose Session receives the calls.
+	* @returns the endpoint, or undefined when the Host has no tool registry.
+	*/
+	async endpointFor(agent) {
+		if (this.ctx.get("tools") === void 0) return void 0;
+		const existing = this.byAgent.get(agent.id);
+		if (existing !== void 0) return existing;
+		const origin = await this.ensureListener();
+		const token = randomBytes(32).toString("hex");
+		const endpoint = {
+			url: `${origin}${MCP_PATH}?token=${token}`,
+			headers: { authorization: `Bearer ${token}` },
+			close: async () => {
+				await this.closeRecord(record);
+			}
+		};
+		const record = {
+			token,
+			agent,
+			tools: this.options.tools,
+			servers: /* @__PURE__ */ new Set(),
+			endpoint,
+			closed: false
+		};
+		this.records.set(token, record);
+		this.byAgent.set(agent.id, endpoint);
+		return endpoint;
+	}
+	/** Stop the listener and drop every token. */
+	async stop() {
+		for (const record of [...this.records.values()]) await this.closeRecord(record);
+		const listener = this.listener;
+		this.listener = void 0;
+		this.origin = void 0;
+		this.starting = void 0;
+		if (listener === void 0) return;
+		await new Promise((resolve) => {
+			listener.close(() => {
+				resolve();
+			});
+		});
+	}
+	async closeRecord(record) {
+		if (record.closed) return;
+		record.closed = true;
+		this.records.delete(record.token);
+		if (this.byAgent.get(record.agent.id) === record.endpoint) this.byAgent.delete(record.agent.id);
+		for (const server of record.servers) await server.close().catch(() => void 0);
+		record.servers.clear();
+	}
+	async ensureListener() {
+		if (this.origin !== void 0) return this.origin;
+		this.starting ??= new Promise((resolve, reject) => {
+			const listener = createServer((request, response) => {
+				this.handle(request, response).catch((error) => {
+					this.options.warn("harness mcp request failed", error);
+					if (!response.headersSent) response.writeHead(500);
+					response.end("harness mcp request failed");
+				});
+			});
+			listener.once("error", reject);
+			listener.listen(0, "127.0.0.1", () => {
+				const address = listener.address();
+				if (address === null || typeof address === "string") {
+					reject(/* @__PURE__ */ new Error("harness mcp listener has no TCP address"));
+					return;
+				}
+				this.listener = listener;
+				this.origin = `http://127.0.0.1:${address.port}`;
+				resolve(this.origin);
+			});
+		}).catch((error) => {
+			this.starting = void 0;
+			throw error;
+		});
+		return this.starting;
+	}
+	async handle(request, response) {
+		const url = new URL(request.url ?? "/", this.origin ?? "http://127.0.0.1");
+		if (url.pathname !== MCP_PATH) {
+			response.writeHead(404).end("not found");
+			return;
+		}
+		const record = this.records.get(tokenOf(request, url));
+		if (record === void 0) {
+			response.writeHead(401).end("unknown token");
+			return;
+		}
+		const server = this.connection(record);
+		const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: void 0 });
+		try {
+			await server.connect(transport);
+			await transport.handleRequest(request, response);
+		} finally {
+			record.servers.delete(server);
+			await transport.close().catch(() => void 0);
+			await server.close().catch(() => void 0);
+		}
+	}
+	/** The protocol connection of one request: tool listing and calls for the token's Agent. */
+	connection(record) {
+		const server = new Server({
+			name: SERVER_NAME,
+			version: "1.0.0"
+		}, {
+			capabilities: { tools: {} },
+			instructions: INSTRUCTIONS
+		});
+		record.servers.add(server);
+		server.setRequestHandler("tools/list", () => ({ tools: this.tools(record) }));
+		server.setRequestHandler("tools/call", (request, extra) => this.call(record, request.params.name, request.params.arguments ?? {}, extra.mcpReq.signal));
+		return server;
+	}
+	/** Definitions of the configured names the Agent can call right now, as MCP tools. */
+	tools(record) {
+		const tools = this.ctx.get("tools");
+		if (tools === void 0) return [];
+		const listed = [];
+		for (const name of record.tools) {
+			const definition = this.definition(tools, name, record.agent);
+			if (definition === void 0) continue;
+			listed.push({
+				name: definition.name,
+				description: definition.description,
+				inputSchema: definition.parameters
+			});
+		}
+		return listed;
+	}
+	definition(tools, name, agent) {
+		try {
+			return tools.get(name, agent);
+		} catch (error) {
+			this.options.warn(`harness mcp: tool ${name} is ambiguous for this Session`, error);
+			return;
+		}
+	}
+	async call(record, name, args, signal) {
+		const tools = this.ctx.get("tools");
+		if (tools === void 0) return {
+			content: [{
+				type: "text",
+				text: "The Host has no tool registry."
+			}],
+			isError: true
+		};
+		if (!record.tools.includes(name)) return {
+			content: [{
+				type: "text",
+				text: `unknown tool ${JSON.stringify(name)}`
+			}],
+			isError: true
+		};
+		if (this.definition(tools, name, record.agent) === void 0) return {
+			content: [{
+				type: "text",
+				text: `unknown tool ${JSON.stringify(name)}`
+			}],
+			isError: true
+		};
+		try {
+			const outcome = (await tools.execute({
+				calls: [{
+					type: "tool-call",
+					id: brandString(`mcp-${randomUUID()}`),
+					name,
+					arguments: JSON.stringify(args)
+				}],
+				agent: record.agent,
+				signal
+			})).results[0];
+			if (outcome === void 0) return {
+				content: [{
+					type: "text",
+					text: "The tool registry settled without a result."
+				}],
+				isError: true
+			};
+			return callResult(outcome.result.content, outcome.result.isError);
+		} catch (error) {
+			return {
+				content: [{
+					type: "text",
+					text: `The tool call failed: ${error instanceof Error ? error.message : String(error)}`
+				}],
+				isError: true
+			};
+		}
+	}
+};
+//#endregion
 //#region lib/types/index.js
 /**
 * Per-Session harness binding. The first model step of every Session records its engine, preset, and model route;
@@ -1325,12 +1616,17 @@ var HarnessService = class extends Service {
 			provider: z.string().min(1).required(),
 			model: z.string().min(1).required(),
 			reasoningEffort: z.string().min(1)
-		}), z.const(void 0)]).description("Model the engine button records when DeepSeek Harness is chosen.")
+		}), z.const(void 0)]).description("Model the engine button records when DeepSeek Harness is chosen."),
+		mcp: z.object({
+			enabled: z.boolean(),
+			tools: z.array(z.string().min(1))
+		}).description("Offer Host tools to engine conversations over a loopback MCP endpoint.")
 	});
 	bindingHandle;
 	conversationHandle;
 	owner;
 	engines = /* @__PURE__ */ new Map();
+	bridge;
 	/**
 	* @param ctx - Host context carrying Agents, LLM, and Session projections.
 	* @param config - validated harness settings.
@@ -1339,10 +1635,17 @@ var HarnessService = class extends Service {
 		super(ctx, "harness");
 		this.config = config;
 		this.owner = ctx;
+		this.bridge = config.mcp?.enabled ?? true ? new HarnessMcpBridge(ctx, {
+			tools: config.mcp?.tools ?? DEFAULT_MCP_TOOLS,
+			warn: (message, error) => {
+				ctx.logger.warn(`${message}: %o`, error);
+			}
+		}) : void 0;
 	}
 	async [Service.init]() {
 		const ctx = this.owner;
 		await prepareHostRuntime(ctx);
+		ctx.effect(() => () => this.bridge?.stop(), "harness mcp bridge");
 		this.bindingHandle = await ctx.sessionProjections.register(bindingProjection);
 		this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection);
 		await ctx.sessionProjections.register(enginesProjection(() => this.roster()));
@@ -1415,7 +1718,7 @@ var HarnessService = class extends Service {
 		};
 		return this.ctx.effect(() => {
 			this.assertRegistrable(engine);
-			const route = new EngineRoute(this.owner, engine, records);
+			const route = new EngineRoute(this.owner, engine, records, this.bridge);
 			const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter);
 			this.engines.set(engine.id, {
 				engine,

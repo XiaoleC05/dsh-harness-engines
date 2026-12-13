@@ -129,6 +129,20 @@ describe('harness Claude Code engine', () => {
     await vi.waitFor(() => expect(existsSync(file)).toBe(false), { timeout: 10_000 })
   })
 
+  it('mounts the Host tool endpoint from a config file it removes with the process', { timeout: TIMEOUT }, async () => {
+    const { create, starts } = await rig()
+    const handle = await create('claude-mcp')
+    await send(handle.agent, 'hello')
+    const argv = (starts().at(-1) ?? '').split(' ')
+    const at = argv.indexOf('--mcp-config')
+    expect(at).toBeGreaterThan(-1)
+    const file = argv[at + 1] ?? ''
+    const config = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers?: Record<string, unknown> }
+    expect(config.mcpServers?.['dsh']).toMatchObject({ type: 'http', url: expect.stringContaining('/mcp?token=') })
+    await handle.dispose()
+    await vi.waitFor(() => expect(existsSync(file)).toBe(false), { timeout: 10_000 })
+  })
+
   it('uses the latest parent message with its cache and resolved model window across tool calls and streams', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('claude-usage')

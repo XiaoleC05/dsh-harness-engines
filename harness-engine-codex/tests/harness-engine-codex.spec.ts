@@ -133,6 +133,15 @@ describe('harness Codex engine', () => {
     expect(thread.params?.developerInstructions).toContain('Codex')
   })
 
+  it('mounts the Host tool endpoint through config overrides', { timeout: TIMEOUT }, async () => {
+    const { create, starts } = await rig()
+    const { agent } = await create('codex-mcp')
+    await send(agent, 'hello')
+    const argv = starts().at(-1) ?? ''
+    expect(argv).toContain('-c mcp_servers.dsh.url="http://127.0.0.1:')
+    expect(argv).toContain('token=')
+  })
+
   it('isolates live commands by session across turns and removes them on completion and release', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('codex-processes')

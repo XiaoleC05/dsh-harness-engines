@@ -36,6 +36,16 @@ export interface Config {
     nativeDefault?: ConfiguredModel | undefined;
     /** Per-engine defaults and model edits in the active desktop profile. */
     enginePreferences?: EnginePreferences[];
+    /**
+     * Loopback MCP endpoint that offers Host tools to engine conversations.
+     * Enabled unless `enabled` is false; `tools` replaces the default name list.
+     */
+    mcp?: {
+        /** Whether engine conversations receive the endpoint. */
+        enabled?: boolean;
+        /** Candidate tool names; a name no tool registers for the Session is skipped. */
+        tools?: readonly string[];
+    } | undefined;
 }
 /**
  * The `ctx.harness` service: engine registry, Session binding, and the model-route lock. Every Session binds at its
@@ -43,7 +53,7 @@ export interface Config {
  * another route, so a Session keeps one harness and one model for its lifetime.
  */
 export declare class HarnessService extends Service {
-    config: Pick<Config, 'nativeDefault'> & {
+    config: Pick<Config, 'nativeDefault' | 'mcp'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
     };
     static inject: string[];
@@ -101,6 +111,13 @@ export declare class HarnessService extends Service {
             model: z<string, string, "defined">;
             reasoningEffort: z<string, string, "plain">;
         }>> | undefined, "plain">;
+        mcp: z<Schemastery.ObjectS<NoInfer<{
+            enabled: z<boolean, boolean, "plain">;
+            tools: z<string[], string[], "plain">;
+        }>>, Schemastery.ObjectT<NoInfer<{
+            enabled: z<boolean, boolean, "plain">;
+            tools: z<string[], string[], "plain">;
+        }>>, "plain">;
     }>>, Schemastery.ObjectT<NoInfer<{
         enginePreferences: z<NoInfer<({
             id?: string | null;
@@ -155,16 +172,24 @@ export declare class HarnessService extends Service {
             model: z<string, string, "defined">;
             reasoningEffort: z<string, string, "plain">;
         }>> | undefined, "plain">;
+        mcp: z<Schemastery.ObjectS<NoInfer<{
+            enabled: z<boolean, boolean, "plain">;
+            tools: z<string[], string[], "plain">;
+        }>>, Schemastery.ObjectT<NoInfer<{
+            enabled: z<boolean, boolean, "plain">;
+            tools: z<string[], string[], "plain">;
+        }>>, "plain">;
     }>>, "plain">;
     private bindingHandle;
     private conversationHandle;
     private readonly owner;
     private readonly engines;
+    private readonly bridge;
     /**
      * @param ctx - Host context carrying Agents, LLM, and Session projections.
      * @param config - validated harness settings.
      */
-    constructor(ctx: Context, config: Pick<Config, 'nativeDefault'> & {
+    constructor(ctx: Context, config: Pick<Config, 'nativeDefault' | 'mcp'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
     });
     protected [Service.init](): Promise<void>;

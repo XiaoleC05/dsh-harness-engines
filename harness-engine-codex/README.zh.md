@@ -75,6 +75,10 @@ kind: "package-reference"
 
 线程在 `thread/start` 与 `thread/resume` 上以 `developerInstructions` 收到会话渲染后的提示，因此恢复的线程保持同一模式。Codex 保留自己的基础指令与工具集。
 
+#### MCP 服务
+
+宿主为本对话提供的工具以 `-c mcp_servers.<name>.url=...` 随命令行传入，因为该进程使用会话自己的 Codex 目录。端点 URL 自带 token，因此无需配置头部。
+
 #### KV Cache 效果
 
 app-server 进程在轮次之间保持运行，因此线程保留自己的上下文。空闲释放之后，`thread/resume` 继续已存储的线程。

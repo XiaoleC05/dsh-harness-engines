@@ -14,6 +14,7 @@ import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
   HarnessEngineConversation,
   HarnessEngineImage,
+  HarnessEngineMcpServer,
   HarnessEngineOpenRequest,
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
@@ -71,8 +72,22 @@ const THREAD_POLICY = {
   sandbox: 'workspace-write',
 } as const
 
-function detailOf(error: unknown): string {
-  const detail: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined
+/**
+ * `-c` overrides that mount the Host's MCP servers for this process: the engine keeps the Session's
+ * own Codex directory, so the servers ride the command line instead of that file. The endpoint URL
+ * carries its token, so no header configuration is needed.
+ * @param servers - endpoints the Host offers, if any.
+ * @returns arguments appended after the configured ones.
+ */
+function mcpOverrides(servers: readonly HarnessEngineMcpServer[] | undefined): string[] {
+  const args: string[] = []
+  for (const server of servers ?? []) {
+    args.push('-c', `mcp_servers.${server.name}.url=${JSON.stringify(server.url)}`)
+  }
+  return args
+}
+
+function detailOf(error: unknown): string {  const detail: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined
   const message = typeof detail === 'string' ? detail : String(error)
   return message.length <= 500 ? message : `${message.slice(0, 499)}…`
 }
@@ -152,7 +167,7 @@ export async function openCodexConversation(
   let child: SubprocessHandle
   try {
     child = spec.spawn({
-      argv: [spec.command, ...spec.args],
+      argv: [spec.command, ...spec.args, ...mcpOverrides(request.mcpServers)],
       cwd: request.cwd,
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
       graceMs: spec.disposeGraceMs,

@@ -27,6 +27,20 @@ const THREAD_POLICY = {
     approvalsReviewer: 'user',
     sandbox: 'workspace-write',
 };
+/**
+ * `-c` overrides that mount the Host's MCP servers for this process: the engine keeps the Session's
+ * own Codex directory, so the servers ride the command line instead of that file. The endpoint URL
+ * carries its token, so no header configuration is needed.
+ * @param servers - endpoints the Host offers, if any.
+ * @returns arguments appended after the configured ones.
+ */
+function mcpOverrides(servers) {
+    const args = [];
+    for (const server of servers ?? []) {
+        args.push('-c', `mcp_servers.${server.name}.url=${JSON.stringify(server.url)}`);
+    }
+    return args;
+}
 function detailOf(error) {
     const detail = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined;
     const message = typeof detail === 'string' ? detail : String(error);
@@ -96,7 +110,7 @@ export async function openCodexConversation(spec, request) {
     let child;
     try {
         child = spec.spawn({
-            argv: [spec.command, ...spec.args],
+            argv: [spec.command, ...spec.args, ...mcpOverrides(request.mcpServers)],
             cwd: request.cwd,
             stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
             graceMs: spec.disposeGraceMs,

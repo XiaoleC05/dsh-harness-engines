@@ -26,6 +26,9 @@
 /dsh-harness-engine-claude/model-experience/system-prompt:
   en: 72f56ee8a521113c
   zh: 2c389546f5b33a57
+/dsh-harness-engine-claude/model-experience/mcp-servers:
+  en: fe6631db724ffd13
+  zh: fbe6782175edb690
 /dsh-harness-engine-claude/model-experience/kv-cache-effect:
   en: 537c48b4b2ebfc66
   zh: d0312315744d8b38

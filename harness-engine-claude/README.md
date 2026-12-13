@@ -72,6 +72,10 @@ Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), whic
 
 Each new process appends the Session's rendered prompt through `--append-system-prompt-file`, written to a temporary file that is removed when the process is released. Claude keeps its own system prompt and tool set.
 
+#### MCP servers
+
+When the Host offers tools for this conversation, they reach Claude through `--mcp-config <file>`: a temporary file declaring one `http` server per endpoint, removed with the process. The config is not declared strict, so servers from the user's own Claude settings stay available.
+
 #### KV Cache effect
 
 The Claude process stays up between turns, so Claude can reuse its session. After an idle release, `--resume` continues the stored session.

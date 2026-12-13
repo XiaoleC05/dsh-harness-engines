@@ -104,6 +104,16 @@ export interface HarnessEngineRoute {
   readonly credentialEnv: Readonly<Record<string, string>>
 }
 
+/** One MCP server an engine mounts for a conversation. */
+export interface HarnessEngineMcpServer {
+  /** Server name the client addresses; Claude Code prefixes its tools with it. */
+  readonly name: string
+  /** Streamable HTTP endpoint. */
+  readonly url: string
+  /** Request headers that bind the endpoint to this Session. */
+  readonly headers?: Readonly<Record<string, string>>
+}
+
 /** One Session's request to open or resume its external engine conversation. */
 export interface HarnessEngineOpenRequest {
   /** Live Agent whose Session the conversation serves. */
@@ -124,6 +134,11 @@ export interface HarnessEngineOpenRequest {
    * it ahead of the first turn. Absent when the host assembles none.
    */
   readonly instructions?: string
+  /**
+   * MCP servers to mount for this conversation, each serving the Session's own tool registry.
+   * Absent when the Host offers no such endpoint, which leaves the engine with its own tools only.
+   */
+  readonly mcpServers?: readonly HarnessEngineMcpServer[]
   /** Conversation recorded for this Session; the engine resumes it or fails. Absent for a new conversation. */
   readonly resume?: { readonly externalSessionId: string }
   /** Cancellation of the opening step. */

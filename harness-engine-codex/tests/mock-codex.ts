@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 
 const state = process.env['MOCK_STATE_DIR']
-if (state !== undefined) appendFileSync(join(state, 'starts.log'), 'start\n')
+if (state !== undefined) appendFileSync(join(state, 'starts.log'), `${process.argv.slice(2).join(' ')}\n`)
 if (state !== undefined && process.env.CODEX_HOME) writeFileSync(join(state, 'config-dir'), process.env.CODEX_HOME)
 if (process.env['MOCK_EXIT'] === '1') process.exit(1)
 

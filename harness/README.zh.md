@@ -37,6 +37,7 @@ kind: "package-reference"
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `nativeDefault` | 无 | 引擎按钮切回 DeepSeek Harness 时记录的模型；省略时按钮改选目录中不属于任何引擎的模型 |
+| `mcp` | `{ enabled: true }` | 提供给引擎会话的工具端点。`tools` 替换默认名单；`enabled: false` 时不提供端点 |
 
 ### 选择 Harness 与模型
 
@@ -69,6 +70,12 @@ kind: "package-reference"
 - 辅助请求（如会话标题）发往引擎的 `auxiliaryRoute`，否则以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。
 - 权限请求使用为会话当前权限预设配置的模式：`allow`、`reject` 或 `ask`；`ask` 通过 `ctx.approval` 询问用户，没有组合应答方时拒绝。
 
+### 引擎会话里的插件工具
+
+打开引擎对话的会话还会收到一个回环 MCP 端点，它按该会话提供宿主的工具注册表。桥接在 `127.0.0.1` 的随机端口监听，在 `/mcp` 上以无状态 streamable HTTP 应答，只接受自己的 bearer token（放在 `Authorization` 头或 `token` 查询参数里），因此一个引擎无法访问另一个会话的工具。
+
+默认名单是 `memory_*`、`confluence_*`、`skill`、`web_search`、`web_fetch`、`github_workflow` 和 `todo_write`。文件、shell、子代理、目标与展示类工具留给宿主，因为引擎本身已有对应能力。某个名字在该会话下没有注册的工具时直接跳过，而不是让列表失败。每次调用都通过 `ctx.tools.execute` 落到该会话的 Agent 上，因此审批、权限预设和记录与原生步骤一致。端点随对话一起释放。
+
 ### 失败与恢复
 
 每个失败都携带 [`src/error.ts`](src/error.ts) 中 `HARNESS_ERROR_CODES` 的一个代码，该文件逐条说明各个条件。启动与登录失败以 `HARNESS_ENGINE_START_FAILED` 或 `HARNESS_ENGINE_AUTH_REQUIRED` 结束该轮；无法恢复已记录对话的引擎以 `HARNESS_ENGINE_SESSION_LOST` 结束该轮，而不会悄悄开启新对话。
@@ -90,6 +97,7 @@ kind: "package-reference"
 | [`src/engine.ts`](src/engine.ts) | 引擎路由适配器、按会话的对话池、轮次输入、chunk 组装、权限桥接 |
 | [`src/records.ts`](src/records.ts) | 插件记录以及 `modelSelectionLock` 与 `harnessEngineSessions` 投影 |
 | [`src/error.ts`](src/error.ts) | 失败代码 |
+| [`src/mcp.ts`](src/mcp.ts) | 把本会话的工具提供给其引擎的回环 MCP 端点 |
 | [`src/types.ts`](src/types.ts) | 引擎注册与记录类型 |
 
 ### 记录与投影
@@ -139,7 +147,7 @@ kind: "package-reference"
 
 #### 模型看到的内容
 
-引擎模型按顺序原样收到会话新用户消息的文本，以及文件句柄和受支持的图片。打开对话时，Harness 还会发送会话渲染后的系统提示——原生循环组装的各段内容，外加一段说明本引擎未挂载哪些插件工具的备注——使引擎遵循会话模式。接受系统提示的引擎将其追加在自身提示之后；不接受系统提示的引擎在首轮之前收到这段文本。工具 schema 与运行时上下文仍由引擎对话自己持有。
+引擎模型按顺序原样收到会话新用户消息的文本，以及文件句柄和受支持的图片。打开对话时，Harness 还会发送会话渲染后的系统提示——原生循环组装的各段内容，外加一段说明：宿主提供端点时写明已挂载的插件工具，否则写明本引擎无法访问的工具——使引擎遵循会话模式。接受系统提示的引擎将其追加在自身提示之后；不接受系统提示的引擎在首轮之前收到这段文本。工具 schema 与运行时上下文仍由引擎对话自己持有；已挂载的工具改由端点提供。
 
 #### Token 影响
 
@@ -155,7 +163,7 @@ kind: "package-reference"
 
 - **引擎会话的 fork 无法继续** —— fork 继承了源会话的引擎对话，会在其第一个步骤以 `HARNESS_ENGINE_FORK_UNSUPPORTED` 失败。
 - **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会在轮次中收到会话的图片；其余模型收到替代文本。其他内容以 `HARNESS_ENGINE_UNSUPPORTED_CONTENT` 失败。
-- **插件工具仍不可用** —— 提示会告诉引擎模型哪些插件工具缺失，但引擎仍运行自己的工具集，因此只能由插件完成的步骤会被说明而不是执行。
+- **名单之外的插件工具仍留给宿主** —— 文件、shell、子代理、目标与展示类工具只在原生步骤中运行，引擎使用自己的对应工具。`mcp.tools` 可扩展或替换挂载的名字。
 - **引擎运行中的输入需要等待** —— 引导消息会在当前轮结束后作为下一轮发给引擎。
 - **引擎工具调用显示为推理行** —— 引擎调用没有结构化的工具卡片。
 - **Harness 压缩不作用于引擎会话** —— 引擎自己管理上下文；引擎 preset 不挂载压缩。

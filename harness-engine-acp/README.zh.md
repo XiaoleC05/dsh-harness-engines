@@ -120,6 +120,10 @@ Agent 通过 `ctx.subprocess` 启动，在清理过的父环境之上叠加路�
 
 ACP 不带系统提示，因此新会话的首个 `session/prompt` 以会话渲染后的提示开头；恢复的会话沿用历史中已有的那份。Agent 保留自己的系统提示与工具集。
 
+#### MCP 服务
+
+宿主为本对话提供的工具放在 `session/new`、`session/resume` 与 `session/load` 的 `mcpServers` 列表里，每个都是一个名为 `dsh` 的 `http` 服务。URL 已自带 token，因此头部列表留空；Agent 自行挂载它们，并保留自己的服务。
+
 #### KV Cache 影响
 
 Agent 进程及其 ACP 会话在轮次之间持续存在，因此 Agent 可以复用其缓存；空闲释放之后，恢复的会话延续 Agent 已保存的上下文。

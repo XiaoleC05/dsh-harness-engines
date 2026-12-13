@@ -14,6 +14,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import HarnessService from '../src/index.ts'
 import type { Config } from '../src/index.ts'
 import type { HarnessEngine, HarnessEngineConversation, HarnessEngineImage, HarnessEngineOpenRequest } from '../src/types.ts'
@@ -457,3 +458,98 @@ describe('engine choice beside the mode', () => {
     expect(ctx.harness.bindingOf(agent.session)).toMatchObject({ engine: 'fake', preset: 'standard', provider: 'fake', model: 'm1' })
   })
 })
+
+/** A registered Host tool the bridge lists and calls. */
+function memorySearchTool(): ToolDefinition {
+  return {
+    name: 'memory_search',
+    description: 'Search the long-term memory.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: String(value) }],
+    },
+    execute: async args => `found:${String((args as { query?: string }).query ?? '')}`,
+  }
+}
+
+interface McpEnvelope { status: number, message?: Record<string, unknown> }
+
+/** POST one JSON-RPC body, reading a plain JSON or single-event SSE answer. */
+async function mcpRequest(url: string, body: unknown): Promise<McpEnvelope> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify(body),
+  })
+  const text = await response.text()
+  if (text.length === 0) return { status: response.status }
+  const type = response.headers.get('content-type') ?? ''
+  const payload = type.includes('text/event-stream')
+    ? text.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('')
+    : text
+  // A refused connection answers with plain text, not a JSON-RPC envelope.
+  try {
+    return { status: response.status, message: JSON.parse(payload) as Record<string, unknown> }
+  } catch {
+    return { status: response.status }
+  }
+}
+
+/** Initialize a connection and list the tools an endpoint offers. */
+async function toolsOf(url: string): Promise<Array<{ name: string }>> {
+  await mcpRequest(url, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'harness-test', version: '0' } },
+  })
+  await mcpRequest(url, { jsonrpc: '2.0', method: 'notifications/initialized' })
+  const listed = await mcpRequest(url, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+  return ((listed.message?.result as { tools?: Array<{ name: string }> } | undefined)?.tools) ?? []
+}
+
+/** Call one tool and return its first text block. */
+async function callTool(url: string, name: string, args: Record<string, unknown>): Promise<string> {
+  const called = await mcpRequest(url, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name, arguments: args } })
+  const result = called.message?.result as { content?: Array<{ text?: string }> } | undefined
+  return result?.content?.[0]?.text ?? ''
+}
+
+describe('harness mcp bridge', () => {
+  it('serves the session tools over the endpoint it hands to the engine', async () => {
+    const { ctx, log } = await harness({ config: { mcp: { tools: ['memory_search'] } } })
+    ctx.tools.register(memorySearchTool())
+    const agent = await agentOn(ctx, 'mcp-session', 'harness-fake', 'fake', 'm1')
+
+    await send(agent, 'hello')
+    const endpoint = log.opens[0]?.mcpServers?.[0]
+    expect(endpoint?.name).toBe('dsh')
+    const url = endpoint?.url ?? ''
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\?token=[0-9a-f]{64}$/)
+    expect(await toolsOf(url)).toEqual([expect.objectContaining({ name: 'memory_search' })])
+    expect(await callTool(url, 'memory_search', { query: 'roadmap' })).toBe('found:roadmap')
+    expect(log.opens[0]?.instructions).toContain('mounted as the MCP server `dsh`')
+  })
+
+  it('refuses a token the bridge does not know', async () => {
+    const { ctx, log } = await harness({ config: { mcp: { tools: ['memory_search'] } } })
+    ctx.tools.register(memorySearchTool())
+    const agent = await agentOn(ctx, 'mcp-unknown', 'harness-fake', 'fake', 'm1')
+
+    await send(agent, 'hello')
+    const url = (log.opens[0]?.mcpServers?.[0]?.url ?? '').replace(/token=.*$/, 'token=0000')
+    const listed = await mcpRequest(url, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    expect(listed.status).toBe(401)
+  })
+
+  it('leaves the engine without an endpoint when the profile disables it', async () => {
+    const { ctx, log } = await harness({ config: { mcp: { enabled: false } } })
+    const agent = await agentOn(ctx, 'mcp-off', 'harness-fake', 'fake', 'm1')
+
+    await send(agent, 'hello')
+    expect(log.opens[0]?.mcpServers).toBeUndefined()
+    expect(log.opens[0]?.instructions).toContain('are not mounted in this engine')
+  })
+})
+

@@ -290,13 +290,13 @@ export async function openAcpConversation(spec, request) {
                 continue;
             try {
                 if (method === 'resume') {
-                    const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session resume');
+                    const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers }), 'session resume');
                     return result.configOptions;
                 }
                 else {
                     loading = true;
                     try {
-                        const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session load');
+                        const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers }), 'session load');
                         return result?.configOptions;
                     }
                     finally {
@@ -315,6 +315,14 @@ export async function openAcpConversation(spec, request) {
             ? `${spec.displayName} supports none of the configured resume methods (${spec.resume.join(', ')}); this session's conversation cannot continue. Start a new session.`
             : `${spec.displayName} could not resume this session's conversation: ${detailOf(failures.at(-1))}. Start a new session.`, 'HARNESS_ENGINE_SESSION_LOST', { cause: failures.at(-1) });
     };
+    // Endpoints the Host offers ride the session, where ACP mounts its MCP servers. The URL already
+    // carries the endpoint token, so the header list stays empty.
+    const mcpServers = (request.mcpServers ?? []).map(server => ({
+        type: 'http',
+        name: server.name,
+        url: server.url,
+        headers: [],
+    }));
     try {
         const initialized = await during(agent.request(methods.agent.initialize, {
             protocolVersion: PROTOCOL_VERSION,
@@ -323,7 +331,7 @@ export async function openAcpConversation(spec, request) {
         acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true;
         let advertised;
         if (request.resume === undefined) {
-            const created = await authenticated(() => agent.request(methods.agent.session.new, { cwd: request.cwd, mcpServers: [] }), 'session creation');
+            const created = await authenticated(() => agent.request(methods.agent.session.new, { cwd: request.cwd, mcpServers }), 'session creation');
             const id = Reflect.get(created, 'sessionId');
             if (typeof id !== 'string' || id.length === 0) {
                 throw new AcpEngineError(`${spec.displayName} created a session without an id.`, 'HARNESS_ENGINE_START_FAILED');

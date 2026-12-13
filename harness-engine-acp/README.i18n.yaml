@@ -44,6 +44,9 @@
 /dsh-harness-engine-acp/model-experience/system-prompt:
   en: a8bc914d91400ba3
   zh: f7dba6c79f656282
+/dsh-harness-engine-acp/model-experience/mcp-servers:
+  en: 9a597ae109fd1f90
+  zh: b581b9e8011fe97e
 /dsh-harness-engine-acp/model-experience/kv-cache-effect:
   en: 0444e66baf8c4006
   zh: b85564e00c5e3ab5

@@ -72,6 +72,10 @@ kind: "package-reference"
 
 每个新进程通过 `--append-system-prompt-file` 追加会话渲染后的提示，内容写入临时文件，进程释放时删除。Claude 保留自己的系统提示与工具集。
 
+#### MCP 服务
+
+宿主为本对话提供工具时，它们通过 `--mcp-config <file>` 传给 Claude：临时文件为每个端点声明一个 `http` 服务，随进程一起删除。该配置不声明 strict，因此用户自己 Claude 设置里的服务仍然可用。
+
 #### KV Cache 效果
 
 Claude 进程在轮次之间保持运行，因此 Claude 可以复用自己的会话。空闲释放之后，`--resume` 继续已存储的会话。

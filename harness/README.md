@@ -37,6 +37,7 @@ Mount the service on the Host beside the Agent loop, the Session projection regi
 | Field | Default | Meaning |
 |---|---|---|
 | `nativeDefault` | none | Model selected when switching to the native engine. Without it, the menu chooses a catalog model owned by no external engine. |
+| `mcp` | `{ enabled: true }` | Tool endpoint offered to engine conversations. `tools` replaces the default name list; `enabled: false` hands out no endpoint. |
 
 ### Choosing a harness and a model
 
@@ -69,6 +70,12 @@ An engine plugin calls `ctx.harness.registerEngine(engine)` for its lifetime wit
 - An auxiliary request, such as a Session title, goes to the engine's `auxiliaryRoute`, or fails with `HARNESS_AUXILIARY_UNAVAILABLE`.
 - A permission request uses the mode configured for the Session's permission preset: `allow`, `reject`, or `ask`, which asks the user through `ctx.approval` and denies when no answerer is composed.
 
+### Plugin tools inside engine Sessions
+
+A Session whose engine conversation opens also receives a loopback MCP endpoint that serves the Host's tool registry for that Session. The bridge listens on `127.0.0.1` at a free port, answers stateless streamable HTTP at `/mcp`, and accepts only its own bearer token, sent as an `Authorization` header or a `token` query parameter, so one engine cannot address another Session's tools.
+
+The default list is `memory_*`, `confluence_*`, `skill`, `web_search`, `web_fetch`, `github_workflow`, and `todo_write`. File, shell, subagent, goal, and presentation tools stay with the Host, because an engine already runs equivalents. A name no tool registers for that Session is skipped instead of failing the list. Every call runs through `ctx.tools.execute` against the Session's Agent, so approvals, permission presets, and records behave as in a native step. The endpoint is dropped with the conversation.
+
 ### Failure and recovery
 
 Every failure carries one code from `HARNESS_ERROR_CODES` in [`src/error.ts`](src/error.ts), which documents each condition. Startup and sign-in failures end the turn with `HARNESS_ENGINE_START_FAILED` or `HARNESS_ENGINE_AUTH_REQUIRED`; an engine that cannot resume the recorded conversation ends it with `HARNESS_ENGINE_SESSION_LOST` instead of starting a new conversation silently.
@@ -90,6 +97,7 @@ Every failure carries one code from `HARNESS_ERROR_CODES` in [`src/error.ts`](sr
 | [`src/engine.ts`](src/engine.ts) | Engine route adapter, per-Session conversation pool, turn input, chunk assembly, permission bridge |
 | [`src/records.ts`](src/records.ts) | Plugin records and the `modelSelectionLock` and `harnessEngineSessions` projections |
 | [`src/error.ts`](src/error.ts) | Failure codes |
+| [`src/mcp.ts`](src/mcp.ts) | Loopback MCP endpoint that serves the Session's tools to its engine |
 | [`src/types.ts`](src/types.ts) | Engine registration and record types |
 
 ### Records and projections
@@ -139,7 +147,7 @@ The lock keeps one model per Session, so no model switch abandons the provider's
 
 #### What the model sees
 
-The engine model receives the text of the Session's new user messages, verbatim and in order, along with file handles and supported images. Opening a conversation also sends the Session's rendered system prompt — the sections the native loop assembles, plus a note naming the plugin tools this engine does not mount — so the engine follows the Session's mode. An engine that accepts a system prompt appends this text; an engine that accepts none receives it ahead of the first turn. Tool schemas and runtime context stay with the engine conversation.
+The engine model receives the text of the Session's new user messages, verbatim and in order, along with file handles and supported images. Opening a conversation also sends the Session's rendered system prompt — the sections the native loop assembles, plus a note that names the mounted plugin tools or, when the host offers no endpoint, the ones this engine cannot reach — so the engine follows the Session's mode. An engine that accepts a system prompt appends this text; an engine that accepts none receives it ahead of the first turn. Tool schemas and runtime context stay with the engine conversation; the mounted tools arrive through the endpoint instead.
 
 #### Token effect
 
@@ -155,7 +163,7 @@ The engine conversation persists across turns, so each turn extends the engine's
 
 - **Forks of engine Sessions do not continue** — a fork inherits its source's engine conversation and fails with `HARNESS_ENGINE_FORK_UNSUPPORTED` at its first step.
 - **Images need a declared model** — a model that lists `image` in `inputModalities` receives the Session's images in its turn; every other model receives text in their place. Other content fails with `HARNESS_ENGINE_UNSUPPORTED_CONTENT`.
-- **Plugin tools stay unmounted** — the prompt tells the engine model which plugin tools are missing, but the engine still runs its own toolset, so a plugin-only step is described rather than executed.
+- **Tools outside the mounted list stay with the Host** — file, shell, subagent, goal, and presentation tools run only in native steps; the engine uses its own equivalents. `mcp.tools` extends or replaces the mounted names.
 - **Input during an engine turn waits** — steering reaches the engine as the next turn after the running turn ends.
 - **Engine tool calls appear as reasoning lines** — there is no structured tool card for engine calls.
 - **Harness compaction does not apply to engine Sessions** — the engine manages its own context; engine presets mount no compaction.

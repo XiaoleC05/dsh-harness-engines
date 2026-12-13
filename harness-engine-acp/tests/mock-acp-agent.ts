@@ -127,8 +127,9 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     authenticated = true
     return Promise.resolve({})
   })
-  .onRequest(methods.agent.session.new, () => {
+  .onRequest(methods.agent.session.new, ({ params }) => {
     requireAuth()
+    writeFileSync(join(stateDir, 'mcp.json'), JSON.stringify(params.mcpServers ?? []))
     const sessionId = randomUUID()
     writeFileSync(historyFile(sessionId), '[]')
     return Promise.resolve({ sessionId, configOptions })

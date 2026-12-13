@@ -13,6 +13,7 @@ import { EngineRoute } from "./engine.js";
 import { configuredEngine, modelRows, mountEngineSettings, preferenceSchema, validPreferences } from "./engine-settings.js";
 import { HarnessEngineError, stepFailure } from "./error.js";
 import { BOUND_RECORD, bindingProjection, DELIVERED_RECORD, enginesProjection, ENGINE_SESSION_RECORD, engineSessionsProjection, } from "./records.js";
+import { DEFAULT_MCP_TOOLS, HarnessMcpBridge } from "./mcp.js";
 export { HarnessEngineError } from "./error.js";
 /** Engine identity recorded for Sessions whose model steps run on the native Agent loop. */
 const NATIVE_ENGINE_ID = 'deepseek-harness';
@@ -44,11 +45,16 @@ export class HarnessService extends Service {
                 model: z.string().min(1).required(),
                 reasoningEffort: z.string().min(1),
             }), z.const(undefined)]).description('Model the engine button records when DeepSeek Harness is chosen.'),
+        mcp: z.object({
+            enabled: z.boolean(),
+            tools: z.array(z.string().min(1)),
+        }).description('Offer Host tools to engine conversations over a loopback MCP endpoint.'),
     });
     bindingHandle;
     conversationHandle;
     owner;
     engines = new Map();
+    bridge;
     /**
      * @param ctx - Host context carrying Agents, LLM, and Session projections.
      * @param config - validated harness settings.
@@ -57,10 +63,17 @@ export class HarnessService extends Service {
         super(ctx, 'harness');
         this.config = config;
         this.owner = ctx;
+        this.bridge = (config.mcp?.enabled ?? true)
+            ? new HarnessMcpBridge(ctx, {
+                tools: config.mcp?.tools ?? DEFAULT_MCP_TOOLS,
+                warn: (message, error) => { ctx.logger.warn(`${message}: %o`, error); },
+            })
+            : undefined;
     }
     async [Service.init]() {
         const ctx = this.owner;
         await prepareHostRuntime(ctx);
+        ctx.effect(() => () => this.bridge?.stop(), 'harness mcp bridge');
         this.bindingHandle = await ctx.sessionProjections.register(bindingProjection);
         this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection);
         await ctx.sessionProjections.register(enginesProjection(() => this.roster()));
@@ -134,7 +147,7 @@ export class HarnessService extends Service {
         };
         return this.ctx.effect(() => {
             this.assertRegistrable(engine);
-            const route = new EngineRoute(this.owner, engine, records);
+            const route = new EngineRoute(this.owner, engine, records, this.bridge);
             const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter);
             this.engines.set(engine.id, { engine, route, source });
             return async () => {
