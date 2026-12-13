@@ -89,7 +89,16 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
     sessionId,
     update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } },
   })
+  if (text === 'usage' || text === 'compacted') {
+    await client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: 'usage_update', used: text === 'usage' ? 48000 : 8000, size: 96000 },
+    })
+  }
   if (text.includes('hang')) {
+    await client.notify(methods.client.session.update, {
+      sessionId,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'shell', title: 'Shell', kind: 'execute', status: 'in_progress' },
+    })
     await new Promise<void>((resolve) => { resolveCancel = resolve })
     return 'cancelled'
   }

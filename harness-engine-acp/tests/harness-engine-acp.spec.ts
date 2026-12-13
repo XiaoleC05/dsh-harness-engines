@@ -126,6 +126,16 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness ACP engine', () => {
+  it('replaces the context reading after compaction without billing it as a new request', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('acp-usage')
+    await send(agent, 'usage')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 48000, contextWindow: 96000 })
+    await send(agent, 'compacted')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 8000, contextWindow: 96000 })
+    expect(assistants(agent).at(-1)?.usage).toBeUndefined()
+  })
+
   it('keeps one agent process and ACP session across turns', { timeout: TIMEOUT }, async () => {
     const { create, starts } = await rig()
     const { agent } = await create('acp-turns')
@@ -230,16 +240,18 @@ describe('harness ACP engine', () => {
   })
 
   it('cancels a running turn and continues in the same process', { timeout: TIMEOUT }, async () => {
-    const { state, create, starts } = await rig()
+    const { ctx, state, create, starts } = await rig()
     const { agent } = await create('acp-cancel')
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hang now' }], source: { kind: 'user' } }))
     const deadline = Date.now() + TIMEOUT / 2
-    while (!promptReached(state, 'hang now')) {
+    const status = () => ctx.harness.processStatus(agent.id)
+    while (!promptReached(state, 'hang now') || status()?.children !== 1) {
       if (Date.now() > deadline) throw new Error('mock agent never received the prompt')
       await sleep(20)
     }
     agent.cancel({ kind: 'user' })
     await agent.whenIdle()
+    expect(status()).toMatchObject({ busy: false, children: 0 })
     expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'aborted' } })
 
     await send(agent, 'after')

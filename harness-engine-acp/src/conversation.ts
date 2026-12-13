@@ -241,6 +241,8 @@ export async function openAcpConversation(
   let sessionId: string | undefined
   let loading = false
   let active: ActiveTurn | undefined
+  const executions = new Set<string>()
+  let occupancy: { used: number; size: number } | undefined
   /** Whether the agent advertised image content in `session/prompt`. */
   let acceptsImages = false
   const answer = async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
@@ -261,7 +263,21 @@ export async function openAcpConversation(
   const connection = createAcpClientApp({ name: 'deepseek-harness' })
     .onNotification(methods.client.session.update, ({ params }) => {
       const turn = active
-      if (!loading && turn !== undefined && params.sessionId === sessionId) forwardUpdate(params.update, turn.request)
+      if (loading || params.sessionId !== sessionId) return Promise.resolve()
+      const update = params.update
+      if (update.sessionUpdate === 'usage_update') {
+        // ACP reports an absolute reading. A compaction can reduce it between turns.
+        if (Number.isSafeInteger(update.used) && update.used >= 0
+          && Number.isSafeInteger(update.size) && update.size > 0) {
+          occupancy = { used: update.used, size: update.size }
+        }
+        return Promise.resolve()
+      }
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        if (update.status === 'completed' || update.status === 'failed') executions.delete(update.toolCallId)
+        else if (turn !== undefined && update.kind === 'execute') executions.add(update.toolCallId)
+      }
+      if (turn !== undefined) forwardUpdate(update, turn.request)
       return Promise.resolve()
     })
     .onRequest(methods.client.session.requestPermission, ({ params }) => answer(params))
@@ -413,6 +429,9 @@ export async function openAcpConversation(
   const externalSessionId = sessionId
   return {
     externalSessionId,
+    get childCount() { return executions.size },
+    get contextUsed() { return occupancy?.used },
+    get contextWindow() { return occupancy?.size },
     closed,
     close,
     turn: async (turn: HarnessEngineTurnRequest): Promise<HarnessEngineTurnOutcome> => {
@@ -478,6 +497,7 @@ export async function openAcpConversation(
         }
       } finally {
         active = undefined
+        executions.clear()
         if (timer !== undefined) clearTimeout(timer)
         if (listening) turn.signal.removeEventListener('abort', onAbort)
       }

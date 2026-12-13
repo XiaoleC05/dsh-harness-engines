@@ -167,6 +167,8 @@ async function openAcpConversation(spec, request) {
 	let sessionId;
 	let loading = false;
 	let active;
+	const executions = /* @__PURE__ */ new Set();
+	let occupancy;
 	/** Whether the agent advertised image content in `session/prompt`. */
 	let acceptsImages = false;
 	const answer = async (params) => {
@@ -187,7 +189,20 @@ async function openAcpConversation(spec, request) {
 	};
 	const connection = client({ name: "deepseek-harness" }).onNotification(methods.client.session.update, ({ params }) => {
 		const turn = active;
-		if (!loading && turn !== void 0 && params.sessionId === sessionId) forwardUpdate(params.update, turn.request);
+		if (loading || params.sessionId !== sessionId) return Promise.resolve();
+		const update = params.update;
+		if (update.sessionUpdate === "usage_update") {
+			if (Number.isSafeInteger(update.used) && update.used >= 0 && Number.isSafeInteger(update.size) && update.size > 0) occupancy = {
+				used: update.used,
+				size: update.size
+			};
+			return Promise.resolve();
+		}
+		if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+			if (update.status === "completed" || update.status === "failed") executions.delete(update.toolCallId);
+			else if (turn !== void 0 && update.kind === "execute") executions.add(update.toolCallId);
+		}
+		if (turn !== void 0) forwardUpdate(update, turn.request);
 		return Promise.resolve();
 	}).onRequest(methods.client.session.requestPermission, ({ params }) => answer(params)).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
 	const agent = connection.agent;
@@ -336,6 +351,15 @@ async function openAcpConversation(spec, request) {
 	const externalSessionId = sessionId;
 	return {
 		externalSessionId,
+		get childCount() {
+			return executions.size;
+		},
+		get contextUsed() {
+			return occupancy?.used;
+		},
+		get contextWindow() {
+			return occupancy?.size;
+		},
 		closed,
 		close,
 		turn: async (turn) => {
@@ -424,6 +448,7 @@ async function openAcpConversation(spec, request) {
 				}
 			} finally {
 				active = void 0;
+				executions.clear();
 				if (timer !== void 0) clearTimeout(timer);
 				if (listening) turn.signal.removeEventListener("abort", onAbort);
 			}
