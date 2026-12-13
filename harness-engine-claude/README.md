@@ -68,6 +68,10 @@ If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine 
 
 Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input as ordered stream-json text and base64 image blocks.
 
+#### System prompt
+
+Each new process appends the Session's rendered prompt through `--append-system-prompt-file`, written to a temporary file that is removed when the process is released. Claude keeps its own system prompt and tool set.
+
 #### KV Cache effect
 
 The Claude process stays up between turns, so Claude can reuse its session. After an idle release, `--resume` continues the stored session.

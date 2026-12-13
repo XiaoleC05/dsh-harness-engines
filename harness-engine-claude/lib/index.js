@@ -1,8 +1,10 @@
 import { readFileSync, statSync, watch } from "node:fs";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
 import { randomUUID } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 //#region lib/types/conversation.js
@@ -31,9 +33,10 @@ var ClaudeEngineError = class extends HarnessError {
 * @param model - the Session's model id.
 * @param effort - the Session's effort, when chosen.
 * @param resume - recorded Claude session id, when reopening.
+* @param systemPromptFile - file holding the Session's rendered prompt, appended to Claude's own.
 * @returns the executable followed by its arguments.
 */
-function claudeArgv(spec, model, effort, resume) {
+function claudeArgv(spec, model, effort, resume, systemPromptFile) {
 	const args = [
 		...spec.args,
 		"--model",
@@ -41,7 +44,27 @@ function claudeArgv(spec, model, effort, resume) {
 	];
 	if (effort !== void 0) args.push("--effort", effort);
 	if (resume !== void 0) args.push("--resume", resume);
+	if (systemPromptFile !== void 0) args.push("--append-system-prompt-file", systemPromptFile);
 	return [spec.command, ...args];
+}
+/**
+* Write the Session's rendered prompt to a private file for `--append-system-prompt-file`.
+* @param instructions - rendered prompt, or undefined when the host assembled none.
+* @returns the absolute file path, or undefined.
+*/
+async function writeInstructions(instructions) {
+	if (instructions === void 0) return void 0;
+	const file = join(tmpdir(), `dsh-harness-brief-${process.pid}-${randomUUID()}.md`);
+	await writeFile(file, instructions, "utf8");
+	return file;
+}
+/**
+* Remove a prompt file; a file already gone needs no report.
+* @param file - path written by {@link writeInstructions}.
+*/
+async function removeInstructions(file) {
+	if (file === void 0) return;
+	await rm(file, { force: true }).catch(() => void 0);
 }
 function detailOf(error) {
 	const message = error instanceof Error ? error.message : String(error);
@@ -176,10 +199,13 @@ var ClaudeSubagents = class {
 */
 async function openClaudeConversation(spec, request) {
 	request.signal.throwIfAborted();
+	const brief = await writeInstructions(request.instructions).catch((error) => {
+		throw new ClaudeEngineError(`${spec.displayName} could not prepare its system prompt: ${detailOf(error)}`, "HARNESS_ENGINE_START_FAILED", { cause: error });
+	});
 	let child;
 	try {
 		child = spec.spawn({
-			argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId),
+			argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief),
 			cwd: request.cwd,
 			stdio: {
 				stdin: "pipe",
@@ -190,6 +216,7 @@ async function openClaudeConversation(spec, request) {
 			env: request.env
 		});
 	} catch (error) {
+		await removeInstructions(brief);
 		throw new ClaudeEngineError(`${spec.displayName} could not start: ${detailOf(error)}`, "HARNESS_ENGINE_START_FAILED", { cause: error });
 	}
 	if (child.stdin === void 0 || child.stdout === void 0) throw new ClaudeEngineError(`${spec.displayName} started without protocol streams`, "HARNESS_ENGINE_START_FAILED");
@@ -214,7 +241,13 @@ async function openClaudeConversation(spec, request) {
 				return session.contextWindow;
 			},
 			closed: session.closed,
-			close: () => session.close(),
+			close: async () => {
+				try {
+					await session.close();
+				} finally {
+					await removeInstructions(brief);
+				}
+			},
 			turn: (turn) => session.turn(turn)
 		};
 	} catch (error) {
@@ -223,6 +256,7 @@ async function openClaudeConversation(spec, request) {
 		} catch (closeError) {
 			spec.warn(`${spec.displayName} startup cleanup failed`, closeError);
 		}
+		await removeInstructions(brief);
 		throw error;
 	}
 }

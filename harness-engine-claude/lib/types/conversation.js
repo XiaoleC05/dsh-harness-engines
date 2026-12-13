@@ -5,6 +5,9 @@
  * @module
  */
 import { randomUUID } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 /** Failure raised by the Claude Code process. */
@@ -26,15 +29,40 @@ class ClaudeEngineError extends HarnessError {
  * @param model - the Session's model id.
  * @param effort - the Session's effort, when chosen.
  * @param resume - recorded Claude session id, when reopening.
+ * @param systemPromptFile - file holding the Session's rendered prompt, appended to Claude's own.
  * @returns the executable followed by its arguments.
  */
-export function claudeArgv(spec, model, effort, resume) {
+export function claudeArgv(spec, model, effort, resume, systemPromptFile) {
     const args = [...spec.args, '--model', model];
     if (effort !== undefined)
         args.push('--effort', effort);
     if (resume !== undefined)
         args.push('--resume', resume);
+    // A file keeps a long prompt off the command line, which Windows caps at about 32k characters.
+    if (systemPromptFile !== undefined)
+        args.push('--append-system-prompt-file', systemPromptFile);
     return [spec.command, ...args];
+}
+/**
+ * Write the Session's rendered prompt to a private file for `--append-system-prompt-file`.
+ * @param instructions - rendered prompt, or undefined when the host assembled none.
+ * @returns the absolute file path, or undefined.
+ */
+async function writeInstructions(instructions) {
+    if (instructions === undefined)
+        return undefined;
+    const file = join(tmpdir(), `dsh-harness-brief-${process.pid}-${randomUUID()}.md`);
+    await writeFile(file, instructions, 'utf8');
+    return file;
+}
+/**
+ * Remove a prompt file; a file already gone needs no report.
+ * @param file - path written by {@link writeInstructions}.
+ */
+async function removeInstructions(file) {
+    if (file === undefined)
+        return;
+    await rm(file, { force: true }).catch(() => undefined);
 }
 function detailOf(error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -189,10 +217,13 @@ class ClaudeSubagents {
  */
 export async function openClaudeConversation(spec, request) {
     request.signal.throwIfAborted();
+    const brief = await writeInstructions(request.instructions).catch((error) => {
+        throw new ClaudeEngineError(`${spec.displayName} could not prepare its system prompt: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error });
+    });
     let child;
     try {
         child = spec.spawn({
-            argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId),
+            argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief),
             cwd: request.cwd,
             stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
             graceMs: spec.disposeGraceMs,
@@ -200,6 +231,7 @@ export async function openClaudeConversation(spec, request) {
         });
     }
     catch (error) {
+        await removeInstructions(brief);
         throw new ClaudeEngineError(`${spec.displayName} could not start: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error });
     }
     if (child.stdin === undefined || child.stdout === undefined) {
@@ -216,7 +248,14 @@ export async function openClaudeConversation(spec, request) {
             get contextUsed() { return session.contextUsed; },
             get contextWindow() { return session.contextWindow; },
             closed: session.closed,
-            close: () => session.close(),
+            close: async () => {
+                try {
+                    await session.close();
+                }
+                finally {
+                    await removeInstructions(brief);
+                }
+            },
             turn: turn => session.turn(turn),
         };
     }
@@ -227,6 +266,7 @@ export async function openClaudeConversation(spec, request) {
         catch (closeError) {
             spec.warn(`${spec.displayName} startup cleanup failed`, closeError);
         }
+        await removeInstructions(brief);
         throw error;
     }
 }

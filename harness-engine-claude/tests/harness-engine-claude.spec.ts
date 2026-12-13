@@ -116,6 +116,19 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness Claude Code engine', () => {
+  it('appends the Session prompt from a private file and removes it with the process', { timeout: TIMEOUT }, async () => {
+    const { create, starts } = await rig()
+    const handle = await create('claude-brief')
+    await send(handle.agent, 'hello')
+    const argv = (starts().at(-1) ?? '').split(' ')
+    const at = argv.indexOf('--append-system-prompt-file')
+    expect(at).toBeGreaterThan(-1)
+    const file = argv[at + 1] ?? ''
+    expect(readFileSync(file, 'utf8')).toContain('## Execution environment')
+    await handle.dispose()
+    await vi.waitFor(() => expect(existsSync(file)).toBe(false), { timeout: 10_000 })
+  })
+
   it('uses the latest parent message with its cache and resolved model window across tool calls and streams', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('claude-usage')

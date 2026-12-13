@@ -68,6 +68,10 @@ kind: "package-reference"
 
 间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入按顺序写成 stream-json 文本块和 Base64 图片块。
 
+#### 系统提示
+
+每个新进程通过 `--append-system-prompt-file` 追加会话渲染后的提示，内容写入临时文件，进程释放时删除。Claude 保留自己的系统提示与工具集。
+
 #### KV Cache 效果
 
 Claude 进程在轮次之间保持运行，因此 Claude 可以复用自己的会话。空闲释放之后，`--resume` 继续已存储的会话。
