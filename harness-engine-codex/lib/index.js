@@ -1293,6 +1293,7 @@ var CodexSession = class {
 			const params = {
 				cwd: request.cwd,
 				model: request.model,
+				...request.instructions === void 0 ? {} : { developerInstructions: request.instructions },
 				...THREAD_POLICY
 			};
 			const thread = objectOf(objectOf(request.resume === void 0 ? await this.transport.request("thread/start", {

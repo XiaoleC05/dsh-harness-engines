@@ -71,6 +71,10 @@ kind: "package-reference"
 
 间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入按顺序写成 `turn/start` 的文本与 `localImage` 条目。
 
+#### 系统提示
+
+线程在 `thread/start` 与 `thread/resume` 上以 `developerInstructions` 收到会话渲染后的提示，因此恢复的线程保持同一模式。Codex 保留自己的基础指令与工具集。
+
 #### KV Cache 效果
 
 app-server 进程在轮次之间保持运行，因此线程保留自己的上下文。空闲释放之后，`thread/resume` 继续已存储的线程。

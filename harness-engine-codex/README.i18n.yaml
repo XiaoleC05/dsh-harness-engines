@@ -1,34 +1,37 @@
 # Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
-#   pnpm run verify-translation-pairing --write packages/experimental/harness-engine-codex/README.md
+#   pnpm run verify-translation-pairing --write ../../05_Code/dsh-harness-engines/harness-engine-codex/README.md
 /:
   en: 42350bb70367cc09
   zh: d179c000b979d0cb
-/deepseek-ai-dsh-harness-engine-codex:
-  en: 6d2828b5708afb62
-  zh: 50fdf0f9331171f6
-/deepseek-ai-dsh-harness-engine-codex/summary:
+/dsh-harness-engine-codex:
+  en: 346f5e2bd66e408f
+  zh: e3a93be6177f8f15
+/dsh-harness-engine-codex/summary:
   en: cce94e5188aca785
   zh: 989269d857ba4854
-/deepseek-ai-dsh-harness-engine-codex/table-of-contents:
+/dsh-harness-engine-codex/table-of-contents:
   en: 35291ef202af40d0
   zh: c3ec64b050efd986
-/deepseek-ai-dsh-harness-engine-codex/use-this-package:
-  en: 7bbe83306f095cd4
-  zh: 9b17eb09f5a5c065
-/deepseek-ai-dsh-harness-engine-codex/further-exploration:
-  en: 19fe839dba689449
-  zh: 39f50cc80cbdd0ea
-/deepseek-ai-dsh-harness-engine-codex/model-experience:
-  en: 6625edb74e3c7df5
-  zh: 5ce46ab9eb573819
-/deepseek-ai-dsh-harness-engine-codex/model-experience/kv-cache-effect:
+/dsh-harness-engine-codex/use-this-package:
+  en: 07d49c2380268686
+  zh: 03a52ef6b4db803f
+/dsh-harness-engine-codex/further-exploration:
+  en: aeded335af96285f
+  zh: 261a7fe1bbccb9a1
+/dsh-harness-engine-codex/model-experience:
+  en: c1086a49e7e34fbe
+  zh: e9d0a3297b6ded7b
+/dsh-harness-engine-codex/model-experience/system-prompt:
+  en: 509769fa3ff1f0aa
+  zh: 523845abd02bdda1
+/dsh-harness-engine-codex/model-experience/kv-cache-effect:
   en: d5141eb5a9798c6e
   zh: e067bee7346b24cf
-/deepseek-ai-dsh-harness-engine-codex/known-limitations-and-deferred-work:
-  en: c1cc458ceaf53b72
-  zh: 04510b866b0e5b19
-/deepseek-ai-dsh-harness-engine-codex/known-limitations-and-deferred-work/dev-note:
+/dsh-harness-engine-codex/known-limitations-and-deferred-work:
+  en: f9175392240689f5
+  zh: 6add711563861589
+/dsh-harness-engine-codex/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

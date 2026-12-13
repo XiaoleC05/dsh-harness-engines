@@ -123,6 +123,16 @@ describe('harness Codex engine', () => {
     expect(readFileSync(join(state, 'config-dir'), 'utf8')).toBe(root)
   })
 
+  it('gives a new thread the Session prompt as developer instructions', { timeout: TIMEOUT }, async () => {
+    const { create, state } = await rig()
+    const { agent } = await create('codex-brief')
+    await send(agent, 'hello')
+    const thread = JSON.parse(readFileSync(join(state, 'thread.json'), 'utf8')) as { method?: string, params?: { developerInstructions?: string } }
+    expect(thread.method).toBe('thread/start')
+    expect(thread.params?.developerInstructions).toContain('## Execution environment')
+    expect(thread.params?.developerInstructions).toContain('Codex')
+  })
+
   it('isolates live commands by session across turns and removes them on completion and release', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('codex-processes')
@@ -174,7 +184,7 @@ describe('harness Codex engine', () => {
   })
 
   it('keeps one app-server across turns and resumes the recorded thread', { timeout: TIMEOUT }, async () => {
-    const { ctx, create, starts } = await rig()
+    const { ctx, create, starts, state } = await rig()
     const handle = await create('codex-turns')
     await send(handle.agent, 'first')
     await send(handle.agent, 'second')
@@ -189,6 +199,9 @@ describe('harness Codex engine', () => {
     await send(resumed.agent, 'third')
     expect(texts(resumed.agent).at(-1)).toBe('resumed:third')
     expect(starts()).toHaveLength(2)
+    const thread = JSON.parse(readFileSync(join(state, 'thread.json'), 'utf8')) as { method?: string, params?: { developerInstructions?: string } }
+    expect(thread.method).toBe('thread/resume')
+    expect(thread.params?.developerInstructions).toContain('## Execution environment')
   })
 
   it('interrupts a delayed start by id and keeps the acknowledged thread', { timeout: TIMEOUT }, async () => {

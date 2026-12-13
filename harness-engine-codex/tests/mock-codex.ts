@@ -28,6 +28,11 @@ function send(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`)
 }
 
+/** Record the parameters of the thread that serves the next turn. */
+function recordThread(method: string, params: unknown): void {
+  if (state !== undefined) writeFileSync(join(state, 'thread.json'), JSON.stringify({ method, params: params ?? {} }))
+}
+
 const lines = createInterface({ input: process.stdin })
 lines.on('line', (line) => {
   if (line.trim().length === 0) return
@@ -43,6 +48,7 @@ lines.on('line', (line) => {
   }
   if (message.method === 'thread/start' && message.id !== undefined) {
     lastOpen = 'start'
+    recordThread('thread/start', message.params)
     send({ jsonrpc: '2.0', id: message.id, result: { thread: { id: 'thread-1' } } })
     return
   }
@@ -52,6 +58,7 @@ lines.on('line', (line) => {
       return
     }
     lastOpen = 'resume'
+    recordThread('thread/resume', message.params)
     send({ jsonrpc: '2.0', id: message.id, result: { thread: { id: message.params?.threadId ?? 'thread-1' } } })
     return
   }

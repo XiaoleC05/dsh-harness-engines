@@ -191,6 +191,8 @@ class CodexSession {
             const params = {
                 cwd: request.cwd,
                 model: request.model,
+                // Codex keeps its own base instructions and adds this text before AGENTS.md.
+                ...request.instructions === undefined ? {} : { developerInstructions: request.instructions },
                 ...THREAD_POLICY,
             };
             const response = request.resume === undefined

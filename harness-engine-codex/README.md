@@ -71,6 +71,10 @@ If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine 
 
 Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input as ordered `turn/start` text and `localImage` items.
 
+#### System prompt
+
+The thread receives the Session's rendered prompt as `developerInstructions` on both `thread/start` and `thread/resume`, so a resumed thread keeps the same mode. Codex keeps its own base instructions and tool set.
+
 #### KV Cache effect
 
 The app-server process stays up between turns, so the thread keeps its context. After an idle release, `thread/resume` continues the stored thread.
