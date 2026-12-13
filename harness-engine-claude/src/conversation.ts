@@ -14,6 +14,7 @@ import type {
   HarnessEngineOpenRequest,
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
+  HarnessSubagent as Subagent,
 } from 'dsh-harness'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 
@@ -55,6 +56,7 @@ export interface ClaudeConversationSpec {
 interface ActiveTurn {
   readonly request: HarnessEngineTurnRequest
   readonly done: PromiseWithResolvers<HarnessEngineTurnOutcome>
+  streamUsage?: Record<string, unknown> | undefined
   sawText: boolean
   readonly streamed: Set<string>
 }
@@ -98,6 +100,134 @@ function textOf(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+function tokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+interface AgentTask {
+  call: string | undefined
+  name: string | undefined
+  background: boolean
+  status: Subagent['status']
+}
+
+const RECENT_LIMIT = 8
+
+function agentName(value: unknown): string | undefined {
+  const name = textOf(value)?.trim()
+  return name && /^[\p{L}\p{N}_.: -]{1,64}$/u.test(name) ? name : undefined
+}
+
+function finished(status: Subagent['status']): boolean {
+  return status === 'completed' || status === 'failed' || status === 'stopped'
+}
+
+/** Claude reports a tool use before assigning a task id. Only the id, display
+ * name and status leave this tracker, never the tool input or task summary. */
+class ClaudeSubagents {
+  private readonly tasks = new Map<string, AgentTask>()
+
+  snapshot(): Subagent[] {
+    const active: Subagent[] = []
+    const recent: Subagent[] = []
+    for (const [id, { name, status }] of this.tasks) {
+      const entries = finished(status) ? recent : active
+      entries.push({ id, ...name && { name }, status })
+    }
+    return [...active, ...recent]
+  }
+
+  private finish(id: string, task: AgentTask, status: 'completed' | 'failed' | 'stopped'): void {
+    task.status = status
+    this.tasks.delete(id)
+    this.tasks.set(id, task)
+    if (this.tasks.size > RECENT_LIMIT) {
+      const recent = [...this.tasks].filter(([, value]) => finished(value.status))
+      if (recent.length > RECENT_LIMIT) this.tasks.delete(recent[0]![0])
+    }
+  }
+
+  endTurn(): void {
+    for (const [id, task] of this.tasks) {
+      if (finished(task.status)) continue
+      const unconfirmed = task.status === 'starting' && id === task.call
+      if (!task.background || unconfirmed) this.finish(id, task, 'stopped')
+    }
+  }
+
+  private byCall(call: string): [string, AgentTask] | undefined {
+    for (const entry of this.tasks) if (entry[1].call === call) return entry
+    return undefined
+  }
+
+  start(call: string, input: Record<string, unknown> | undefined): void {
+    const name = agentName(input?.name) ?? agentName(input?.subagent_type)
+    const existing = this.byCall(call)
+    if (existing) {
+      if (name) existing[1].name = name
+      return
+    }
+    this.tasks.set(call, { call, name, background: input?.run_in_background === true, status: 'starting' })
+  }
+
+  result(call: string, failed: boolean, result: Record<string, unknown> | undefined): void {
+    const entry = this.byCall(call)
+    if (!entry || finished(entry[1].status)) return
+    const [id, task] = entry
+    if (failed) this.finish(id, task, 'failed')
+    else if (result?.status === 'async_launched') {
+      task.background = true
+      task.status = 'running'
+      const agentId = textOf(result.agentId)
+      if (id === call && agentId) {
+        this.tasks.delete(id)
+        this.tasks.set(agentId, task)
+      }
+    } else if (result?.status === 'completed' || !task.background) {
+      this.finish(id, task, 'completed')
+    } else if (task.status === 'starting') {
+      task.status = 'running'
+    }
+  }
+
+  system(id: string, message: Record<string, unknown>): void {
+    const call = textOf(message.tool_use_id)
+    const prior = call === undefined ? undefined : this.byCall(call)
+    const task = this.tasks.get(id) ?? prior?.[1]
+    if (message.ambient === true || message.skip_transcript === true) {
+      if (prior) this.tasks.delete(prior[0])
+      this.tasks.delete(id)
+      return
+    }
+    if (message.subtype === 'task_started' || message.subtype === 'task_progress') {
+      const name = agentName(message.subagent_type)
+      if (message.task_type !== 'local_agent' && (message.task_type !== undefined || (!task && !name))) return
+      if (message.subtype === 'task_progress' && (!task || finished(task.status))) return
+      if (prior && prior[0] !== id) this.tasks.delete(prior[0])
+      this.tasks.set(id, {
+        call: call ?? task?.call,
+        name: task?.name ?? name,
+        background: typeof message.is_backgrounded === 'boolean' ? message.is_backgrounded : task?.background ?? true,
+        status: 'running',
+      })
+      return
+    }
+    if (!task || finished(task.status)) return
+    const patch = message.subtype === 'task_updated' ? objectOf(message.patch) : undefined
+    if (typeof patch?.is_backgrounded === 'boolean') task.background = patch.is_backgrounded
+    const status = message.subtype === 'task_notification' ? message.status : patch?.status
+    if (prior && prior[0] !== id) {
+      this.tasks.delete(prior[0])
+      this.tasks.set(id, task)
+    }
+    if (status === 'completed' || status === 'failed' || status === 'stopped') this.finish(id, task, status)
+    else if (status === 'killed') this.finish(id, task, 'stopped')
+    else if (status === 'pending') task.status = 'starting'
+    else if (status === 'paused') task.status = 'waiting'
+    else if (status === 'running') task.status = 'running'
+  }
+}
+
 /**
  * Open a Claude Code conversation. A failure releases the process before rejecting.
  * @param spec - engine process settings.
@@ -130,6 +260,10 @@ export async function openClaudeConversation(
     await session.opened(request)
     return {
       get externalSessionId() { return session.externalSessionId },
+      get childCount() { return session.childCount },
+      get subagents() { return session.subagents.snapshot() },
+      get contextUsed() { return session.contextUsed },
+      get contextWindow() { return session.contextWindow },
       closed: session.closed,
       close: () => session.close(),
       turn: turn => session.turn(turn),
@@ -147,6 +281,10 @@ export async function openClaudeConversation(
 /** Stdio session for one Claude Code process. */
 class ClaudeSession {
   readonly closed: Promise<void>
+  readonly subagents = new ClaudeSubagents()
+  contextUsed: number | undefined
+  contextWindow: number | undefined
+  private model: string | undefined
   private sessionId: string | undefined
   private active: ActiveTurn | undefined
   private outcome: SubprocessOutcome | undefined
@@ -157,6 +295,12 @@ class ClaudeSession {
   private readonly protocolReady: PromiseWithResolvers<void>
   private readonly decoder = new StringDecoder('utf8')
   private buffer = ''
+  private readonly shellCalls = new Set<string>()
+  private readonly backgroundShells = new Map<string, string | undefined>()
+
+  get childCount(): number {
+    return this.shellCalls.size + this.backgroundShells.size
+  }
 
   /** Claude session id once `system/init` or a resume id provides one. */
   get externalSessionId(): string {
@@ -195,6 +339,7 @@ class ClaudeSession {
    * @returns the Claude session id when it is already known, otherwise an empty string.
    */
   async opened(request: HarnessEngineOpenRequest): Promise<string> {
+    this.model = request.model
     const resumeId = request.resume?.externalSessionId
     if (resumeId !== undefined && this.sessionId === undefined) {
       this.sessionId = resumeId
@@ -281,6 +426,8 @@ class ClaudeSession {
       return { kind: 'cancelled' }
     } finally {
       this.active = undefined
+      this.subagents.endTurn()
+      this.shellCalls.clear()
       this.pendingDelivered = undefined
       if (timer !== undefined) clearTimeout(timer)
       request.signal.removeEventListener('abort', onAbort)
@@ -338,7 +485,18 @@ class ClaudeSession {
     const message = objectOf(parsed)
     if (message === undefined) return
     const type = message.type
+    if (type === 'system' && typeof message.task_id === 'string') {
+      this.subagents.system(message.task_id, message)
+      if (message.subtype === 'task_started' && message.task_type === 'local_bash') {
+        const call = textOf(message.tool_use_id)
+        if (call !== undefined) this.shellCalls.delete(call)
+        this.backgroundShells.set(message.task_id, call)
+      }
+      if (message.subtype === 'task_notification') this.backgroundShells.delete(message.task_id)
+      return
+    }
     if (type === 'system' && message.subtype === 'init') {
+      this.model = textOf(message.model) ?? this.model
       const id = textOf(message.session_id)
       if (id !== undefined && this.sessionId === undefined) {
         this.sessionId = id
@@ -362,11 +520,38 @@ class ClaudeSession {
     const turn = this.active
     if (turn === undefined) return
     if (type === 'stream_event') {
+      if (message.parent_tool_use_id == null) {
+        const event = objectOf(message.event)
+        if (event?.type === 'message_start') {
+          const start = objectOf(event.message)
+          turn.streamUsage = start?.model === '<synthetic>' ? undefined : objectOf(start?.usage)
+          this.sampleUsage(turn, turn.streamUsage, textOf(start?.model))
+        } else if (event?.type === 'message_delta' && turn.streamUsage) {
+          // The delta reports cumulative output for this one message.
+          this.sampleUsage(turn, { ...turn.streamUsage, ...objectOf(event.usage) })
+        }
+      }
       this.onStream(turn, message.event)
       return
     }
     if (type === 'assistant') {
+      if (message.parent_tool_use_id == null) {
+        const assistant = objectOf(message.message)
+        if (assistant?.model !== '<synthetic>') this.sampleUsage(turn, objectOf(assistant?.usage), textOf(assistant?.model))
+      }
       this.onAssistant(turn, message.message)
+      return
+    }
+    if (type === 'user') {
+      const content = objectOf(message.message)?.content
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          const item = objectOf(block)
+          if (item?.type !== 'tool_result' || typeof item.tool_use_id !== 'string') continue
+          this.shellCalls.delete(item.tool_use_id)
+          this.subagents.result(item.tool_use_id, item.is_error === true, objectOf(message.tool_use_result))
+        }
+      }
       return
     }
     if (type === 'result') this.onResult(turn, message)
@@ -415,13 +600,42 @@ class ClaudeSession {
       } else if (item.type === 'tool_use') {
         const callId = textOf(item.id) ?? randomUUID()
         const name = textOf(item.name) ?? 'tool'
+        if ((name === 'Bash' || name === 'PowerShell') && ![...this.backgroundShells.values()].includes(callId)) {
+          this.shellCalls.add(callId)
+        }
+        if ((name === 'Agent' || name === 'Task') && textOf(item.id)) this.subagents.start(callId, objectOf(item.input))
         turn.request.emit({ kind: 'tool', callId, title: name, toolKind: 'execute', status: 'completed' })
       }
     }
     turn.streamed.clear()
   }
 
+  /** Each assistant request replaces the preceding sample, including after a tool call. */
+  private sampleUsage(turn: ActiveTurn, sample: Record<string, unknown> | undefined, model?: string): void {
+    if (!sample) return
+    const {
+      input_tokens: inputTokens, output_tokens: outputTokens = 0,
+      cache_read_input_tokens: cacheReadTokens = 0, cache_creation_input_tokens: cacheWriteTokens = 0,
+    } = sample
+    if (!tokenCount(inputTokens) || !tokenCount(outputTokens)
+      || !tokenCount(cacheReadTokens) || !tokenCount(cacheWriteTokens)) return
+    const totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens
+    if (!tokenCount(totalTokens)) return
+    if (model && model !== this.model) {
+      this.model = model
+      this.contextWindow = undefined
+    }
+    this.contextUsed = totalTokens
+    turn.request.emit({ kind: 'usage', usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens } })
+  }
+
   private onResult(turn: ActiveTurn, message: Record<string, unknown>): void {
+    // Result token counts aggregate all calls. Only the matching model's capacity applies here.
+    const byModel = objectOf(message.modelUsage)
+    if (this.model && byModel && Object.hasOwn(byModel, this.model)) {
+      const limit = objectOf(byModel[this.model])?.contextWindow
+      if (tokenCount(limit) && limit > 0) this.contextWindow = limit
+    }
     const id = textOf(message.session_id)
     if (id !== undefined) {
       this.sessionId = id

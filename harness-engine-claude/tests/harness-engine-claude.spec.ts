@@ -116,6 +116,47 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness Claude Code engine', () => {
+  it('uses the latest parent message with its cache and resolved model window across tool calls and streams', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-usage')
+    await send(agent, 'usage')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 680, contextWindow: 200000 })
+    const event = (await agent.session.readEvents()).find(event => event.type === 'assistant/message')
+    expect(event?.data.usage).toMatchObject({ inputTokens: 50, outputTokens: 30, cacheReadTokens: 400, cacheWriteTokens: 200, totalTokens: 680 })
+    await send(agent, 'stream-usage')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 490, contextWindow: 200000 })
+  })
+
+  it('tracks a background shell across turns until Claude reports completion', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-processes')
+    const status = () => ctx.harness.processStatus(agent.id)
+    await send(agent, 'background')
+    expect(status()).toMatchObject({ engine: 'Claude Code', busy: false, children: 1 })
+    expect(status()?.subagents ?? []).toEqual([])
+    await send(agent, 'stopped')
+    expect(status()).toMatchObject({ engine: 'Claude Code', busy: false, children: 0 })
+    expect(status()?.subagents ?? []).toEqual([])
+  })
+
+  it('pairs agent tools with Claude task updates and limits the snapshot to status and display names', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-subagents')
+    const status = () => ctx.harness.processStatus(agent.id)
+    await send(agent, 'agents')
+    expect(status()?.children).toBe(0)
+    expect(status()?.subagents).toEqual([
+      { id: 'bg-review', name: 'review', status: 'running' },
+      { id: 'call-2', name: 'Explore', status: 'completed' },
+      { id: 'call-3', status: 'failed' },
+    ])
+    await send(agent, 'pause')
+    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'waiting' })
+    await send(agent, 'finish-agent')
+    expect(status()?.subagents).toHaveLength(3)
+    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'completed' })
+  })
+
   it('releases a process that ignores interruption and resumes on the next turn', { timeout: TIMEOUT }, async () => {
     const { create, starts, state } = await rig()
     const { agent } = await create('claude-interrupt')

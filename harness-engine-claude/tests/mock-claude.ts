@@ -79,6 +79,54 @@ async function serve(): Promise<void> {
     const content = message.message?.content ?? []
     const text = content.filter(block => block.type === 'text').map(block => block.text ?? '').join(' ')
     if (text !== 'result-only') announce()
+    if (text === 'usage') {
+      send({ type: 'assistant', message: { model: 'm1', usage: { input_tokens: 9000 }, content: [] } })
+      send({ type: 'assistant', message: {
+        model: 'resolved', content: [{ type: 'text', text: 'done' }],
+        usage: { input_tokens: 50, cache_read_input_tokens: 400, cache_creation_input_tokens: 200, output_tokens: 30 },
+      } })
+      send({ type: 'assistant', parent_tool_use_id: 'other', message: { model: 'small', usage: { input_tokens: 20 } } })
+      send({ type: 'assistant', message: { model: 'invalid', usage: { input_tokens: -1 } } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, usage: { input_tokens: 9050 },
+        modelUsage: { small: { contextWindow: 8192 }, resolved: { contextWindow: 200000 } } })
+      continue
+    }
+    if (text === 'stream-usage') {
+      send({ type: 'stream_event', event: { type: 'message_start', message: { model: 'resolved', usage: { input_tokens: 450, output_tokens: 1 } } } })
+      send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 40 } } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, result: 'stream done', modelUsage: { small: { contextWindow: 8192 } } })
+      continue
+    }
+    if (text === 'background') {
+      send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'shell1', name: 'Bash' }] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_bash', task_id: 'bg', tool_use_id: 'shell1' })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'shell1' }] } })
+    }
+    if (text === 'stopped') send({ type: 'system', subtype: 'task_notification', task_id: 'bg' })
+    if (text === 'agents') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'call-1', name: 'Agent', input: { name: 'review', prompt: 'private', run_in_background: true } },
+        { type: 'tool_use', id: 'call-2', name: 'Task', input: { subagent_type: 'Explore', description: 'private' } },
+        { type: 'tool_use', id: 'call-3', name: 'Agent', input: { name: 'invalid\nname', prompt: 'private' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'bg-review',
+        tool_use_id: 'call-1', subagent_type: 'general-purpose', is_backgrounded: true, description: 'private' })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'hidden', ambient: true })
+      send({ type: 'system', subtype: 'task_started', task_type: 'mcp_task', task_id: 'other' })
+      send({ type: 'user', tool_use_result: { status: 'async_launched', agentId: 'bg-review' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'call-1' }] } })
+      send({ type: 'user', message: { content: [
+        { type: 'tool_result', tool_use_id: 'call-2', content: 'private' },
+        { type: 'tool_result', tool_use_id: 'call-3', is_error: true },
+      ] } })
+    }
+    if (text === 'pause') {
+      send({ type: 'system', subtype: 'task_updated', task_id: 'bg-review', patch: { status: 'paused' } })
+    }
+    if (text === 'finish-agent') {
+      send({ type: 'system', subtype: 'task_notification', task_id: 'bg-review', status: 'completed', summary: 'private' })
+      send({ type: 'system', subtype: 'task_progress', task_id: 'bg-review', subagent_type: 'general-purpose' })
+    }
     if (text === 'hang') {
       if (state !== undefined) appendFileSync(join(state, 'busy'), text)
       continue
