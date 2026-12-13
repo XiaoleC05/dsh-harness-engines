@@ -1,52 +1,55 @@
 # Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
-#   pnpm run verify-translation-pairing --write packages/experimental/harness-engine-acp/README.md
+#   pnpm run verify-translation-pairing --write ../../05_Code/dsh-harness-engines/harness-engine-acp/README.md
 /:
   en: b5b260e58c10b783
   zh: b0d029b5954f7d33
-/deepseek-ai-dsh-harness-engine-acp:
-  en: 4add969f2c8d27b2
-  zh: c857d74fb09dc120
-/deepseek-ai-dsh-harness-engine-acp/summary:
-  en: 3f8f8630d27a3e8a
-  zh: ccb4de485037aacc
-/deepseek-ai-dsh-harness-engine-acp/table-of-contents:
+/dsh-harness-engine-acp:
+  en: 0b8f69d892393498
+  zh: cf2e252f8fc5a5c8
+/dsh-harness-engine-acp/summary:
+  en: b9f78cfb38b404a4
+  zh: 60d6b51747d1b1e9
+/dsh-harness-engine-acp/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
-/deepseek-ai-dsh-harness-engine-acp/use-this-package:
-  en: 045af5d713a825d7
-  zh: b2454830dfdceea6
-/deepseek-ai-dsh-harness-engine-acp/use-this-package/what-a-session-gets:
-  en: 5b243446abc4cdd2
-  zh: c1d488d4df9df012
-/deepseek-ai-dsh-harness-engine-acp/use-this-package/failure-and-recovery:
+/dsh-harness-engine-acp/use-this-package:
+  en: 916ae7064e9d682d
+  zh: 49c31a5d347d75dd
+/dsh-harness-engine-acp/use-this-package/what-a-session-gets:
+  en: 960b052cc3597bb8
+  zh: 4e08b0f4df530460
+/dsh-harness-engine-acp/use-this-package/failure-and-recovery:
   en: cf606ec3d39bffc7
   zh: 16ed1bb524b16059
-/deepseek-ai-dsh-harness-engine-acp/understand-the-implementation:
+/dsh-harness-engine-acp/understand-the-implementation:
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
-/deepseek-ai-dsh-harness-engine-acp/understand-the-implementation/source-map:
+/dsh-harness-engine-acp/understand-the-implementation/source-map:
   en: 2381b92851ba0f1d
   zh: c2f7414a7e8303f6
-/deepseek-ai-dsh-harness-engine-acp/understand-the-implementation/process-and-teardown:
+/dsh-harness-engine-acp/understand-the-implementation/process-and-teardown:
   en: e562b31041491225
   zh: 035ca6a99eeb36d0
-/deepseek-ai-dsh-harness-engine-acp/understand-the-implementation/session-reopening:
+/dsh-harness-engine-acp/understand-the-implementation/session-reopening:
   en: a349dcf37041d07f
   zh: 0abb74e9bfbc652d
-/deepseek-ai-dsh-harness-engine-acp/further-exploration:
-  en: 286858c719087f98
-  zh: a87eafbf92c637d9
-/deepseek-ai-dsh-harness-engine-acp/model-experience:
-  en: f210c65f5c585e0c
-  zh: 124ab90e4dd93393
-/deepseek-ai-dsh-harness-engine-acp/model-experience/kv-cache-effect:
+/dsh-harness-engine-acp/further-exploration:
+  en: 8f230b7fa5ea6f4d
+  zh: 14d7fafc9383ef94
+/dsh-harness-engine-acp/model-experience:
+  en: 1137de99246da214
+  zh: 7778a763fe0c3586
+/dsh-harness-engine-acp/model-experience/system-prompt:
+  en: a8bc914d91400ba3
+  zh: f7dba6c79f656282
+/dsh-harness-engine-acp/model-experience/kv-cache-effect:
   en: 0444e66baf8c4006
   zh: b85564e00c5e3ab5
-/deepseek-ai-dsh-harness-engine-acp/known-limitations-and-deferred-work:
-  en: f20d7ae1b1b36070
-  zh: b0f7fcbfc655cce6
-/deepseek-ai-dsh-harness-engine-acp/known-limitations-and-deferred-work/dev-note:
+/dsh-harness-engine-acp/known-limitations-and-deferred-work:
+  en: 01b2b9ab6da1385b
+  zh: f677afa01844817c
+/dsh-harness-engine-acp/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

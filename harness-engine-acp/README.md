@@ -116,6 +116,10 @@ The agent starts through `ctx.subprocess` with the route's `env` and resolved cr
 
 Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input as ordered ACP text and image blocks.
 
+#### System prompt
+
+ACP carries no system prompt, so a new session's first `session/prompt` leads with the Session's rendered prompt; a resumed session keeps the copy already in its history. The agent keeps its own system prompt and tool set.
+
 #### KV Cache effect
 
 The agent process and its ACP session persist between turns, so the agent can reuse its cache; after an idle release, the resumed session continues the agent's stored context.

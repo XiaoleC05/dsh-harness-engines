@@ -426,6 +426,8 @@ export async function openAcpConversation(
     throw error
   }
 
+  // A resumed ACP session already holds the brief in its own history; only a new one needs it.
+  let pendingInstructions = request.resume === undefined ? request.instructions : undefined
   const externalSessionId = sessionId
   return {
     externalSessionId,
@@ -453,6 +455,9 @@ export async function openAcpConversation(
         // Every step that can throw runs inside the block that clears the active turn.
         active = { request: turn }
         const blocks: AcpContentBlock[] = []
+        const brief = pendingInstructions
+        // ACP carries no system prompt, so the rendered Session prompt leads the first turn.
+        if (brief !== undefined) blocks.push({ type: 'text', text: brief })
         for (const part of turn.content ?? [...turn.text, ...turn.images]) {
           if (typeof part === 'string') {
             blocks.push({ type: 'text', text: part })
@@ -468,6 +473,7 @@ export async function openAcpConversation(
           blocks.push({ type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') })
         }
         const prompt = agent.request(methods.agent.session.prompt, { sessionId: externalSessionId, prompt: blocks })
+        if (brief !== undefined) pendingInstructions = undefined
         turn.delivered()
         turn.signal.addEventListener('abort', onAbort, { once: true })
         listening = true

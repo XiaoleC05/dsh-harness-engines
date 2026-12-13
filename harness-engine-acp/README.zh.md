@@ -116,6 +116,10 @@ Agent 通过 `ctx.subprocess` 启动，在清理过的父环境之上叠加路�
 
 间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选择每一轮的输入；本包把该输入按顺序作为 ACP 文本块和图片块发送。
 
+#### 系统提示
+
+ACP 不带系统提示，因此新会话的首个 `session/prompt` 以会话渲染后的提示开头；恢复的会话沿用历史中已有的那份。Agent 保留自己的系统提示与工具集。
+
 #### KV Cache 影响
 
 Agent 进程及其 ACP 会话在轮次之间持续存在，因此 Agent 可以复用其缓存；空闲释放之后，恢复的会话延续 Agent 已保存的上下文。

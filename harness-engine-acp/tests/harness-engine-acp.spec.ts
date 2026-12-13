@@ -46,7 +46,7 @@ function directory(prefix: string): string {
   return path
 }
 
-async function rig(options: { env?: Record<string, string>; engine?: Partial<acp.Config>; approval?: boolean } = {}): Promise<Rig> {
+async function rig(options: { env?: Record<string, string>; engine?: Partial<acp.Config>; approval?: boolean; brief?: string } = {}): Promise<Rig> {
   const state = directory('dsh-acp-state-')
   const sessions = directory('dsh-acp-sessions-')
   const workspace = directory('dsh-acp-workspace-')
@@ -55,7 +55,9 @@ async function rig(options: { env?: Record<string, string>; engine?: Partial<acp
   ctx.baseUrl = new URL('./', import.meta.url).href
   await ctx.plugin(Loader)
   ctx.loader.builtins.group = Group
-  await mountAgentLoopTestDependencies(ctx)
+  // These tests assert the echoed turn input, so only an explicit brief contributes a prompt.
+  await mountAgentLoopTestDependencies(ctx, { systemPrompt: { includeHarnessIdentity: false } })
+  if (options.brief !== undefined) ctx.systemPrompt.section({ name: 'test-brief', order: 1, text: options.brief })
   await ctx.plugin(JsonlSessionPersistence, { root: sessions, compression: 'none' })
   await ctx.plugin(AgentLoop, {})
   await ctx.plugin(AgentPresets, { default: 'harness-mock' })
@@ -148,6 +150,19 @@ describe('harness ACP engine', () => {
     ])
     expect(textOf(assistants(agent)[0], 'reasoning')).toBe('▶ [read] Read README.md\n✓ [read] Read README.md\nthinking')
     expect(starts()).toHaveLength(1)
+  })
+
+  it('leads a new ACP session with the Session prompt and does not repeat it', { timeout: TIMEOUT }, async () => {
+    const { create } = await rig({ brief: 'MODE BRIEF' })
+    const { agent } = await create('acp-brief')
+
+    await send(agent, 'first')
+    await send(agent, 'second')
+    const [first, second] = assistants(agent).map(message => textOf(message))
+    expect(first?.startsWith('turn 1: MODE BRIEF')).toBe(true)
+    expect(first).toContain('## Execution environment')
+    // The mock echoes its history, so the second turn still mentions the brief once.
+    expect((second?.match(/MODE BRIEF/g) ?? []).length).toBe(1)
   })
 
   it.each([

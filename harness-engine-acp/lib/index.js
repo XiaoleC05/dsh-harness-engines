@@ -348,6 +348,7 @@ async function openAcpConversation(spec, request) {
 		}
 		throw error;
 	}
+	let pendingInstructions = request.resume === void 0 ? request.instructions : void 0;
 	const externalSessionId = sessionId;
 	return {
 		externalSessionId,
@@ -383,6 +384,11 @@ async function openAcpConversation(spec, request) {
 			try {
 				active = { request: turn };
 				const blocks = [];
+				const brief = pendingInstructions;
+				if (brief !== void 0) blocks.push({
+					type: "text",
+					text: brief
+				});
 				for (const part of turn.content ?? [...turn.text, ...turn.images]) {
 					if (typeof part === "string") {
 						blocks.push({
@@ -410,6 +416,7 @@ async function openAcpConversation(spec, request) {
 					sessionId: externalSessionId,
 					prompt: blocks
 				});
+				if (brief !== void 0) pendingInstructions = void 0;
 				turn.delivered();
 				turn.signal.addEventListener("abort", onAbort, { once: true });
 				listening = true;
