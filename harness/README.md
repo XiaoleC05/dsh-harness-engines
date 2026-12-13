@@ -50,7 +50,13 @@ The first model step of every Session appends a `plugin:harness/bound` record wi
 - `api-session/model-selecting` refuses a different selection, so `session.selectModel` rejects with `session/model-locked` before it records anything. A host that does not emit that event still fails the next model step with `HARNESS_MODEL_LOCKED`.
 - The `modelSelectionLock` projection carries the bound selection; the Web model selector shows the Session's model read-only and withdraws `/model`.
 
-The read-only sidebar panel shows the locked selection when available. The composer menu controls the selection before the first turn. A resumed Session restores its binding from the log.
+The sidebar Engines panel can apply a model before the first turn. It also saves engine defaults, idle timeouts and external model overrides in the active profile. A resumed Session restores its binding from the log. Editing defaults leaves that binding intact. The panel shows local CC Switch providers and opens the desktop app for switching.
+
+The lower-right corner of the composer shows the estimated context usage and limit when available. Hover over the reading to see how many tokens remain. Click the ring to open the host's breakdown when available.
+
+The Subagents button in the session header shows the active count and the number of listed agents. Click it to see names and states. Starting, running and waiting agents count as active. The list includes known descendants of this session and the live Codex or Claude Code process's active agents and eight most recently finished agents. Releasing the process clears its entries.
+
+The header counts the live engine and active jobs owned by this session as background processes. Child process counts come from execution events reported by the engine. Commands outside that stream are invisible.
 
 ### Engines
 

@@ -1,0 +1,127 @@
+.bar,
+.preview,
+.heading,
+.list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar {
+  padding: 3px 7px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+.bar:hover,
+.bar[aria-expanded='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.bar:focus-visible {
+  outline: 2px solid var(--dsw-alias-link);
+}
+
+.count,
+.heading span,
+.empty,
+.status {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.bar[data-status] .count,
+.bar[data-status] svg,
+.list [data-status='running'] .status,
+.list [data-status='starting'] .status {
+  color: var(--dsw-alias-link);
+}
+
+.bar[data-status='waiting'] .count,
+[data-status='waiting'] .status {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+[data-status='failed'] .status {
+  color: var(--dsw-alias-state-error-label);
+}
+
+.preview {
+  border-inline-start: 1px solid var(--dsw-alias-border-l3);
+  padding-inline-start: 8px;
+  margin-inline-start: 2px;
+}
+
+.preview bdi,
+.list bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview bdi {
+  max-width: min(120px, 9cqi);
+}
+
+@container (max-width: 840px) {
+  .preview { display: none; }
+}
+
+@container (max-width: 540px) {
+  .caption { display: none; }
+  .bar { padding-inline: 2px; gap: 4px; }
+}
+
+.panel {
+  position: fixed;
+  z-index: 1100;
+  --panel-width: min(300px, calc(100vw - 24px));
+  width: var(--panel-width);
+  top: calc(anchor(bottom) + 6px);
+  left: clamp(12px, calc(anchor(right) - var(--panel-width)), calc(100vw - var(--panel-width) - 12px));
+  box-sizing: border-box;
+  padding: 8px 12px;
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-prominent);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  font-size: 13px;
+  line-height: 20px;
+  outline: none;
+}
+
+.heading,
+.list li {
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 5px;
+}
+
+.heading strong {
+  font-weight: 550;
+}
+
+.heading span,
+.status,
+.empty {
+  font-size: 12px;
+}
+
+.list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+  border-top: 1px solid var(--dsw-alias-border-l3);
+  max-height: min(340px, calc(100dvh - 154px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.empty {
+  padding-block: 4px 8px;
+}

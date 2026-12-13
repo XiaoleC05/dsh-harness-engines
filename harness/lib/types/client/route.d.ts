@@ -5,6 +5,7 @@
  */
 /** Engine id of the native DeepSeek Agent loop. */
 export declare const NATIVE_ENGINE_ID = "deepseek-harness";
+export { formatContextWindow } from '../context-window.ts';
 /** Pane key of the engine list inside the composer model menu. */
 export declare const ENGINE_PANE_KEY = "harness-engine";
 /** One engine the composer row can apply by selecting its model. */
@@ -28,6 +29,11 @@ export interface RouteSelection {
 export interface NamedModel {
     readonly id: string;
     readonly name: string;
+    readonly contextWindow?: number;
+    readonly badge?: {
+        readonly text: unknown;
+        readonly tone: string;
+    };
     readonly reasoning?: {
         readonly defaultEffort?: string;
         readonly efforts: readonly {
@@ -36,6 +42,8 @@ export interface NamedModel {
         }[];
     };
 }
+/** Older model catalog responses carry the route's context limit only in its selector badge. */
+export declare function contextWindowOf(model: NamedModel | undefined): number | undefined;
 /** One provider group in the model catalog. */
 export interface NamedGroup {
     readonly id: string;
@@ -43,6 +51,8 @@ export interface NamedGroup {
 }
 /** Catalog fields the engine row and header read. */
 export interface ModelCatalogSnapshot {
+    /** Fresher than the session's initial projection after model or profile changes. */
+    readonly engines?: readonly EngineChoice[];
     readonly default?: RouteSelection;
     readonly groups: readonly NamedGroup[];
 }

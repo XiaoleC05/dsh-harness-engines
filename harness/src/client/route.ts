@@ -7,6 +7,8 @@
 /** Engine id of the native DeepSeek Agent loop. */
 export const NATIVE_ENGINE_ID = 'deepseek-harness'
 
+export { formatContextWindow } from '../context-window.ts'
+
 /** Pane key of the engine list inside the composer model menu. */
 export const ENGINE_PANE_KEY = 'harness-engine'
 
@@ -33,10 +35,24 @@ export interface RouteSelection {
 export interface NamedModel {
   readonly id: string
   readonly name: string
+  readonly contextWindow?: number
+  readonly badge?: { readonly text: unknown; readonly tone: string }
   readonly reasoning?: {
     readonly defaultEffort?: string
     readonly efforts: readonly { readonly id: string; readonly name: string }[]
   }
+}
+
+/** Older model catalog responses carry the route's context limit only in its selector badge. */
+export function contextWindowOf(model: NamedModel | undefined): number | undefined {
+  const capacity = model?.contextWindow
+  if (capacity !== undefined && Number.isSafeInteger(capacity) && capacity > 0) return capacity
+  const badge = model?.badge
+  if (badge?.tone !== 'neutral' || typeof badge.text !== 'string') return undefined
+  const match = /^([1-9]\d*)(K|M| tokens)$/u.exec(badge.text)
+  if (match === null) return undefined
+  const tokens = Number(match[1]) * (match[2] === 'M' ? 1_000_000 : match[2] === 'K' ? 1_000 : 1)
+  return Number.isSafeInteger(tokens) ? tokens : undefined
 }
 
 /** One provider group in the model catalog. */
@@ -47,6 +63,8 @@ export interface NamedGroup {
 
 /** Catalog fields the engine row and header read. */
 export interface ModelCatalogSnapshot {
+  /** Fresher than the session's initial projection after model or profile changes. */
+  readonly engines?: readonly EngineChoice[]
   readonly default?: RouteSelection
   readonly groups: readonly NamedGroup[]
 }

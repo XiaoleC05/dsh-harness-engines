@@ -8,6 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { Session } from '@deepseek-ai/dsh-session';
+import type { EngineProcessStatus } from './preferences.ts';
 import type { HarnessBinding, HarnessDeliveredRecord, HarnessEngine, HarnessEngineRoute, HarnessEngineSessionRecord, HarnessEngineSessionState } from './types.ts';
 /** Binding and conversation records the harness service owns, passed to each engine route. */
 export interface EngineRecords {
@@ -33,6 +34,8 @@ export declare class EngineRoute {
      * @param records - binding and conversation records owned by the harness service.
      */
     constructor(ctx: Context, engine: HarnessEngine, records: EngineRecords);
+    /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
+    processStatus(sessionId: string): EngineProcessStatus | null;
     /**
      * Resolve one route of this engine.
      * @param provider - route name.

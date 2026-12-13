@@ -6,7 +6,7 @@
  * @module dsh-harness
  */
 
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -16,6 +16,8 @@ import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { appendHostRecord, prepareHostRuntime } from './host.ts'
 import { EngineRoute, type EngineRecords } from './engine.ts'
+import { configuredEngine, modelRows, mountEngineSettings, preferenceSchema, validPreferences } from './engine-settings.ts'
+import type { EnginePreferences } from './preferences.ts'
 import { HarnessEngineError, stepFailure } from './error.ts'
 import {
   BOUND_RECORD,
@@ -64,10 +66,13 @@ export interface Config {
    * Omission makes that button select a catalog model that belongs to no engine.
    */
   nativeDefault?: ConfiguredModel | undefined
+  /** Per-engine defaults and model edits in the active desktop profile. */
+  enginePreferences?: EnginePreferences[]
 }
 
 /** One registered engine and the route that answers it. */
 interface EngineEntry {
+  readonly source: HarnessEngine
   readonly engine: HarnessEngine
   readonly route: EngineRoute
 }
@@ -100,7 +105,8 @@ function routeText(route: RouteChoice): string {
 export class HarnessService extends Service {
   static inject = ['agents', 'llm', 'sessionProjections']
 
-  static Config: z<Config> = z.object({
+  static Config = z.object({
+    enginePreferences: preferenceSchema,
     nativeDefault: z.union([z.object({
       provider: z.string().min(1).required(),
       model: z.string().min(1).required(),
@@ -117,7 +123,7 @@ export class HarnessService extends Service {
    * @param ctx - Host context carrying Agents, LLM, and Session projections.
    * @param config - validated harness settings.
    */
-  constructor(ctx: Context, public config: Config) {
+  constructor(ctx: Context, public config: Pick<Config, 'nativeDefault'> & { enginePreferences: Volatile<EnginePreferences[]> }) {
     super(ctx, 'harness')
     this.owner = ctx
   }
@@ -128,6 +134,32 @@ export class HarnessService extends Service {
     this.bindingHandle = await ctx.sessionProjections.register(bindingProjection)
     this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection)
     await ctx.sessionProjections.register(enginesProjection(() => this.roster()))
+    mountEngineSettings(ctx, {
+      roster: () => this.roster(),
+      processStatus: sessionId => this.processStatus(sessionId),
+      preferences: () => this.config.enginePreferences.get(),
+      read: () => ({ engines: this.roster().engines.map(choice => {
+        const source = this.engines.get(choice.id)?.source
+        return {
+          ...choice,
+          ...source ? { idleTimeoutMs: source.idleTimeoutMs } : {},
+          models: source ? modelRows(source) : [],
+          preferences: this.preference(choice.id) ?? { id: choice.id, models: [] },
+        }
+      }) }),
+      validate: async value => {
+        if (!validPreferences(value, this.engines.get(value.id)?.source)) return false
+        const choice = value.preferred
+        if (value.id !== NATIVE_ENGINE_ID || !choice) return true
+        return !this.engineForProvider(choice.provider)
+          && (await ctx.llm.listModels(choice.provider)).some(row => row.id === choice.model)
+      },
+    })
+    ctx.on('loader/volatile-update', () => {
+      for (const { engine } of this.engines.values()) {
+        for (const provider of Object.keys(engine.routes)) ctx.emit('llm/models-updated', provider)
+      }
+    })
     ctx.on('agent/pre-step', async (payload, next) => this.guardStep(payload, next), { prepend: true })
     ctx.on('api-session/model-selecting', (agent, selection) => this.refusal(agent, selection))
     ctx.on('agent/disposed', ({ agent }) => {
@@ -157,8 +189,9 @@ export class HarnessService extends Service {
    * @throws {@link HarnessEngineError} `HARNESS_ENGINE_INVALID` when the registration conflicts with another engine
    *   or names an unlisted model.
    */
-  registerEngine(engine: HarnessEngine): () => Promise<void> {
-    this.assertRegistrable(engine)
+  registerEngine(source: HarnessEngine): () => Promise<void> {
+    this.assertRegistrable(source)
+    const engine = configuredEngine(source, () => this.preference(source.id))
     const records: EngineRecords = {
       bindingOf: session => this.bindingOf(session),
       conversationOf: (session, id) => {
@@ -172,13 +205,26 @@ export class HarnessService extends Service {
       this.assertRegistrable(engine)
       const route = new EngineRoute(this.owner, engine, records)
       const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter)
-      this.engines.set(engine.id, { engine, route })
+      this.engines.set(engine.id, { engine, route, source })
       return async () => {
         if (this.engines.get(engine.id)?.route === route) this.engines.delete(engine.id)
         routes()
         await route.close()
       }
     }, 'harness.registerEngine()')
+  }
+
+  /** Query the live pool without loading a session or replaying its projections. */
+  processStatus(sessionId: string) {
+    for (const { route } of this.engines.values()) {
+      const process = route.processStatus(sessionId)
+      if (process !== null) return process
+    }
+    return null
+  }
+
+  private preference(id: string): EnginePreferences | undefined {
+    return this.config.enginePreferences.get().find(row => row.id === id)
   }
 
   private engineForProvider(provider: string): HarnessEngine | undefined {
@@ -244,7 +290,7 @@ export class HarnessService extends Service {
    * the button then picks a catalog model that belongs to no engine.
    */
   private roster(): HarnessEngineRoster {
-    const native = this.config.nativeDefault
+    const native: ConfiguredModel | undefined = this.preference(NATIVE_ENGINE_ID)?.preferred ?? this.config.nativeDefault
     const engines: HarnessEngineChoice[] = [{
       id: NATIVE_ENGINE_ID,
       name: NATIVE_ENGINE_NAME,

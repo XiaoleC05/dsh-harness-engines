@@ -1,8 +1,18 @@
 /** Engine row, session header, and resident panel copy. */
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
+import { agentLocales, processLocales } from './process-locales.ts'
+import { settingsLocales } from './settings-locales.ts'
 
 /** Simplified Chinese dictionary, the key-set source of truth. */
 export const zh = {
+  ...processLocales.zh,
+  ...agentLocales.zh,
+  ...settingsLocales.zh,
+  'context.label': '上下文',
+  'context.limit': '上下文上限 {limit} tokens',
+  'context.usage': '上下文已用约 {used} / {limit} tokens（{percent}），剩余约 {remaining} tokens',
+  'context.pending': '上下文上限 {limit} tokens，尚无用量数据',
+  'context.used': '上下文已用约 {used} tokens，窗口上限未知',
   'engine.menu': '引擎',
   'engine.aria': '选择引擎，当前 {engine}',
   'header.aria': '当前 {summary}',
@@ -24,6 +34,14 @@ export const NS = 'harness'
 
 /** English dictionary, checked complete against the zh key set. */
 export const en = {
+  ...processLocales.en,
+  ...agentLocales.en,
+  ...settingsLocales.en,
+  'context.label': 'Context',
+  'context.limit': 'Context window of {limit} tokens',
+  'context.usage': 'Context usage ~{used} / {limit} tokens ({percent}) · ~{remaining} remaining',
+  'context.pending': 'Context limit {limit} tokens · Usage unavailable',
+  'context.used': 'Context usage ~{used} tokens · Unknown limit',
   'engine.menu': 'Engine',
   'engine.aria': 'Select engine, current {engine}',
   'header.aria': 'Current {summary}',
@@ -39,6 +57,14 @@ export const en = {
 
 /** Japanese dictionary. */
 export const ja = {
+  ...processLocales.ja,
+  ...agentLocales.ja,
+  ...settingsLocales.ja,
+  'context.label': 'コンテキスト',
+  'context.limit': 'コンテキスト上限 {limit} トークン',
+  'context.usage': 'コンテキスト使用量 約 {used} / {limit} トークン（{percent}）、残り約 {remaining} トークン',
+  'context.pending': '上限 {limit} トークン、使用量は未取得',
+  'context.used': '使用量 約 {used} トークン、上限不明',
   'engine.menu': 'エンジン',
   'engine.aria': 'エンジンを選択、現在 {engine}',
   'header.aria': '現在 {summary}',
@@ -54,6 +80,14 @@ export const ja = {
 
 /** Spanish dictionary. */
 export const es = {
+  ...processLocales.es,
+  ...agentLocales.es,
+  ...settingsLocales.es,
+  'context.label': 'Contexto',
+  'context.limit': 'Ventana de contexto de {limit} tokens',
+  'context.usage': 'Contexto usado ~{used} / {limit} tokens ({percent}) · Quedan ~{remaining}',
+  'context.pending': 'Límite de {limit} tokens · Uso no disponible',
+  'context.used': 'Contexto usado ~{used} tokens · Límite desconocido',
   'engine.menu': 'Motor',
   'engine.aria': 'Seleccionar motor, actual {engine}',
   'header.aria': 'Actual {summary}',
@@ -69,6 +103,14 @@ export const es = {
 
 /** French dictionary. */
 export const fr = {
+  ...processLocales.fr,
+  ...agentLocales.fr,
+  ...settingsLocales.fr,
+  'context.label': 'Contexte',
+  'context.limit': 'Fenêtre de contexte de {limit} jetons',
+  'context.usage': 'Contexte utilisé ~{used} / {limit} jetons ({percent}) · ~{remaining} restants',
+  'context.pending': 'Limite de {limit} jetons · Utilisation indisponible',
+  'context.used': 'Contexte utilisé ~{used} jetons · Limite inconnue',
   'engine.menu': 'Moteur',
   'engine.aria': 'Sélectionner le moteur, actuel {engine}',
   'header.aria': 'Actuel {summary}',
@@ -84,6 +126,14 @@ export const fr = {
 
 /** German dictionary. */
 export const de = {
+  ...processLocales.de,
+  ...agentLocales.de,
+  ...settingsLocales.de,
+  'context.label': 'Kontext',
+  'context.limit': 'Kontextfenster mit {limit} Tokens',
+  'context.usage': 'Kontextnutzung ~{used} / {limit} Tokens ({percent}) · ~{remaining} übrig',
+  'context.pending': 'Kontextlimit {limit} Tokens · Nutzung unbekannt',
+  'context.used': 'Kontextnutzung ~{used} Tokens · Limit unbekannt',
   'engine.menu': 'Engine',
   'engine.aria': 'Engine auswählen, aktuell {engine}',
   'header.aria': 'Aktuell {summary}',
@@ -99,6 +149,14 @@ export const de = {
 
 /** Russian dictionary. */
 export const ru = {
+  ...processLocales.ru,
+  ...agentLocales.ru,
+  ...settingsLocales.ru,
+  'context.label': 'Контекст',
+  'context.limit': 'Окно контекста на {limit} токенов',
+  'context.usage': 'Использовано ~{used} / {limit} токенов ({percent}) · Осталось ~{remaining}',
+  'context.pending': 'Лимит {limit} токенов · Нет данных об использовании',
+  'context.used': 'Использовано ~{used} токенов · Лимит неизвестен',
   'engine.menu': 'Движок',
   'engine.aria': 'Выберите движок, текущий {engine}',
   'header.aria': 'Текущий {summary}',
@@ -114,6 +172,14 @@ export const ru = {
 
 /** Portuguese dictionary. */
 export const pt = {
+  ...processLocales.pt,
+  ...agentLocales.pt,
+  ...settingsLocales.pt,
+  'context.label': 'Contexto',
+  'context.limit': 'Janela de contexto de {limit} tokens',
+  'context.usage': 'Contexto usado ~{used} / {limit} tokens ({percent}) · Restam ~{remaining}',
+  'context.pending': 'Limite de {limit} tokens · Uso indisponível',
+  'context.used': 'Contexto usado ~{used} tokens · Limite desconhecido',
   'engine.menu': 'Mecanismo',
   'engine.aria': 'Selecionar o mecanismo, atual {engine}',
   'header.aria': 'Atual {summary}',

@@ -27,6 +27,8 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { stepFailure } from './error.ts'
+import type { EngineProcessStatus } from './preferences.ts'
+import { formatContextWindow } from './context-window.ts'
 import type {
   HarnessBinding,
   HarnessDeliveredRecord,
@@ -259,6 +261,23 @@ export class EngineRoute {
     private readonly records: EngineRecords,
   ) {
     this.adapter = new EngineRouteAdapter(this)
+  }
+
+  /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
+  processStatus(sessionId: string): EngineProcessStatus | null {
+    const entry = this.entries.get(brandString<SessionId>(sessionId))
+    if (entry === undefined) return null
+    const { childCount, subagents, contextWindow, contextUsed } = entry.conversation
+    return {
+      engine: this.engine.displayName,
+      busy: this.active.has(entry.agent),
+      children: childCount ?? 0,
+      ...subagents === undefined ? {} : {
+        subagents: subagents.map(({ id, name, status }) => ({ id, status, ...name ? { name } : {} })),
+      },
+      ...contextUsed === undefined ? {} : { contextUsed },
+      ...contextWindow === undefined ? {} : { contextWindow },
+    }
   }
 
   /**
@@ -668,6 +687,9 @@ class EngineRouteAdapter extends LlmAdapter {
   override listModels(provider: string): Promise<readonly LlmModelInfo[]> {
     return Promise.resolve(this.owner.route(provider).models.map((model): LlmModelInfo => ({
       provider, id: model.id, name: model.name, inputModalities: [...modalitiesOf(model)],
+      ...model.contextWindow === undefined || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0
+        ? {}
+        : { badge: { text: formatContextWindow(model.contextWindow), tone: 'neutral' } },
     })))
   }
 

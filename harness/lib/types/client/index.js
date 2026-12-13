@@ -1,12 +1,16 @@
+import { SETTINGS_CHANNEL } from "../preferences.js";
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { EnginePane, EngineRow } from "./EngineMenu.js";
 import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID } from "./EnginePanel.js";
-import { SessionRouteLabel } from "./SessionRouteLabel.js";
+import { ComposerContext, SessionRouteLabel } from "./SessionRouteLabel.js";
+import { SubagentBar } from "./SubagentBar.js";
+import { observeProcesses } from "./processes.js";
 import { de, en, es, fr, ja, NS, pt, ru, zh } from "./locales.js";
 import { engineChoices, visibleProviderIds } from "./route.js";
 /** Client services required to mount the engine row and header. */
 export const inject = [
     'slots',
+    'connection',
     'locale',
     'remote',
     'remote.session',
@@ -21,16 +25,37 @@ export const inject = [
 export function apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'harness: dictionaries');
     const catalog = createSnapshotStore(null);
+    const connection = ctx.get('connection');
+    const request = async (method, data = null) => {
+        const result = await connection.rpc.call(SETTINGS_CHANNEL, method, data);
+        if (!result.ok)
+            throw new Error(result.error.code);
+        return result.value;
+    };
+    let generation = 0;
     const refresh = () => {
-        void ctx.remote.models.catalog().then((response) => {
-            if (response.ok)
-                catalog.set(response.value);
+        const current = ++generation;
+        void Promise.all([ctx.remote.models.catalog(), request('roster').catch(() => undefined)]).then(([response, roster]) => {
+            if (current !== generation || !response.ok)
+                return;
+            const engines = engineChoices(roster);
+            catalog.set({ ...response.value, ...engines && { engines } });
         }, (error) => {
             // A disconnected catalog leaves names as ids until the next models update.
             void error;
         });
     };
+    const actions = {
+        load: async () => await request('load'),
+        save: async (preferences, revision) => {
+            const result = await request('save', { preferences, revision });
+            refresh();
+            return result;
+        },
+        openSwitch: async () => { await request('open-switch'); },
+    };
     refresh();
+    ctx.on('connection/reset', refresh);
     ctx.effect(() => ctx.remote.$on('llm/models-updated', refresh), 'harness: model catalog');
     ctx.effect(() => ctx.remote.$on('llm/adapters-updated', refresh), 'harness: model adapters');
     const selectEngine = async (sessionId, selection) => {
@@ -54,13 +79,30 @@ export function apply(ctx) {
             selectEngine: selection => selectEngine(sessionId, selection),
         }),
     }, EnginePane));
+    const sessionStatus = (sessionId) => ({
+        hooks: { catalog, processes: observeProcesses(ctx, sessionId) },
+    });
     ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
         name: 'conversation.session.header.actions',
         id: 'harness-route',
         order: -5,
         locale: NS,
-        inject: () => ({ hooks: { catalog } }),
+        inject: sessionStatus,
     }, SessionRouteLabel));
+    ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+        name: 'conversation.session.header.utilities',
+        id: 'harness-subagents',
+        order: -20,
+        locale: NS,
+        inject: (sessionId) => ({ hooks: { processes: observeProcesses(ctx, sessionId) } }),
+    }, SubagentBar));
+    ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+        name: 'conversation.composer.dock',
+        id: 'harness-context',
+        order: 100,
+        locale: NS,
+        inject: sessionStatus,
+    }, ComposerContext));
     // Resident sidebar entry: the engine roster of the Session the main column shows.
     const panelLabel = () => ctx.locale.bind(NS)('panel.title');
     ctx.slots.inject('main', () => ctx.slots.register({
@@ -72,7 +114,10 @@ export function apply(ctx) {
     ctx.slots.inject('harness.panel', () => ctx.slots.register({
         name: 'harness.panel',
         locale: NS,
-        inject: () => ({ hooks: { catalog } }),
+        inject: (sessionId) => ({
+            hooks: { catalog }, actions,
+            ...sessionId === undefined ? {} : { selectModel: selection => selectEngine(sessionId, selection) },
+        }),
     }, EnginePanelBody));
     ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
         name: 'sidebar.panellist',

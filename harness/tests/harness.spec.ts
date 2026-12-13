@@ -218,6 +218,25 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness binding', () => {
+  it('applies saved models and engine defaults to the real adapter, roster and first turn', async () => {
+    const { ctx, log } = await harness({ config: { enginePreferences: [{
+      id: 'fake', idleTimeoutMs: 45_000, preferred: { provider: 'fake', model: 'extra' },
+      models: [
+        { provider: 'fake', id: 'm2', name: 'Renamed', contextWindow: 123456 },
+        { provider: 'fake', id: 'extra', name: 'Extra', efforts: ['high'], defaultEffort: 'high', inputModalities: ['text', 'image'] },
+      ],
+    }] } })
+    expect((await ctx.llm.listModels('fake')).map(m => m.name)).toEqual(['M1', 'Renamed', 'M3', 'Extra'])
+    expect((await ctx.llm.resolveModelInfo('fake', 'm2')).context).toEqual({ contextWindow: 123456 })
+    const agent = await agentOn(ctx, 'new-model', 'standard', 'fake', 'extra')
+    expect(ctx.sessionProjections.getProjections(agent.session).values.harnessEngines?.engines)
+      .toContainEqual(expect.objectContaining({ id: 'fake', model: 'extra', reasoningEffort: 'high' }))
+    await send(agent, 'hello')
+    expect(log.opens).toHaveLength(1)
+    expect(log.opens[0]?.model).toBe('extra')
+    expect(ctx.bail('api-session/model-selecting', agent, { provider: 'fake', model: 'm2' })).toBeTruthy()
+  })
+
   it('binds a native session at its first step and keeps the input of a step that names another model', async () => {
     const { ctx } = await harness()
     const agent = await agentOn(ctx, 'native-1', 'standard', 'alpha', 'a')
@@ -245,6 +264,21 @@ describe('harness binding', () => {
 })
 
 describe('harness engines', () => {
+  it('exposes only the current session’s child identifiers, names and states', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'active-session', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'hello')
+    Object.assign(log.conversations[0]!, {
+      childCount: 2,
+      subagents: [{ id: 'first', name: 'review', status: 'running', prompt: 'private' }],
+    })
+    expect(ctx.harness.processStatus(agent.id)).toEqual({
+      engine: 'Fake Engine', busy: false, children: 2,
+      subagents: [{ id: 'first', name: 'review', status: 'running' }],
+    })
+    expect(ctx.harness.processStatus('other-session')).toBeNull()
+  })
+
   it('runs every step as a turn of one persistent conversation and sends only new input', async () => {
     const { ctx, log } = await harness()
     const agent = await agentOn(ctx, 'engine-1', 'harness-fake', 'fake', 'm1')
@@ -366,7 +400,7 @@ describe('engine image input', () => {
     await expect(ctx.llm.resolveModelInfo('fake', 'm1')).resolves.toMatchObject({ inputModalities: ['text'] })
     await expect(ctx.llm.listModels('fake')).resolves.toMatchObject([
       { id: 'm1', inputModalities: ['text'] },
-      { id: 'm2', inputModalities: ['text'] },
+      { id: 'm2', inputModalities: ['text'], badge: { text: '256K', tone: 'neutral' } },
       { id: 'm3', inputModalities: ['text', 'image'] },
     ])
   })

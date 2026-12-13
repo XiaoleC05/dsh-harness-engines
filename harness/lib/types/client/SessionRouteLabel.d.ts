@@ -1,23 +1,25 @@
 /**
- * Read-only session header chip: the engine, model, and reasoning effort currently in use.
+ * Session route and processes in the header, context usage in the composer dock.
  */
 import type { ReactNode } from 'react';
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store';
+import type { ProcessSnapshot } from './processes.ts';
 import type { ModelCatalogSnapshot } from './route.ts';
 import type { NS } from './locales.ts';
-/** Catalog used to replace model and effort ids with display names. */
-export interface SessionRouteLabelInjected {
+/** Both surfaces read the same model catalog and live engine snapshot. */
+export interface SessionStatusInjected {
     hooks: {
         catalog: ObservableSnapshot<ModelCatalogSnapshot | null>;
+        processes: ObservableSnapshot<ProcessSnapshot>;
     };
 }
-/** Full component props. */
-export type SessionRouteLabelProps = PropsRuntime<'conversation.session.header.actions'> & PropsLocale<typeof NS> & InjectFace<SessionRouteLabelInjected>;
-/**
- * Render the current engine, model, and reasoning effort beside the session title.
- * @param props - projections, catalog, and locale.
- * @returns the chip, or null before a selection exists.
- */
-export declare function SessionRouteLabel({ sessionId, useProjection, useSession, useSessions, useCatalog, t, }: SessionRouteLabelProps): ReactNode;
+type StatusProps = PropsLocale<typeof NS> & InjectFace<SessionStatusInjected>;
+export type SessionRouteLabelProps = PropsRuntime<'conversation.session.header.actions'> & StatusProps;
+type ComposerContextProps = PropsRuntime<'conversation.composer.dock'> & StatusProps;
+/** Context readings sit beside the composer's session statistics. */
+export declare function ComposerContext(props: ComposerContextProps): ReactNode;
+/** Render the route and process counts beside the session title. */
+export declare function SessionRouteLabel(props: SessionRouteLabelProps): ReactNode;
+export {};
 //# sourceMappingURL=SessionRouteLabel.d.ts.map

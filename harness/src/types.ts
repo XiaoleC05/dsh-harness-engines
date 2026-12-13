@@ -5,6 +5,8 @@
 
 import type { Agent } from '@deepseek-ai/dsh-agent/types'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
+import type { HarnessSubagent } from './preferences.ts'
+export type { HarnessSubagent } from './preferences.ts'
 
 /** The engine, preset, and model route a Session's model steps are bound to from its first model step on. */
 export interface HarnessBinding {
@@ -237,6 +239,14 @@ export interface HarnessEngineConversation {
   readonly externalSessionId: string
   /** Settles when the conversation's process or connection ends; the next turn opens a new conversation. */
   readonly closed: Promise<void>
+  /** Number of active child commands reported by this conversation, excluding the engine itself. */
+  readonly childCount?: number
+  /** Agent activity reported by the engine, separate from child commands. */
+  readonly subagents?: readonly HarnessSubagent[]
+  /** Latest context occupancy in tokens, excluding usage from earlier requests. */
+  readonly contextUsed?: number | undefined
+  /** Effective context limit reported by this conversation's live engine. */
+  readonly contextWindow?: number | undefined
   /**
    * Run one engine turn.
    * @param request - input, cancellation, and reporting callbacks.

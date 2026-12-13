@@ -6,7 +6,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneProps, type EngineRowProps } from '../src/client/EngineMenu.tsx'
-import { SessionRouteLabel, type SessionRouteLabelProps } from '../src/client/SessionRouteLabel.tsx'
+import { ComposerContext, SessionRouteLabel, type SessionRouteLabelProps } from '../src/client/SessionRouteLabel.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import type { ModelCatalogSnapshot } from '../src/client/route.ts'
 
@@ -75,7 +75,7 @@ it('records the chosen engine model and reports a refusal', async () => {
   expect(props.dismiss).not.toHaveBeenCalled()
 })
 
-it('shows Engine · Model · effort in the session header', () => {
+it('keeps the route and processes in the header and the context reading in the composer', () => {
   const store = createSnapshotStore<ModelCatalogSnapshot | null>(catalog)
   const props = {
     ...rowProps('claude-code'),
@@ -83,10 +83,23 @@ it('shows Engine · Model · effort in the session header', () => {
       ? { engines }
       : { lastUsed: null, next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } },
     useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(store.getSnapshot()),
+    useProcesses: (select: (value: object) => unknown) => select({
+      engine: { engine: 'Claude Code', busy: true, children: 2, contextWindow: 200_000, contextUsed: 75000 }, jobs: 1,
+    }),
     useSession: (select: (value: { subagent: null }) => unknown) => select({ subagent: null }),
     useSessions: (select: (value: { byId: object }) => unknown) => select({ byId: {} }),
     t: makeTranslate(en),
   } as SessionRouteLabelProps
   render(<SessionRouteLabel {...props} />)
   expect(screen.getByText('Claude Code · MiniMax-M4 · High').getAttribute('aria-label')).toBe('Current Claude Code · MiniMax-M4 · High')
+  expect(screen.getByLabelText('Background 2')).toBeTruthy()
+  expect(screen.getByLabelText('Children 2')).toBeTruthy()
+  expect(screen.getByTitle('Claude Code running · Session jobs 1 · Active commands reported by the engine 2')).toBeTruthy()
+  expect(screen.queryByRole('meter')).toBeNull()
+  expect(screen.queryByText('~75K / 200K')).toBeNull()
+
+  render(<ComposerContext {...props} />)
+  expect(screen.getByRole('meter').textContent).toContain('37.5%')
+  expect(screen.getByText('~75K / 200K')).toBeTruthy()
+  expect(screen.getByLabelText('Background 2')).toBeTruthy()
 })

@@ -10,6 +10,9 @@ import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import { createHash } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
 import { z as z$1 } from "zod";
+import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 //#region lib/types/error.js
 /** Machine-routable harness binding and engine failures. @module */
 /** `LlmError` of the Host that owns the agent loop, so `instanceof` keeps the harness code. */
@@ -213,6 +216,14 @@ function entryNear(start, needle) {
 		if (parent === dir) return void 0;
 		dir = parent;
 	}
+}
+//#endregion
+//#region lib/types/context-window.js
+/** Preserve exact capacities in the selector badge, including non-round context limits. */
+function formatContextWindow(tokens) {
+	if (tokens >= 1e6 && tokens % 1e6 === 0) return `${tokens / 1e6}M`;
+	if (tokens >= 1e3 && tokens % 1e3 === 0) return `${tokens / 1e3}K`;
+	return `${tokens} tokens`;
 }
 //#endregion
 //#region lib/types/engine.js
@@ -445,6 +456,24 @@ var EngineRoute = class {
 		this.engine = engine;
 		this.records = records;
 		this.adapter = new EngineRouteAdapter(this);
+	}
+	/** Observe only the live engine for this Session. This never opens or wakes a conversation. */
+	processStatus(sessionId) {
+		const entry = this.entries.get(brandString(sessionId));
+		if (entry === void 0) return null;
+		const { childCount, subagents, contextWindow, contextUsed } = entry.conversation;
+		return {
+			engine: this.engine.displayName,
+			busy: this.active.has(entry.agent),
+			children: childCount ?? 0,
+			...subagents === void 0 ? {} : { subagents: subagents.map(({ id, name, status }) => ({
+				id,
+				status,
+				...name ? { name } : {}
+			})) },
+			...contextUsed === void 0 ? {} : { contextUsed },
+			...contextWindow === void 0 ? {} : { contextWindow }
+		};
 	}
 	/**
 	* Resolve one route of this engine.
@@ -791,7 +820,11 @@ var EngineRouteAdapter = class extends LlmAdapter {
 			provider,
 			id: model.id,
 			name: model.name,
-			inputModalities: [...modalitiesOf(model)]
+			inputModalities: [...modalitiesOf(model)],
+			...model.contextWindow === void 0 || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0 ? {} : { badge: {
+				text: formatContextWindow(model.contextWindow),
+				tone: "neutral"
+			} }
 		})));
 	}
 	resolveModel(provider, model) {
@@ -817,6 +850,246 @@ var EngineRouteAdapter = class extends LlmAdapter {
 		return this.owner.stream(options);
 	}
 };
+//#endregion
+//#region lib/types/preferences.js
+/** Public model settings shared by the owner UI and the engine registry. */
+const SETTINGS_CHANNEL = "/harness-settings";
+//#endregion
+//#region lib/types/switch.js
+/** Optional CC Switch integration. No provider configuration or credentials cross this boundary. */
+const applications = new Map([
+	["codex", ["codex", "currentProviderCodex"]],
+	["claude", ["claude-code", "currentProviderClaude"]],
+	["agy", ["antigravity", "currentProviderAgy"]],
+	["grokbuild", ["grok-build", "currentProviderGrokbuild"]]
+]);
+async function readSwitch(directory = join(homedir(), ".cc-switch")) {
+	const file = join(directory, "cc-switch.db");
+	if (!existsSync(file)) return [];
+	try {
+		let settings;
+		try {
+			settings = JSON.parse(await readFile(join(directory, "settings.json"), "utf8"));
+		} catch {}
+		const { DatabaseSync } = await import("node:sqlite");
+		const db = new DatabaseSync(file, { readOnly: true });
+		try {
+			const rows = db.prepare("SELECT app_type, id, name, is_current FROM providers ORDER BY name").all();
+			const result = [];
+			for (const [app, [engine, field]] of applications) {
+				const candidates = rows.filter((row) => row.app_type === app && typeof row.name === "string");
+				const selected = settings && typeof settings === "object" ? Reflect.get(settings, field) : void 0;
+				const active = candidates.find((row) => row.id === selected) ?? candidates.find((row) => row.is_current === 1);
+				for (const row of candidates) result.push({
+					engine,
+					name: String(row.name),
+					current: row === active
+				});
+			}
+			return result;
+		} finally {
+			db.close();
+		}
+	} catch {
+		return [];
+	}
+}
+/** Only fixed local application paths. No command or arguments are accepted from the client. */
+function switchLauncher() {
+	if (process.platform === "win32") for (const dir of [process.env.APPDATA, process.env.ProgramData]) {
+		if (!dir) continue;
+		const shortcut = join(dir, "Microsoft", "Windows", "Start Menu", "Programs", "CC Switch", "CC Switch.lnk");
+		if (existsSync(shortcut) && process.env.SystemRoot) return [join(process.env.SystemRoot, "explorer.exe"), [shortcut]];
+	}
+	else if (process.platform === "darwin") {
+		if (existsSync("/Applications/CC Switch.app")) return ["/usr/bin/open", ["/Applications/CC Switch.app"]];
+	} else if (existsSync("/usr/bin/cc-switch")) return ["/usr/bin/cc-switch", []];
+}
+async function openSwitch() {
+	const launcher = switchLauncher();
+	if (!launcher) throw new Error("CC Switch unavailable");
+	await new Promise((resolve, reject) => {
+		const child = spawn(...launcher, {
+			detached: true,
+			stdio: "ignore",
+			windowsHide: true
+		});
+		child.once("error", reject);
+		child.once("spawn", () => {
+			child.unref();
+			resolve();
+		});
+	});
+}
+//#endregion
+//#region lib/types/engine-settings.js
+const label = z.string().min(1).max(256).required();
+const preferenceSchema = z.array(z.object({
+	id: label,
+	preferred: z.union([z.object({
+		provider: label,
+		model: label
+	}), z.const(void 0)]),
+	idleTimeoutMs: z.natural().min(1).max(MAX_TIMER_DELAY_MS),
+	models: z.array(z.object({
+		provider: label,
+		id: label,
+		name: label,
+		contextWindow: z.natural().min(1).max(Number.MAX_SAFE_INTEGER),
+		efforts: z.array(label).default([]),
+		defaultEffort: z.string().min(1),
+		inputModalities: z.array(z.union(["text", "image"])).default(["text"])
+	})).default([])
+})).default([]).volatile();
+const name = z$1.string().trim().min(1).max(256).regex(/^[^\x00-\x1f]+$/u);
+const request = z$1.object({
+	revision: z$1.number().int().nonnegative(),
+	preferences: z$1.object({
+		id: name,
+		preferred: z$1.object({
+			provider: name,
+			model: name
+		}).strict().exactOptional(),
+		idleTimeoutMs: z$1.number().int().positive().max(MAX_TIMER_DELAY_MS).exactOptional(),
+		models: z$1.array(z$1.object({
+			provider: name,
+			id: name,
+			name,
+			contextWindow: z$1.number().int().positive().exactOptional(),
+			efforts: z$1.array(name).max(32).exactOptional(),
+			defaultEffort: name.exactOptional(),
+			inputModalities: z$1.array(z$1.enum(["text", "image"])).max(2).exactOptional()
+		}).strict()).max(512)
+	}).strict()
+}).strict();
+function validPreferences(value, source) {
+	if (!source) return value.id === "deepseek-harness" && !value.models.length && value.idleTimeoutMs === void 0;
+	const seen = /* @__PURE__ */ new Set();
+	for (const row of value.models) {
+		const key = JSON.stringify([row.provider, row.id]);
+		const efforts = row.efforts ?? [];
+		if (!Object.hasOwn(source.routes, row.provider) || seen.has(key) || new Set(efforts).size !== efforts.length || row.defaultEffort && !efforts.includes(row.defaultEffort) || row.inputModalities && !row.inputModalities.includes("text")) return false;
+		seen.add(key);
+	}
+	const choice = value.preferred;
+	return !choice || seen.has(JSON.stringify([choice.provider, choice.model])) || Object.hasOwn(source.routes, choice.provider) && source.routes[choice.provider]?.models.some((m) => m.id === choice.model) === true;
+}
+/** Only model facts go over the wire, including for third-party engines. */
+function modelRows(engine) {
+	return Object.entries(engine.routes).flatMap(([provider, route]) => route.models.map(({ id, name, contextWindow, efforts, defaultEffort, inputModalities }) => ({
+		provider,
+		id,
+		name,
+		...contextWindow === void 0 ? {} : { contextWindow },
+		...efforts === void 0 ? {} : { efforts },
+		...defaultEffort === void 0 ? {} : { defaultEffort },
+		...inputModalities === void 0 ? {} : { inputModalities }
+	})));
+}
+/** Keep source getters live so CC Switch writes and user edits both reach the next lookup. */
+function configuredEngine(source, read) {
+	const routes = Object.fromEntries(Object.entries(source.routes).map(([provider, route]) => [provider, {
+		get displayName() {
+			return route.displayName;
+		},
+		get env() {
+			return route.env;
+		},
+		get credentialEnv() {
+			return route.credentialEnv;
+		},
+		get models() {
+			const overrides = read()?.models.filter((row) => row.provider === provider);
+			const original = route.models;
+			if (!overrides?.length) return original;
+			const models = new Map(original.map((model) => [model.id, model]));
+			for (const model of overrides) models.set(model.id, model);
+			return [...models.values()];
+		}
+	}]));
+	return {
+		...source,
+		routes,
+		get defaultModel() {
+			const choice = read()?.preferred;
+			return choice && Object.hasOwn(routes, choice.provider) && routes[choice.provider]?.models.some((row) => row.id === choice.model) ? choice : source.defaultModel;
+		},
+		get idleTimeoutMs() {
+			return read()?.idleTimeoutMs ?? source.idleTimeoutMs;
+		},
+		open: (input) => source.open(input)
+	};
+}
+function mountEngineSettings(ctx, source) {
+	const ns = ctx.fiber.entry?.options.id ?? "harness";
+	let forms;
+	ctx.inject(["settings"], (child) => {
+		forms = child.settings;
+		child.effect(() => child.settings.configure({ auto: false }, ctx.fiber));
+		child.effect(() => () => {
+			forms = void 0;
+		});
+	});
+	const revision = () => forms?.writable ? forms.describe({ redactSecrets: true }).find((row) => row.ns === ns)?.revision ?? null : null;
+	ctx.inject(["connection", "webServer"], (child) => {
+		child.connection.rpc.handle(SETTINGS_CHANNEL, async (method, payload, signal, peer) => {
+			const fail = (code) => ({
+				ok: false,
+				error: {
+					code,
+					message: code,
+					details: {}
+				}
+			});
+			if (peer.principal.kind !== "owner") return fail("forbidden");
+			signal.throwIfAborted();
+			try {
+				if (method === "roster") return {
+					ok: true,
+					value: source.roster()
+				};
+				if (method === "processes") {
+					if (typeof payload !== "string" || !payload || payload.length > 512) return fail("invalid");
+					return {
+						ok: true,
+						value: source.processStatus(payload)
+					};
+				}
+				if (method === "open-switch") {
+					await openSwitch();
+					return {
+						ok: true,
+						value: null
+					};
+				}
+				if (method === "save") {
+					const parsed = request.safeParse(payload);
+					if (!parsed.success) return fail("invalid");
+					const { preferences, revision: expected } = parsed.data;
+					if (!forms?.writable) return fail("readonly");
+					if (revision() !== expected) return fail("conflict");
+					if (!await source.validate(preferences)) return fail("invalid");
+					const rows = source.preferences().filter((row) => row.id !== preferences.id);
+					if (preferences.models.length || preferences.preferred || preferences.idleTimeoutMs) rows.push(preferences);
+					signal.throwIfAborted();
+					await forms.update(ns, { enginePreferences: rows }, expected);
+				} else if (method !== "load") return fail("unknown");
+				return {
+					ok: true,
+					value: {
+						...source.read(),
+						revision: revision(),
+						providers: await readSwitch(),
+						canOpenSwitch: !!switchLauncher()
+					}
+				};
+			} catch (error) {
+				if (signal.aborted) throw error;
+				return fail(error instanceof Error && Reflect.get(error, "code") === "SETTINGS_CONFLICT" ? "conflict" : "unavailable");
+			}
+		});
+	});
+}
 //#endregion
 //#region lib/types/records.js
 /**
@@ -1009,11 +1282,14 @@ var HarnessService = class extends Service {
 		"llm",
 		"sessionProjections"
 	];
-	static Config = z.object({ nativeDefault: z.union([z.object({
-		provider: z.string().min(1).required(),
-		model: z.string().min(1).required(),
-		reasoningEffort: z.string().min(1)
-	}), z.const(void 0)]).description("Model the engine button records when DeepSeek Harness is chosen.") });
+	static Config = z.object({
+		enginePreferences: preferenceSchema,
+		nativeDefault: z.union([z.object({
+			provider: z.string().min(1).required(),
+			model: z.string().min(1).required(),
+			reasoningEffort: z.string().min(1)
+		}), z.const(void 0)]).description("Model the engine button records when DeepSeek Harness is chosen.")
+	});
 	bindingHandle;
 	conversationHandle;
 	owner;
@@ -1033,6 +1309,32 @@ var HarnessService = class extends Service {
 		this.bindingHandle = await ctx.sessionProjections.register(bindingProjection);
 		this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection);
 		await ctx.sessionProjections.register(enginesProjection(() => this.roster()));
+		mountEngineSettings(ctx, {
+			roster: () => this.roster(),
+			processStatus: (sessionId) => this.processStatus(sessionId),
+			preferences: () => this.config.enginePreferences.get(),
+			read: () => ({ engines: this.roster().engines.map((choice) => {
+				const source = this.engines.get(choice.id)?.source;
+				return {
+					...choice,
+					...source ? { idleTimeoutMs: source.idleTimeoutMs } : {},
+					models: source ? modelRows(source) : [],
+					preferences: this.preference(choice.id) ?? {
+						id: choice.id,
+						models: []
+					}
+				};
+			}) }),
+			validate: async (value) => {
+				if (!validPreferences(value, this.engines.get(value.id)?.source)) return false;
+				const choice = value.preferred;
+				if (value.id !== NATIVE_ENGINE_ID || !choice) return true;
+				return !this.engineForProvider(choice.provider) && (await ctx.llm.listModels(choice.provider)).some((row) => row.id === choice.model);
+			}
+		});
+		ctx.on("loader/volatile-update", () => {
+			for (const { engine } of this.engines.values()) for (const provider of Object.keys(engine.routes)) ctx.emit("llm/models-updated", provider);
+		});
 		ctx.on("agent/pre-step", async (payload, next) => this.guardStep(payload, next), { prepend: true });
 		ctx.on("api-session/model-selecting", (agent, selection) => this.refusal(agent, selection));
 		ctx.on("agent/disposed", ({ agent }) => {
@@ -1058,8 +1360,9 @@ var HarnessService = class extends Service {
 	* @throws {@link HarnessEngineError} `HARNESS_ENGINE_INVALID` when the registration conflicts with another engine
 	*   or names an unlisted model.
 	*/
-	registerEngine(engine) {
-		this.assertRegistrable(engine);
+	registerEngine(source) {
+		this.assertRegistrable(source);
+		const engine = configuredEngine(source, () => this.preference(source.id));
 		const records = {
 			bindingOf: (session) => this.bindingOf(session),
 			conversationOf: (session, id) => {
@@ -1079,7 +1382,8 @@ var HarnessService = class extends Service {
 			const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter);
 			this.engines.set(engine.id, {
 				engine,
-				route
+				route,
+				source
 			});
 			return async () => {
 				if (this.engines.get(engine.id)?.route === route) this.engines.delete(engine.id);
@@ -1087,6 +1391,17 @@ var HarnessService = class extends Service {
 				await route.close();
 			};
 		}, "harness.registerEngine()");
+	}
+	/** Query the live pool without loading a session or replaying its projections. */
+	processStatus(sessionId) {
+		for (const { route } of this.engines.values()) {
+			const process = route.processStatus(sessionId);
+			if (process !== null) return process;
+		}
+		return null;
+	}
+	preference(id) {
+		return this.config.enginePreferences.get().find((row) => row.id === id);
 	}
 	engineForProvider(provider) {
 		for (const { engine } of this.engines.values()) if (Object.hasOwn(engine.routes, provider)) return engine;
@@ -1128,7 +1443,7 @@ var HarnessService = class extends Service {
 	* the button then picks a catalog model that belongs to no engine.
 	*/
 	roster() {
-		const native = this.config.nativeDefault;
+		const native = this.preference(NATIVE_ENGINE_ID)?.preferred ?? this.config.nativeDefault;
 		const engines = [{
 			id: NATIVE_ENGINE_ID,
 			name: NATIVE_ENGINE_NAME,

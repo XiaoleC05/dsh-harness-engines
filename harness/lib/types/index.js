@@ -10,6 +10,7 @@ import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { appendHostRecord, prepareHostRuntime } from "./host.js";
 import { EngineRoute } from "./engine.js";
+import { configuredEngine, modelRows, mountEngineSettings, preferenceSchema, validPreferences } from "./engine-settings.js";
 import { HarnessEngineError, stepFailure } from "./error.js";
 import { BOUND_RECORD, bindingProjection, DELIVERED_RECORD, enginesProjection, ENGINE_SESSION_RECORD, engineSessionsProjection, } from "./records.js";
 export { HarnessEngineError } from "./error.js";
@@ -37,6 +38,7 @@ export class HarnessService extends Service {
     config;
     static inject = ['agents', 'llm', 'sessionProjections'];
     static Config = z.object({
+        enginePreferences: preferenceSchema,
         nativeDefault: z.union([z.object({
                 provider: z.string().min(1).required(),
                 model: z.string().min(1).required(),
@@ -62,6 +64,35 @@ export class HarnessService extends Service {
         this.bindingHandle = await ctx.sessionProjections.register(bindingProjection);
         this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection);
         await ctx.sessionProjections.register(enginesProjection(() => this.roster()));
+        mountEngineSettings(ctx, {
+            roster: () => this.roster(),
+            processStatus: sessionId => this.processStatus(sessionId),
+            preferences: () => this.config.enginePreferences.get(),
+            read: () => ({ engines: this.roster().engines.map(choice => {
+                    const source = this.engines.get(choice.id)?.source;
+                    return {
+                        ...choice,
+                        ...source ? { idleTimeoutMs: source.idleTimeoutMs } : {},
+                        models: source ? modelRows(source) : [],
+                        preferences: this.preference(choice.id) ?? { id: choice.id, models: [] },
+                    };
+                }) }),
+            validate: async (value) => {
+                if (!validPreferences(value, this.engines.get(value.id)?.source))
+                    return false;
+                const choice = value.preferred;
+                if (value.id !== NATIVE_ENGINE_ID || !choice)
+                    return true;
+                return !this.engineForProvider(choice.provider)
+                    && (await ctx.llm.listModels(choice.provider)).some(row => row.id === choice.model);
+            },
+        });
+        ctx.on('loader/volatile-update', () => {
+            for (const { engine } of this.engines.values()) {
+                for (const provider of Object.keys(engine.routes))
+                    ctx.emit('llm/models-updated', provider);
+            }
+        });
         ctx.on('agent/pre-step', async (payload, next) => this.guardStep(payload, next), { prepend: true });
         ctx.on('api-session/model-selecting', (agent, selection) => this.refusal(agent, selection));
         ctx.on('agent/disposed', ({ agent }) => {
@@ -89,8 +120,9 @@ export class HarnessService extends Service {
      * @throws {@link HarnessEngineError} `HARNESS_ENGINE_INVALID` when the registration conflicts with another engine
      *   or names an unlisted model.
      */
-    registerEngine(engine) {
-        this.assertRegistrable(engine);
+    registerEngine(source) {
+        this.assertRegistrable(source);
+        const engine = configuredEngine(source, () => this.preference(source.id));
         const records = {
             bindingOf: session => this.bindingOf(session),
             conversationOf: (session, id) => {
@@ -104,7 +136,7 @@ export class HarnessService extends Service {
             this.assertRegistrable(engine);
             const route = new EngineRoute(this.owner, engine, records);
             const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter);
-            this.engines.set(engine.id, { engine, route });
+            this.engines.set(engine.id, { engine, route, source });
             return async () => {
                 if (this.engines.get(engine.id)?.route === route)
                     this.engines.delete(engine.id);
@@ -112,6 +144,18 @@ export class HarnessService extends Service {
                 await route.close();
             };
         }, 'harness.registerEngine()');
+    }
+    /** Query the live pool without loading a session or replaying its projections. */
+    processStatus(sessionId) {
+        for (const { route } of this.engines.values()) {
+            const process = route.processStatus(sessionId);
+            if (process !== null)
+                return process;
+        }
+        return null;
+    }
+    preference(id) {
+        return this.config.enginePreferences.get().find(row => row.id === id);
     }
     engineForProvider(provider) {
         for (const { engine } of this.engines.values()) {
@@ -181,7 +225,7 @@ export class HarnessService extends Service {
      * the button then picks a catalog model that belongs to no engine.
      */
     roster() {
-        const native = this.config.nativeDefault;
+        const native = this.preference(NATIVE_ENGINE_ID)?.preferred ?? this.config.nativeDefault;
         const engines = [{
                 id: NATIVE_ENGINE_ID,
                 name: NATIVE_ENGINE_NAME,

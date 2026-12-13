@@ -5,9 +5,10 @@
  * model step.
  * @module dsh-harness
  */
-import { Context, Service } from '@deepseek-ai/cordis';
+import { Context, Service, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { Session } from '@deepseek-ai/dsh-session';
+import type { EnginePreferences } from './preferences.ts';
 import type { HarnessBinding, HarnessEngine } from './types.ts';
 export { HarnessEngineError } from './error.ts';
 export type { HarnessErrorCode } from './error.ts';
@@ -33,6 +34,8 @@ export interface Config {
      * Omission makes that button select a catalog model that belongs to no engine.
      */
     nativeDefault?: ConfiguredModel | undefined;
+    /** Per-engine defaults and model edits in the active desktop profile. */
+    enginePreferences?: EnginePreferences[];
 }
 /**
  * The `ctx.harness` service: engine registry, Session binding, and the model-route lock. Every Session binds at its
@@ -40,9 +43,119 @@ export interface Config {
  * another route, so a Session keeps one harness and one model for its lifetime.
  */
 export declare class HarnessService extends Service {
-    config: Config;
+    config: Pick<Config, 'nativeDefault'> & {
+        enginePreferences: Volatile<EnginePreferences[]>;
+    };
     static inject: string[];
-    static Config: z<Config>;
+    static Config: z<Schemastery.ObjectS<NoInfer<{
+        enginePreferences: z<NoInfer<({
+            id?: string | null;
+            preferred?: ({
+                provider?: string | null;
+                model?: string | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
+            idleTimeoutMs?: number | null;
+            models?: ({
+                provider?: string | null;
+                id?: string | null;
+                name?: string | null;
+                contextWindow?: number | null;
+                efforts?: string[] | null;
+                defaultEffort?: string | null;
+                inputModalities?: ("text" | "image")[] | null;
+            } & import("@deepseek-ai/cosmokit").Dict)[] | null;
+        } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+            id: z<string, string, "defined">;
+            preferred: z<({
+                provider?: string | null;
+                model?: string | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+                provider: z<string, string, "defined">;
+                model: z<string, string, "defined">;
+            }>> | undefined, "plain">;
+            idleTimeoutMs: z<number, number, "plain">;
+            models: z<({
+                provider?: string | null;
+                id?: string | null;
+                name?: string | null;
+                contextWindow?: number | null;
+                efforts?: string[] | null;
+                defaultEffort?: string | null;
+                inputModalities?: ("text" | "image")[] | null;
+            } & import("@deepseek-ai/cosmokit").Dict)[], Schemastery.ObjectT<NoInfer<{
+                provider: z<string, string, "defined">;
+                id: z<string, string, "defined">;
+                name: z<string, string, "defined">;
+                contextWindow: z<number, number, "plain">;
+                efforts: z<string[], string[], "defined">;
+                defaultEffort: z<string, string, "plain">;
+                inputModalities: z<("text" | "image")[], ("text" | "image")[], "defined">;
+            }>>[], "defined">;
+        }>>[]>, "volatile-defined">;
+        nativeDefault: z<({
+            provider?: string | null;
+            model?: string | null;
+            reasoningEffort?: string | null;
+        } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+            provider: z<string, string, "defined">;
+            model: z<string, string, "defined">;
+            reasoningEffort: z<string, string, "plain">;
+        }>> | undefined, "plain">;
+    }>>, Schemastery.ObjectT<NoInfer<{
+        enginePreferences: z<NoInfer<({
+            id?: string | null;
+            preferred?: ({
+                provider?: string | null;
+                model?: string | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
+            idleTimeoutMs?: number | null;
+            models?: ({
+                provider?: string | null;
+                id?: string | null;
+                name?: string | null;
+                contextWindow?: number | null;
+                efforts?: string[] | null;
+                defaultEffort?: string | null;
+                inputModalities?: ("text" | "image")[] | null;
+            } & import("@deepseek-ai/cosmokit").Dict)[] | null;
+        } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+            id: z<string, string, "defined">;
+            preferred: z<({
+                provider?: string | null;
+                model?: string | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+                provider: z<string, string, "defined">;
+                model: z<string, string, "defined">;
+            }>> | undefined, "plain">;
+            idleTimeoutMs: z<number, number, "plain">;
+            models: z<({
+                provider?: string | null;
+                id?: string | null;
+                name?: string | null;
+                contextWindow?: number | null;
+                efforts?: string[] | null;
+                defaultEffort?: string | null;
+                inputModalities?: ("text" | "image")[] | null;
+            } & import("@deepseek-ai/cosmokit").Dict)[], Schemastery.ObjectT<NoInfer<{
+                provider: z<string, string, "defined">;
+                id: z<string, string, "defined">;
+                name: z<string, string, "defined">;
+                contextWindow: z<number, number, "plain">;
+                efforts: z<string[], string[], "defined">;
+                defaultEffort: z<string, string, "plain">;
+                inputModalities: z<("text" | "image")[], ("text" | "image")[], "defined">;
+            }>>[], "defined">;
+        }>>[]>, "volatile-defined">;
+        nativeDefault: z<({
+            provider?: string | null;
+            model?: string | null;
+            reasoningEffort?: string | null;
+        } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+            provider: z<string, string, "defined">;
+            model: z<string, string, "defined">;
+            reasoningEffort: z<string, string, "plain">;
+        }>> | undefined, "plain">;
+    }>>, "plain">;
     private bindingHandle;
     private conversationHandle;
     private readonly owner;
@@ -51,7 +164,9 @@ export declare class HarnessService extends Service {
      * @param ctx - Host context carrying Agents, LLM, and Session projections.
      * @param config - validated harness settings.
      */
-    constructor(ctx: Context, config: Config);
+    constructor(ctx: Context, config: Pick<Config, 'nativeDefault'> & {
+        enginePreferences: Volatile<EnginePreferences[]>;
+    });
     protected [Service.init](): Promise<void>;
     /**
      * Read the binding a Session's first model step recorded.
@@ -68,7 +183,10 @@ export declare class HarnessService extends Service {
      * @throws {@link HarnessEngineError} `HARNESS_ENGINE_INVALID` when the registration conflicts with another engine
      *   or names an unlisted model.
      */
-    registerEngine(engine: HarnessEngine): () => Promise<void>;
+    registerEngine(source: HarnessEngine): () => Promise<void>;
+    /** Query the live pool without loading a session or replaying its projections. */
+    processStatus(sessionId: string): import("./preferences.ts").EngineProcessStatus | null;
+    private preference;
     private engineForProvider;
     private engineForPreset;
     private engineName;

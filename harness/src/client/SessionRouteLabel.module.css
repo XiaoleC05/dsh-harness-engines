@@ -1,23 +1,53 @@
-/* Session-header readout of the engine, model, and reasoning effort. */
-
-.label {
+.readout,
+.processes,
+.counter {
   display: inline-flex;
   align-items: center;
-  max-width: 360px;
+  gap: 9px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 22px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.counter {
+  gap: 4px;
+}
+
+.icon {
+  display: none;
+}
+
+.caption,
+.icon {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.label {
+  min-width: 0;
+  max-width: min(340px, 25cqi);
   height: 22px;
   padding: 0 8px;
   border-radius: var(--dsw-radius-xs);
   background: var(--dsw-alias-fill-tsp-secondary);
   color: var(--dsw-alias-label-tertiary);
-  font-size: 12px;
-  line-height: 22px;
-  font-weight: 400;
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-@container (max-width: 420px) {
+@container (max-width: 960px) {
+  .caption {
+    display: none;
+  }
+
+  .icon {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+@container (max-width: 630px) {
   .label {
     display: none;
   }

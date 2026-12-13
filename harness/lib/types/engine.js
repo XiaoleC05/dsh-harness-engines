@@ -8,6 +8,7 @@ import { brandString } from '@deepseek-ai/dsh-brand';
 import { resolveCredentialValue } from "./host.js";
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { stepFailure } from "./error.js";
+import { formatContextWindow } from "./context-window.js";
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy');
 /** Chunks produced by engine callbacks, drained by the adapter stream in order. */
@@ -191,6 +192,23 @@ export class EngineRoute {
         this.engine = engine;
         this.records = records;
         this.adapter = new EngineRouteAdapter(this);
+    }
+    /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
+    processStatus(sessionId) {
+        const entry = this.entries.get(brandString(sessionId));
+        if (entry === undefined)
+            return null;
+        const { childCount, subagents, contextWindow, contextUsed } = entry.conversation;
+        return {
+            engine: this.engine.displayName,
+            busy: this.active.has(entry.agent),
+            children: childCount ?? 0,
+            ...subagents === undefined ? {} : {
+                subagents: subagents.map(({ id, name, status }) => ({ id, status, ...name ? { name } : {} })),
+            },
+            ...contextUsed === undefined ? {} : { contextUsed },
+            ...contextWindow === undefined ? {} : { contextWindow },
+        };
     }
     /**
      * Resolve one route of this engine.
@@ -586,6 +604,9 @@ class EngineRouteAdapter extends LlmAdapter {
     listModels(provider) {
         return Promise.resolve(this.owner.route(provider).models.map((model) => ({
             provider, id: model.id, name: model.name, inputModalities: [...modalitiesOf(model)],
+            ...model.contextWindow === undefined || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0
+                ? {}
+                : { badge: { text: formatContextWindow(model.contextWindow), tone: 'neutral' } },
         })));
     }
     resolveModel(provider, model) {

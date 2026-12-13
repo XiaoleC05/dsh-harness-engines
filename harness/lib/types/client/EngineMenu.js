@@ -30,7 +30,7 @@ export function EnginePane({ useProjection, useCatalog, locked, dismiss, reportF
     const lock = useProjection('modelSelectionLock');
     const selection = lock?.selection ?? recorded ?? null;
     const catalog = useCatalog(value => value);
-    const engines = roster?.engines ?? [];
+    const engines = catalog?.engines ?? roster?.engines ?? [];
     const active = activeEngine(engines, selection?.provider);
     const [pending, setPending] = useState(false);
     if (engines.length === 0)
