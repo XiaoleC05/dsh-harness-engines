@@ -7,54 +7,20 @@
  * `../../../tsconfig.base.json`, `../../client/tsdown.client.ts`, `../../core/agent`. Building them in
  * place is impossible, and the bundler (`tsdown`) only resolves from the workspace.
  *
- * This script mirrors each package into `<workspace>/packages/.build/`, compiles it with the workspace's
+ * This script mirrors each package into a private directory in `<workspace>/packages/`, compiles it with the workspace's
  * own `tsc` and `tsdown`, copies `lib/` back, and removes the mirror. The dot-directory keeps the mirror
  * out of the workspace's `packages/*`+`packages/*` glob, so `pnpm install` never sees it.
  *
  * Usage: node scripts/build.mjs [package...]
  */
-import { cp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
-import { existsSync, realpathSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { cp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { ENGINES, findWorkspace, REPO, selectPackages, withMirror } from './workspace.mjs'
 
 const exec = promisify(execFile)
-const REPO = resolve(import.meta.dirname, '..')
-
-/** Packages in build order: the engines type-check against the harness project. */
-const PACKAGES = [
-  { name: 'harness', tsconfigs: ['tsconfig.host.json', 'tsconfig.client.json'], faces: ['host', 'client'] },
-  { name: 'harness-engine-acp', tsconfigs: ['tsconfig.json'], faces: [undefined] },
-  { name: 'harness-engine-claude', tsconfigs: ['tsconfig.json'], faces: [undefined] },
-  { name: 'harness-engine-codex', tsconfigs: ['tsconfig.json'], faces: [undefined] },
-]
-
-/** Files every package needs in the mirror; tsconfig variants and locale are optional. */
-const ALWAYS = ['src', 'package.json', 'tsconfig.json', 'tsdown.config.ts']
-
-/**
- * Find the Harness workspace that the repository's `node_modules` links point at.
- * `harness/node_modules/@deepseek-ai/cordis` is a link to `<workspace>/vendor/cordis`.
- * @returns the workspace root.
- */
-async function findWorkspace() {
-  const marker = join('packages', 'client', 'tsdown.client.ts')
-  const isWorkspace = dir => existsSync(join(dir, 'tsconfig.base.json')) && existsSync(join(dir, marker))
-  if (process.env.DSH_WORKSPACE) {
-    const given = resolve(process.env.DSH_WORKSPACE)
-    if (!isWorkspace(given)) throw new Error(`DSH_WORKSPACE=${given} 不是 DeepSeek Harness 工作区`)
-    return given
-  }
-  const link = join(REPO, 'harness', 'node_modules', '@deepseek-ai', 'cordis')
-  if (!existsSync(link)) throw new Error(`找不到 ${link}；先按 README 把各包的 node_modules 指向一份 DeepSeek Harness 安装`)
-  let dir = dirname(realpathSync(link))
-  while (dirname(dir) !== dir) {
-    if (isWorkspace(dir)) return dir
-    dir = dirname(dir)
-  }
-  throw new Error('沿 node_modules 链接没有找到 DeepSeek Harness 工作区，可用 DSH_WORKSPACE 指定')
-}
 
 /**
  * Run one executable and fail the build with its stderr on a non-zero exit.
@@ -99,26 +65,12 @@ async function pruneReferences(dir) {
   }
 }
 
-/**
- * Copy one package into the workspace mirror and link its `node_modules` back to this repository.
- * @param workspace - Harness workspace root.
- * @param pkg - package descriptor.
- * @returns the mirror directory.
- */
-async function mirror(workspace, pkg) {
-  const from = join(REPO, pkg.name)
-  const to = join(workspace, 'packages', '.build', pkg.name)
-  await rm(to, { recursive: true, force: true })
-  await mkdir(to, { recursive: true })
-  const wanted = [...ALWAYS, ...pkg.tsconfigs.filter(name => name !== 'tsconfig.json'), 'locale']
-  for (const entry of wanted) {
-    const source = join(from, entry)
-    if (!existsSync(source)) continue
-    await cp(source, join(to, entry), { recursive: true })
-  }
-  await symlink(join(from, 'node_modules'), join(to, 'node_modules'), 'junction')
-  await pruneReferences(to)
-  return to
+/** The browser bundler writes workspace-relative paths. Keep maps usable after cleanup. */
+async function fixClientMap(dir) {
+  const file = join(dir, 'lib', 'client.js.map')
+  const map = JSON.parse(await readFile(file, 'utf8'))
+  map.sources = map.sources.map(source => source.replace(/^.*\/packages\/\.dsh-harness-[^/]+\/harness\/src\//, '../src/'))
+  await writeFile(file, JSON.stringify(map))
 }
 
 /**
@@ -134,35 +86,38 @@ async function build(workspace, selected) {
     if (!existsSync(entry)) throw new Error(`工作区缺少构建工具: ${entry}`)
   }
 
-  const targets = selected.length === 0 ? PACKAGES : PACKAGES.filter(pkg => selected.includes(pkg.name))
-  if (targets.length === 0) throw new Error(`没有匹配的包: ${selected.join(', ')}`)
-
-  // Every mirror must exist at once: an engine's tsconfig references `../harness/tsconfig.host.json`.
-  const mirrors = []
-  try {
-    for (const pkg of targets) mirrors.push([pkg, await mirror(workspace, pkg)])
-    for (const [pkg, dir] of mirrors) {
-      const configPath = join('packages', '.build', pkg.name, 'tsdown.config.ts')
-      for (const tsconfig of pkg.tsconfigs) {
-        process.stdout.write(`  tsc ${pkg.name}/${tsconfig}\n`)
-        await run(node, [tsc, '-p', join('packages', '.build', pkg.name, tsconfig)], workspace)
+  const targets = selectPackages(['harness', ...ENGINES], selected)
+  // Engine types always come from the current harness sources, even for a single-engine build.
+  const names = ['harness', ...targets.filter(name => name !== 'harness')]
+  await withMirror(workspace, names, async root => {
+    for (const name of names) {
+      const dir = join(root, name)
+      await pruneReferences(dir)
+      const configs = name === 'harness'
+        ? targets.includes(name) ? ['tsconfig.host.json', 'tsconfig.client.json'] : ['tsconfig.host.json']
+        : ['tsconfig.json']
+      for (const config of configs) {
+        process.stdout.write(`  tsc ${name}/${config}\n`)
+        await run(node, [tsc, '-p', join(dir, config)], workspace)
       }
-      for (const face of pkg.faces) {
-        process.stdout.write(`  tsdown ${pkg.name}${face === undefined ? '' : ` (${face})`}\n`)
-        const args = [tsdown, '--config', configPath]
+      if (!targets.includes(name)) continue
+      for (const face of name === 'harness' ? ['host', 'client'] : [undefined]) {
+        process.stdout.write(`  tsdown ${name}${face === undefined ? '' : ` (${face})`}\n`)
+        const args = [tsdown, '--config', join(dir, 'tsdown.config.ts')]
         if (face !== undefined) args.push(`--env.DSH_BUILD_FACE=${face}`)
         await run(node, args, workspace)
       }
-      await cp(join(dir, 'lib'), join(REPO, pkg.name, 'lib'), { recursive: true, force: true })
-      process.stdout.write(`  ✓ ${pkg.name}\n`)
+      if (name === 'harness') await fixClientMap(dir)
     }
-  } finally {
-    for (const [, dir] of mirrors) await rm(dir, { recursive: true, force: true })
-    await rm(join(workspace, 'packages', '.build'), { recursive: true, force: true })
-  }
+    // Publish only after all selected packages compile.
+    for (const name of targets) {
+      await cp(join(root, name, 'lib'), join(REPO, name, 'lib'), { recursive: true, force: true })
+      process.stdout.write(`  ✓ ${name}\n`)
+    }
+  })
 }
 
-const workspace = await findWorkspace()
+const workspace = findWorkspace()
 process.stdout.write(`工作区: ${workspace}\n`)
 await build(workspace, process.argv.slice(2))
 process.stdout.write('构建完成\n')

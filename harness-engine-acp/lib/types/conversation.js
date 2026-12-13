@@ -25,6 +25,19 @@ class AcpEngineError extends HarnessError {
 const AUTH_REQUIRED_CODE = -32000;
 /** Longest engine error text carried into a failure message. */
 const MAX_DETAIL_CHARS = 500;
+/** Some agents expose effort as a model variant instead of a separate configuration option. */
+function variantFor(options, modelOption, effortOption, request) {
+    if (request.reasoningEffort === undefined || options?.some(option => option.id === effortOption))
+        return undefined;
+    const selector = options?.find(option => option.id === modelOption);
+    if (selector?.type !== 'select')
+        return undefined;
+    const variant = `${request.model}-${request.reasoningEffort}`;
+    const advertised = selector.options.some(item => 'options' in item
+        ? item.options.some(entry => entry.value === variant)
+        : item.value === variant);
+    return advertised ? variant : undefined;
+}
 /** Bounded engine-provided text for a failure message. */
 function detailOf(error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -154,6 +167,8 @@ export async function openAcpConversation(spec, request) {
     let sessionId;
     let loading = false;
     let active;
+    /** Whether the agent advertised image content in `session/prompt`. */
+    let acceptsImages = false;
     const answer = async (params) => {
         const turn = active;
         if (turn === undefined || params.sessionId !== sessionId)
@@ -163,9 +178,10 @@ export async function openAcpConversation(spec, request) {
             toolName: call.name ?? call.kind ?? 'tool',
             title: call.title ?? call.toolCallId,
         });
-        const preferred = decision === 'allow' ? ['allow_once', 'allow_always'] : ['reject_once', 'reject_always'];
-        const option = params.options.find(candidate => candidate.kind === preferred[0])
-            ?? params.options.find(candidate => candidate.kind === preferred[1]);
+        if (turn !== active || turn.request.signal.aborted)
+            return { outcome: { outcome: 'cancelled' } };
+        const preferred = decision === 'allow' ? 'allow_once' : 'reject_once';
+        const option = params.options.find(candidate => candidate.kind === preferred);
         return option === undefined
             ? { outcome: { outcome: 'cancelled' } }
             : { outcome: { outcome: 'selected', optionId: option.optionId } };
@@ -255,18 +271,19 @@ export async function openAcpConversation(spec, request) {
                 continue;
             try {
                 if (method === 'resume') {
-                    await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session resume');
+                    const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session resume');
+                    return result.configOptions;
                 }
                 else {
                     loading = true;
                     try {
-                        await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session load');
+                        const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers: [] }), 'session load');
+                        return result?.configOptions;
                     }
                     finally {
                         loading = false;
                     }
                 }
-                return;
             }
             catch (error) {
                 if (error instanceof AcpEngineError && error.code === 'HARNESS_ENGINE_AUTH_REQUIRED')
@@ -284,6 +301,8 @@ export async function openAcpConversation(spec, request) {
             protocolVersion: PROTOCOL_VERSION,
             clientCapabilities: {},
         }), 'initialization');
+        acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true;
+        let advertised;
         if (request.resume === undefined) {
             const created = await authenticated(() => agent.request(methods.agent.session.new, { cwd: request.cwd, mcpServers: [] }), 'session creation');
             const id = Reflect.get(created, 'sessionId');
@@ -291,18 +310,21 @@ export async function openAcpConversation(spec, request) {
                 throw new AcpEngineError(`${spec.displayName} created a session without an id.`, 'HARNESS_ENGINE_START_FAILED');
             }
             sessionId = id;
+            advertised = created.configOptions;
         }
         else {
-            await resumeSession(initialized, request.resume.externalSessionId);
+            advertised = await resumeSession(initialized, request.resume.externalSessionId);
             sessionId = request.resume.externalSessionId;
         }
         const options = spec.configOptions;
         const current = sessionId;
+        const variant = options?.model === undefined ? undefined : variantFor(advertised, options.model, options.effort, request);
         if (options?.model !== undefined) {
             const configId = options.model;
-            await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value: request.model }), `model selection (${request.model})`);
+            const value = variant ?? request.model;
+            await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `model selection (${value})`);
         }
-        if (options?.effort !== undefined && request.reasoningEffort !== undefined) {
+        if (variant === undefined && options?.effort !== undefined && request.reasoningEffort !== undefined) {
             const configId = options.effort;
             const value = request.reasoningEffort;
             await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `effort selection (${value})`);
@@ -326,22 +348,42 @@ export async function openAcpConversation(spec, request) {
             if (disposal !== undefined || connection.signal.aborted) {
                 return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${spec.displayName} ${exitText(outcome)} before the turn started.` };
             }
-            active = { request: turn };
-            const blocks = turn.text.map(text => ({ type: 'text', text }));
-            const prompt = agent.request(methods.agent.session.prompt, { sessionId: externalSessionId, prompt: blocks });
-            turn.delivered();
+            // An already cancelled step never reaches the agent, so its input stays undelivered for the next turn.
+            if (turn.signal.aborted)
+                return { kind: 'cancelled' };
             const cancelled = Promise.withResolvers();
             let timer;
+            let listening = false;
             const onAbort = () => {
                 agent.notify(methods.agent.session.cancel, { sessionId: externalSessionId }).catch((error) => {
                     spec.warn(`${spec.displayName} cancel notification failed`, error);
                 });
                 timer = setTimeout(() => { cancelled.resolve('cancel-timeout'); }, spec.cancelGraceMs);
             };
-            turn.signal.addEventListener('abort', onAbort, { once: true });
-            if (turn.signal.aborted)
-                onAbort();
             try {
+                // Every step that can throw runs inside the block that clears the active turn.
+                active = { request: turn };
+                const blocks = [];
+                for (const part of turn.content ?? [...turn.text, ...turn.images]) {
+                    if (typeof part === 'string') {
+                        blocks.push({ type: 'text', text: part });
+                        continue;
+                    }
+                    const image = part;
+                    if (!acceptsImages) {
+                        // The agent declared no image support; the turn still carries the rest of the input.
+                        spec.warn(`${spec.displayName} did not advertise image input; ${image.name ?? 'an image'} was sent as text`, new Error('promptCapabilities.image is false'));
+                        blocks.push({ type: 'text', text: `[image omitted because this agent accepts text only: ${image.name ?? `${image.width}x${image.height} ${image.mediaType}`}]` });
+                        continue;
+                    }
+                    blocks.push({ type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') });
+                }
+                const prompt = agent.request(methods.agent.session.prompt, { sessionId: externalSessionId, prompt: blocks });
+                turn.delivered();
+                turn.signal.addEventListener('abort', onAbort, { once: true });
+                listening = true;
+                if (turn.signal.aborted)
+                    onAbort();
                 const settled = await Promise.race([
                     prompt.then(response => ({ kind: 'response', response }), (error) => ({ kind: 'error', error })),
                     closed.then(() => ({ kind: 'closed' })),
@@ -372,7 +414,8 @@ export async function openAcpConversation(spec, request) {
                 active = undefined;
                 if (timer !== undefined)
                     clearTimeout(timer);
-                turn.signal.removeEventListener('abort', onAbort);
+                if (listening)
+                    turn.signal.removeEventListener('abort', onAbort);
             }
         },
     };

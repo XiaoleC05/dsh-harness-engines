@@ -23,6 +23,12 @@ export interface ModelConfig {
     efforts?: string[];
     /** Effort used when a Session selects none; one of `efforts`. */
     defaultEffort?: string;
+    /**
+     * Input modalities the model accepts; omission declares text only.
+     * A model that lists `image` receives the Session's images as `session/prompt` image blocks,
+     * which the agent must advertise through `promptCapabilities.image`.
+     */
+    inputModalities?: ('text' | 'image')[];
 }
 /** Arguments inserted into `args` to pass the Session's model and effort. */
 export interface ModelArgvConfig {

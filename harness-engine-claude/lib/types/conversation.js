@@ -109,7 +109,6 @@ class ClaudeSession {
     initRequestId;
     protocolSettled = false;
     pendingDelivered;
-    ready;
     protocolReady;
     decoder = new StringDecoder('utf8');
     buffer = '';
@@ -121,15 +120,17 @@ class ClaudeSession {
         this.spec = spec;
         this.child = child;
         this.stdin = stdin;
-        this.ready = Promise.withResolvers();
-        this.ready.promise.catch(() => { });
         this.protocolReady = Promise.withResolvers();
         this.protocolReady.promise.catch(() => { });
         const exited = child.done.then((value) => { this.outcome = value; }, (error) => { this.spec.warn(`${spec.displayName} process failed`, error); });
         this.closed = exited.then(() => undefined);
+        stdin.on('error', (error) => { this.fail(error); });
         stdout.on('data', (chunk) => { this.onData(chunk); });
         stdout.on('error', (error) => { this.fail(error); });
         this.closed.then(() => {
+            const turn = this.active;
+            if (turn !== undefined)
+                turn.done.resolve(this.closedOutcome(turn.request));
             this.fail(new ClaudeEngineError(`${spec.displayName} ended before its session was ready.`, 'HARNESS_ENGINE_START_FAILED'));
         }, () => { });
     }
@@ -145,7 +146,6 @@ class ClaudeSession {
         const resumeId = request.resume?.externalSessionId;
         if (resumeId !== undefined && this.sessionId === undefined) {
             this.sessionId = resumeId;
-            this.ready.resolve(resumeId);
         }
         const requestId = randomUUID();
         this.initRequestId = requestId;
@@ -182,39 +182,53 @@ class ClaudeSession {
         if (this.disposal !== undefined || !this.protocolSettled) {
             return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} is not running.` };
         }
-        const done = Promise.withResolvers();
-        this.active = { request, done, sawText: false, sawReasoning: false };
-        const message = {
-            type: 'user',
-            message: { role: 'user', content: request.text.map(text => ({ type: 'text', text })) },
-        };
-        if (this.sessionId !== undefined)
-            message.session_id = this.sessionId;
-        writeLine(this.stdin, message);
-        this.noteDelivered(request);
-        const onAbort = () => {
-            writeLine(this.stdin, {
-                type: 'control_request',
-                request_id: randomUUID(),
-                request: { subtype: 'interrupt' },
-            });
-        };
-        request.signal.addEventListener('abort', onAbort, { once: true });
+        // An already cancelled step never reaches the process, so its input stays undelivered for the next turn.
         if (request.signal.aborted)
-            onAbort();
+            return { kind: 'cancelled' };
+        const done = Promise.withResolvers();
         let timer;
-        const cancelTimer = new Promise((resolve) => {
-            if (!request.signal.aborted) {
-                request.signal.addEventListener('abort', () => {
-                    timer = setTimeout(() => { resolve({ kind: 'cancelled' }); }, this.spec.cancelGraceMs);
-                }, { once: true });
+        const timedOut = Promise.withResolvers();
+        const onAbort = () => {
+            timer = setTimeout(() => timedOut.resolve(), this.spec.cancelGraceMs);
+            try {
+                writeLine(this.stdin, {
+                    type: 'control_request',
+                    request_id: randomUUID(),
+                    request: { subtype: 'interrupt' },
+                });
             }
-        });
+            catch (error) {
+                this.spec.warn(`${this.spec.displayName} interrupt failed`, error);
+                timedOut.resolve();
+            }
+        };
         try {
-            return await Promise.race([done.promise, this.closed.then(() => this.closedOutcome(request)), cancelTimer]);
+            // Every step that can throw runs inside the block that clears the active turn.
+            this.active = { request, done, sawText: false, streamed: new Set() };
+            const content = (request.content ?? [...request.text, ...request.images]).map(part => typeof part === 'string' ? { type: 'text', text: part } : {
+                type: 'image',
+                source: { type: 'base64', media_type: part.mediaType, data: Buffer.from(part.data).toString('base64') },
+            });
+            const message = {
+                type: 'user',
+                message: { role: 'user', content },
+            };
+            if (this.sessionId !== undefined)
+                message.session_id = this.sessionId;
+            writeLine(this.stdin, message);
+            this.noteDelivered(request);
+            request.signal.addEventListener('abort', onAbort, { once: true });
+            if (request.signal.aborted)
+                onAbort();
+            const outcome = await Promise.race([done.promise, timedOut.promise]);
+            if (outcome !== undefined)
+                return outcome;
+            await this.close();
+            return { kind: 'cancelled' };
         }
         finally {
             this.active = undefined;
+            this.pendingDelivered = undefined;
             if (timer !== undefined)
                 clearTimeout(timer);
             request.signal.removeEventListener('abort', onAbort);
@@ -278,10 +292,10 @@ class ClaudeSession {
             const id = textOf(message.session_id);
             if (id !== undefined && this.sessionId === undefined) {
                 this.sessionId = id;
-                this.ready.resolve(id);
             }
             this.markProtocolReady();
-            this.pendingDelivered?.();
+            if (this.sessionId !== undefined)
+                this.pendingDelivered?.();
             return;
         }
         if (type === 'control_request') {
@@ -314,14 +328,18 @@ class ClaudeSession {
     }
     onStream(turn, event) {
         const record = objectOf(event);
+        if (record?.type === 'message_start')
+            turn.streamed.clear();
         const delta = objectOf(record?.delta);
         if (record?.type !== 'content_block_delta' || delta === undefined)
             return;
+        const index = typeof record.index === 'number' ? record.index : '*';
         if (delta.type === 'text_delta') {
             const text = textOf(delta.text);
             if (text === undefined)
                 return;
             turn.sawText = true;
+            turn.streamed.add(`text:${index}`);
             turn.request.emit({ kind: 'text', text });
             return;
         }
@@ -329,7 +347,7 @@ class ClaudeSession {
             const text = textOf(delta.thinking) ?? textOf(delta.text);
             if (text === undefined)
                 return;
-            turn.sawReasoning = true;
+            turn.streamed.add(`reasoning:${index}`);
             turn.request.emit({ kind: 'reasoning', text });
         }
     }
@@ -338,18 +356,22 @@ class ClaudeSession {
         const content = record?.content;
         if (!Array.isArray(content))
             return;
-        for (const block of content) {
+        for (const [index, block] of content.entries()) {
             const item = objectOf(block);
             if (item === undefined)
                 continue;
-            if (item.type === 'text' && !turn.sawText) {
+            if (item.type === 'text') {
+                if (turn.streamed.has(`text:${index}`) || turn.streamed.delete('text:*'))
+                    continue;
                 const text = textOf(item.text);
                 if (text !== undefined) {
                     turn.sawText = true;
                     turn.request.emit({ kind: 'text', text });
                 }
             }
-            else if ((item.type === 'thinking' || item.type === 'reasoning') && !turn.sawReasoning) {
+            else if (item.type === 'thinking' || item.type === 'reasoning') {
+                if (turn.streamed.has(`reasoning:${index}`) || turn.streamed.delete('reasoning:*'))
+                    continue;
                 const text = textOf(item.thinking) ?? textOf(item.text);
                 if (text !== undefined)
                     turn.request.emit({ kind: 'reasoning', text });
@@ -360,11 +382,14 @@ class ClaudeSession {
                 turn.request.emit({ kind: 'tool', callId, title: name, toolKind: 'execute', status: 'completed' });
             }
         }
+        turn.streamed.clear();
     }
     onResult(turn, message) {
         const id = textOf(message.session_id);
-        if (id !== undefined)
+        if (id !== undefined) {
             this.sessionId = id;
+            this.pendingDelivered?.();
+        }
         if (turn.request.signal.aborted) {
             turn.done.resolve({ kind: 'cancelled' });
             return;
@@ -400,7 +425,7 @@ class ClaudeSession {
                     title: textOf(request?.tool_name) ?? 'tool',
                 });
             const input = objectOf(request?.input) ?? {};
-            response = decision === 'allow'
+            response = decision === 'allow' && turn !== undefined && turn === this.active && !turn.request.signal.aborted
                 ? { behavior: 'allow', updatedInput: input }
                 : { behavior: 'deny', message: `${this.spec.displayName} denied this tool.` };
         }
@@ -442,8 +467,6 @@ class ClaudeSession {
             this.protocolSettled = true;
             this.protocolReady.reject(error);
         }
-        if (this.sessionId === undefined)
-            this.ready.reject(error);
         this.active?.done.resolve({
             kind: 'failed',
             code: 'HARNESS_ENGINE_TURN_FAILED',

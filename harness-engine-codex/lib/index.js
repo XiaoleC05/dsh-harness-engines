@@ -1,8 +1,10 @@
-import { readFileSync, watch } from "node:fs";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { readFileSync, statSync, watch } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
 import { randomUUID } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 import { JsonRpcLineTransport, JsonRpcResponseError } from "@deepseek-ai/dsh-sdk-protocol";
 //#region lib/types/config-model.js
@@ -12,6 +14,71 @@ import { JsonRpcLineTransport, JsonRpcResponseError } from "@deepseek-ai/dsh-sdk
 * The reader never starts the CLI and does not return other fields.
 * @module
 */
+/** Most cached files kept; one process reads a handful of config and catalog paths. */
+const MAX_CACHED_FILES = 8;
+/**
+* File contents by absolute path. The catalog is read on every model query (selection, roster,
+* resolution), so each file is read and parsed once per change instead of once per query.
+*/
+const texts = /* @__PURE__ */ new Map();
+const documents = /* @__PURE__ */ new Map();
+/**
+* Forget the cached contents of one file, or of every file.
+* @param file - absolute path whose entry is dropped; omission drops all.
+*/
+function invalidateCodexConfig(file) {
+	if (file === void 0) {
+		texts.clear();
+		documents.clear();
+		return;
+	}
+	texts.delete(file);
+	documents.delete(file);
+}
+/** Read one file, reusing the text while its modification time and size are unchanged. */
+function readText(file) {
+	try {
+		const stats = statSync(file);
+		const cached = texts.get(file);
+		if (cached !== void 0 && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.text;
+		const text = readFileSync(file, "utf8");
+		if (texts.size >= MAX_CACHED_FILES) {
+			const oldest = texts.keys().next();
+			if (oldest.done !== true) texts.delete(oldest.value);
+		}
+		texts.set(file, {
+			mtimeMs: stats.mtimeMs,
+			size: stats.size,
+			text
+		});
+		return text;
+	} catch (error) {
+		texts.delete(file);
+		return;
+	}
+}
+/** Read and parse one JSON file, reusing the document while the file is unchanged. */
+function readDocument(file) {
+	try {
+		const stats = statSync(file);
+		const cached = documents.get(file);
+		if (cached !== void 0 && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value;
+		const value = JSON.parse(readFileSync(file, "utf8"));
+		if (documents.size >= MAX_CACHED_FILES) {
+			const oldest = documents.keys().next();
+			if (oldest.done !== true) documents.delete(oldest.value);
+		}
+		documents.set(file, {
+			mtimeMs: stats.mtimeMs,
+			size: stats.size,
+			value
+		});
+		return value;
+	} catch (error) {
+		documents.delete(file);
+		return;
+	}
+}
 /**
 * Read the top-level model from Codex config text.
 * Lines inside `[tables]` are ignored, so provider credentials there are not catalog fields.
@@ -48,7 +115,7 @@ function codexModelFromConfig(text) {
 * Read one model's advertised efforts from a CC Switch Codex catalog document.
 * @param value - parsed catalog JSON.
 * @param modelId - the top-level Codex model id.
-* @returns that model's efforts, or undefined when the catalog has no matching row with a level.
+* @returns that model's efforts and context window, or undefined when neither is available.
 */
 function codexCatalogModel(value, modelId) {
 	if (typeof value !== "object" || value === null) return void 0;
@@ -66,9 +133,9 @@ function codexCatalogModel(value, modelId) {
 		const effort = text(Reflect.get(level, "effort"));
 		if (effort !== void 0 && !efforts.includes(effort)) efforts.push(effort);
 	}
-	if (efforts.length === 0) return void 0;
 	const preferred = text(Reflect.get(row, "default_reasoning_level"));
 	const contextWindow = widest$1(positiveNumber(Reflect.get(row, "context_window")), positiveNumber(Reflect.get(row, "max_context_window")));
+	if (efforts.length === 0 && contextWindow === void 0) return void 0;
 	return {
 		efforts,
 		...preferred !== void 0 && efforts.includes(preferred) ? { defaultEffort: preferred } : {},
@@ -82,11 +149,8 @@ function codexCatalogModel(value, modelId) {
 * @returns that model's efforts, or undefined when the file is missing, invalid, or has no matching row.
 */
 function readCodexCatalogModel(file, modelId) {
-	try {
-		return codexCatalogModel(JSON.parse(readFileSync(file, "utf8")), modelId);
-	} catch (error) {
-		return;
-	}
+	const parsed = readDocument(file);
+	return parsed === void 0 ? void 0 : codexCatalogModel(parsed, modelId);
 }
 /**
 * Read the top-level model from a Codex `config.toml` file.
@@ -94,17 +158,15 @@ function readCodexCatalogModel(file, modelId) {
 * @returns the model, or undefined when the file is missing, unreadable, or has no top-level model.
 */
 function readCodexConfigFile(file) {
-	try {
-		const found = codexModelFromConfig(readFileSync(file, "utf8"));
-		if (found?.catalogFile === void 0) return found;
-		const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile);
-		return {
-			...found,
-			catalogFile
-		};
-	} catch (error) {
-		return;
-	}
+	const text = readText(file);
+	if (text === void 0) return void 0;
+	const found = codexModelFromConfig(text);
+	if (found?.catalogFile === void 0) return found;
+	const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile);
+	return {
+		...found,
+		catalogFile
+	};
 }
 function scalar(raw) {
 	if (raw.startsWith("'")) {
@@ -133,8 +195,8 @@ function scalar(raw) {
 	return cleaned.length === 0 ? void 0 : cleaned;
 }
 function positiveInteger(value) {
-	if (value === void 0 || !/^[1-9]\d*$/u.test(value)) return void 0;
-	const parsed = Number(value);
+	if (value === void 0 || !/^[1-9](?:_?\d)*$/u.test(value)) return void 0;
+	const parsed = Number(value.replaceAll("_", ""));
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : void 0;
 }
 function positiveNumber(value) {
@@ -176,8 +238,19 @@ const THREAD_POLICY = {
 	sandbox: "workspace-write"
 };
 function detailOf(error) {
-	const message = error instanceof Error ? error.message : String(error);
+	const detail = typeof error === "object" && error !== null ? Reflect.get(error, "message") : void 0;
+	const message = typeof detail === "string" ? detail : String(error);
 	return message.length <= 500 ? message : `${message.slice(0, 499)}…`;
+}
+/** File extension of one image media type. */
+function imageExtension(mediaType) {
+	switch (mediaType) {
+		case "image/png": return ".png";
+		case "image/jpeg": return ".jpg";
+		case "image/webp": return ".webp";
+		case "image/gif": return ".gif";
+		default: return ".img";
+	}
 }
 function objectOf(value, label) {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CodexEngineError(`Codex app-server returned invalid ${label}`, "HARNESS_ENGINE_START_FAILED");
@@ -266,7 +339,11 @@ var CodexSession = class {
 		}, (error) => {
 			this.spec.warn(`${spec.displayName} process failed`, error);
 		});
-		this.closed = exited.then(() => void 0);
+		this.closed = exited.then(() => {
+			this.transport.close();
+			const turn = this.active;
+			if (turn !== void 0) turn.done.resolve(this.closedOutcome(turn.request));
+		});
 		stdin.on("error", (error) => {
 			this.spec.warn(`${spec.displayName} stdin failed`, error);
 		});
@@ -323,58 +400,81 @@ var CodexSession = class {
 			code: "HARNESS_ENGINE_TURN_FAILED",
 			message: `${this.spec.displayName} is not running.`
 		};
+		if (request.signal.aborted) return { kind: "cancelled" };
 		const done = Promise.withResolvers();
 		const active = {
 			request,
 			done,
 			turnId: void 0,
-			sawText: false
+			streamedItems: /* @__PURE__ */ new Set(),
+			early: []
 		};
-		this.active = active;
-		const onAbort = () => {
-			const turnId = active.turnId;
-			if (turnId === void 0) return;
+		let timer;
+		const timedOut = Promise.withResolvers();
+		const interrupt = () => {
+			if (active.turnId === void 0) return;
 			this.transport.request("turn/interrupt", {
 				threadId,
-				turnId
+				turnId: active.turnId
 			}).catch((error) => {
 				this.spec.warn(`${this.spec.displayName} interrupt failed`, error);
 			});
 		};
-		request.signal.addEventListener("abort", onAbort, { once: true });
-		if (request.signal.aborted) onAbort();
+		const onAbort = () => {
+			timer = setTimeout(() => timedOut.resolve(), this.spec.cancelGraceMs);
+			interrupt();
+		};
+		const input = [];
+		const staged = [];
 		try {
-			request.delivered();
-			active.turnId = textOf(objectOf(objectOf(await this.transport.request("turn/start", {
-				threadId,
-				input: request.text.map((text) => ({
-					type: "text",
-					text,
-					text_elements: []
-				})),
-				...request.reasoningEffort === void 0 ? {} : { effort: request.reasoningEffort }
-			}, request.signal), "turn/start response").turn, "turn").id, "turn id");
-			let timer;
-			const cancelTimer = new Promise((resolve) => {
-				if (request.signal.aborted) {
-					timer = setTimeout(() => {
-						resolve({ kind: "cancelled" });
-					}, this.spec.cancelGraceMs);
-					return;
+			for (const part of request.content ?? [...request.text, ...request.images]) {
+				request.signal.throwIfAborted();
+				if (typeof part === "string") {
+					input.push({
+						type: "text",
+						text: part,
+						text_elements: []
+					});
+					continue;
 				}
-				request.signal.addEventListener("abort", () => {
-					timer = setTimeout(() => {
-						resolve({ kind: "cancelled" });
-					}, this.spec.cancelGraceMs);
-				}, { once: true });
+				const image = part;
+				const path = image.path ?? await this.stage(image);
+				if (path === void 0) {
+					this.spec.warn(`${this.spec.displayName} could not stage ${image.name ?? "an image"} for the turn`, /* @__PURE__ */ new Error("no readable path"));
+					input.push({
+						type: "text",
+						text: `[image omitted because this engine could not read it: ${image.name ?? `${image.width}x${image.height} ${image.mediaType}`}]`
+					});
+					continue;
+				}
+				if (image.path === void 0) staged.push(path);
+				input.push({
+					type: "localImage",
+					path
+				});
+			}
+			request.signal.throwIfAborted();
+			this.active = active;
+			request.signal.addEventListener("abort", onAbort, { once: true });
+			const start = this.transport.request("turn/start", {
+				threadId,
+				input,
+				...request.reasoningEffort === void 0 ? {} : { effort: request.reasoningEffort }
 			});
-			return await Promise.race([
-				done.promise,
-				this.closed.then(() => this.closedOutcome(request)),
-				cancelTimer
-			]).finally(() => {
-				if (timer !== void 0) clearTimeout(timer);
-			});
+			const response = await Promise.race([start, timedOut.promise]);
+			if (response === void 0 && request.signal.aborted) {
+				await this.close();
+				return { kind: "cancelled" };
+			}
+			active.turnId = textOf(objectOf(objectOf(response, "turn/start response").turn, "turn").id, "turn id");
+			request.delivered();
+			if (request.signal.aborted) interrupt();
+			for (const { method, params } of active.early) this.onNotification(method, params);
+			active.early.length = 0;
+			const outcome = await Promise.race([done.promise, timedOut.promise]);
+			if (outcome !== void 0) return outcome;
+			await this.close();
+			return { kind: "cancelled" };
 		} catch (error) {
 			if (request.signal.aborted) return { kind: "cancelled" };
 			const auth = authFailure(this.spec, error);
@@ -390,7 +490,29 @@ var CodexSession = class {
 			};
 		} finally {
 			this.active = void 0;
+			if (timer !== void 0) clearTimeout(timer);
 			request.signal.removeEventListener("abort", onAbort);
+			for (const path of staged) await rm(path, { force: true }).catch((error) => {
+				this.spec.warn(`${this.spec.displayName} could not remove a staged image`, error);
+			});
+		}
+	}
+	/**
+	* Write one image the attachment store addresses by bytes to a readable path for the turn.
+	* @param image - image whose bytes are written.
+	* @returns the path, or undefined when the write failed.
+	*/
+	async stage(image) {
+		const path = join(tmpdir(), `dsh-harness-codex-${randomUUID()}${imageExtension(image.mediaType)}`);
+		try {
+			await writeFile(path, image.data, {
+				mode: 384,
+				flag: "wx"
+			});
+			return path;
+		} catch (error) {
+			this.spec.warn(`${this.spec.displayName} could not write a staged image`, error);
+			return;
 		}
 	}
 	/**
@@ -427,10 +549,11 @@ var CodexSession = class {
 		if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
 			const turn = this.active;
 			const command = typeof params.command === "string" ? params.command : method;
-			return { decision: (turn === void 0 ? "deny" : await turn.request.decide({
+			if (turn === void 0 || turn.request.signal.aborted || params.threadId !== this.threadId || turn.turnId !== void 0 && params.turnId !== turn.turnId) return { decision: "decline" };
+			return { decision: await turn.request.decide({
 				toolName: method,
 				title: command
-			})) === "allow" ? "accept" : "decline" };
+			}) === "allow" && turn === this.active && !turn.request.signal.aborted ? "accept" : "decline" };
 		}
 		if (method === "item/permissions/requestApproval") return {
 			permissions: {},
@@ -447,11 +570,18 @@ var CodexSession = class {
 	onNotification(method, params) {
 		const turn = this.active;
 		if (turn === void 0 || params.threadId !== this.threadId) return;
-		if (turn.turnId !== void 0 && params.turnId !== void 0 && params.turnId !== turn.turnId) return;
+		if (turn.turnId === void 0) {
+			if (method === "item/agentMessage/delta" || method === "item/completed" || method === "turn/completed") turn.early.push({
+				method,
+				params
+			});
+			return;
+		}
+		if (params.turnId !== void 0 && params.turnId !== turn.turnId) return;
 		if (method === "item/agentMessage/delta") {
 			const text = typeof params.delta === "string" ? params.delta : void 0;
 			if (text !== void 0 && text.length > 0) {
-				turn.sawText = true;
+				turn.streamedItems.add(typeof params.itemId === "string" ? params.itemId : "");
 				turn.request.emit({
 					kind: "text",
 					text
@@ -466,6 +596,7 @@ var CodexSession = class {
 		}
 		if (method !== "turn/completed") return;
 		const completed = objectOf(params.turn, "turn");
+		if (completed.id !== void 0 && completed.id !== turn.turnId) return;
 		const status = completed.status;
 		if (turn.request.signal.aborted || status === "interrupted") {
 			turn.done.resolve({ kind: "cancelled" });
@@ -488,7 +619,8 @@ var CodexSession = class {
 	}
 	onItem(turn, item) {
 		if (item.type === "agentMessage") {
-			if (item.phase === "commentary" || turn.sawText) return;
+			const id = typeof item.id === "string" ? item.id : "";
+			if (turn.streamedItems.delete(id) || turn.streamedItems.delete("") || item.phase === "commentary") return;
 			if (typeof item.text === "string" && item.text.length > 0) turn.request.emit({
 				kind: "text",
 				text: item.text
@@ -530,7 +662,8 @@ const Model = z.object({
 	default: z.boolean().default(false).description("Whether a blank session that switches to this engine records this model."),
 	contextWindow: z.natural().min(1).description("Combined request and response context in tokens."),
 	efforts: z.array(z.string().min(1)).default([]).description("Selectable reasoning efforts passed as turn effort."),
-	defaultEffort: z.string().min(1).description("Effort used when a session selects none.")
+	defaultEffort: z.string().min(1).description("Effort used when a session selects none."),
+	inputModalities: z.array(z.union(["text", "image"])).default(["text"]).description("Input modalities the model accepts.")
 });
 const Route = z.object({
 	displayName: z.string().min(1).required().description("Provider group name in model selectors."),
@@ -570,7 +703,8 @@ function listedModels(models) {
 		name: model.name ?? model.id,
 		...model.contextWindow === void 0 ? {} : { contextWindow: model.contextWindow },
 		...model.efforts === void 0 || model.efforts.length === 0 ? {} : { efforts: model.efforts },
-		...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort }
+		...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort },
+		inputModalities: model.inputModalities ?? ["text"]
 	}));
 }
 function policyModel(models) {
@@ -588,7 +722,7 @@ function fromConfig(found, fallback) {
 	const known = fallback.find((model) => model.id === found.id);
 	const policy = policyModel(fallback);
 	const catalog = found.catalogFile === void 0 ? void 0 : readCodexCatalogModel(found.catalogFile, found.id);
-	const efforts = [...catalog?.efforts ?? known?.efforts ?? policy?.efforts ?? []];
+	const efforts = [...catalog?.efforts.length ? catalog.efforts : known?.efforts ?? policy?.efforts ?? []];
 	const defaultEffort = included(efforts, found.effort) ?? included(efforts, catalog?.defaultEffort) ?? included(efforts, known?.defaultEffort ?? policy?.defaultEffort);
 	const contextWindow = widest(found.contextWindow, known?.contextWindow, policy?.contextWindow, catalog?.contextWindow);
 	return [{
@@ -597,7 +731,8 @@ function fromConfig(found, fallback) {
 		default: true,
 		...contextWindow === void 0 ? {} : { contextWindow },
 		...efforts.length === 0 ? {} : { efforts },
-		...defaultEffort === void 0 ? {} : { defaultEffort }
+		...defaultEffort === void 0 ? {} : { defaultEffort },
+		inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ["text"]
 	}];
 }
 function harnessRoutes(routes, read) {
@@ -686,41 +821,58 @@ function apply(ctx, config) {
 }
 /** Reload the composer catalog when CC Switch rewrites the shared Codex config. */
 function watchConfig(ctx, engine, file, routes) {
-	const base = basename(file);
 	let previous = catalogKey(routes);
 	let timer;
-	let watcher;
-	const relevant = (filename) => {
-		if (filename == null) return true;
-		const name = basename(filename.toString());
-		if (name === base) return true;
-		const catalog = readCodexConfigFile(file)?.catalogFile;
-		return catalog !== void 0 && basename(catalog) === name && dirname(catalog) === dirname(file);
-	};
-	try {
-		watcher = watch(dirname(file), { persistent: false }, (_event, filename) => {
-			if (!relevant(filename)) return;
-			if (timer !== void 0) clearTimeout(timer);
-			timer = setTimeout(() => {
-				timer = void 0;
-				const next = catalogKey(routes);
-				if (next === previous) return;
-				previous = next;
-				for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
-			}, 200);
-		});
-	} catch (error) {
-		const detail = error instanceof Error ? error.message : "watch failed";
-		ctx.logger.warn(`harness-engine-codex "${engine}": not watching ${file}: ${detail}`);
-		return;
+	const watchers = /* @__PURE__ */ new Map();
+	let catalog = readCodexConfigFile(file)?.catalogFile;
+	function changed(dir, filename) {
+		const path = filename === null ? void 0 : join(dir, filename.toString());
+		if (path !== void 0 && path !== file && path !== catalog) return;
+		if (timer !== void 0) clearTimeout(timer);
+		timer = setTimeout(() => {
+			timer = void 0;
+			invalidateCodexConfig(file);
+			catalog = readCodexConfigFile(file)?.catalogFile;
+			if (catalog !== void 0) invalidateCodexConfig(catalog);
+			updateWatchers();
+			const next = catalogKey(routes);
+			if (next === previous) return;
+			previous = next;
+			for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
+		}, 200);
 	}
+	function updateWatchers() {
+		const dirs = new Set([dirname(file)]);
+		if (catalog !== void 0) dirs.add(dirname(catalog));
+		for (const [dir, watcher] of watchers) {
+			if (dirs.has(dir)) continue;
+			watcher.close();
+			watchers.delete(dir);
+		}
+		for (const dir of dirs) {
+			if (watchers.has(dir)) continue;
+			try {
+				const watcher = watch(dir, { persistent: false }, (_event, filename) => changed(dir, filename));
+				watchers.set(dir, watcher);
+				watcher.on("error", (error) => {
+					ctx.logger.warn(`harness-engine-codex "${engine}": stopped watching ${dir}: %o`, error);
+					if (watchers.get(dir) === watcher) watchers.delete(dir);
+					watcher.close();
+				});
+			} catch (error) {
+				ctx.logger.warn(`harness-engine-codex "${engine}": not watching ${dir}: %o`, error);
+			}
+		}
+	}
+	updateWatchers();
 	ctx.effect(() => () => {
 		if (timer !== void 0) clearTimeout(timer);
-		watcher.close();
+		for (const watcher of watchers.values()) watcher.close();
+		watchers.clear();
 	}, `harness-engine-codex "${engine}": config watch`);
 }
 function catalogKey(routes) {
-	return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map((model) => `${model.id}\t${model.name}\t${model.contextWindow ?? ""}\t${model.defaultEffort ?? ""}\t${(model.efforts ?? []).join(",")}`).join("\n")}`).join("\n");
+	return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map((model) => `${model.id}\t${model.name}\t${model.contextWindow ?? ""}\t${model.defaultEffort ?? ""}\t${(model.efforts ?? []).join(",")}\t${(model.inputModalities ?? ["text"]).join(",")}`).join("\n")}`).join("\n");
 }
 //#endregion
 export { Config, apply, inject, name };

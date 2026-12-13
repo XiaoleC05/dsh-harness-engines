@@ -42,6 +42,10 @@ const argValue = (flag: string): string | undefined => {
   return at === -1 ? undefined : process.argv[at + 1]
 }
 const options: Record<string, string | undefined> = { model: argValue('-m'), effort: argValue('--reasoning-effort') }
+const configOptions = process.env.MOCK_VARIANTS === '1' ? [{
+  id: 'model', name: 'Model', type: 'select' as const, currentValue: 'm1-low',
+  options: [{ value: 'm1-low', name: 'Low' }, { value: 'm1-high', name: 'High' }],
+}] : []
 
 const historyFile = (sessionId: string): string => join(stateDir, `${sessionId}.json`)
 const readHistory = (sessionId: string): string[] => existsSync(historyFile(sessionId))
@@ -62,7 +66,10 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
     const decision = await client.request(methods.client.session.requestPermission, {
       sessionId,
       toolCall: { toolCallId: 'write-1', title: 'Write notes.md', kind: 'edit' },
-      options: [
+      options: process.env.MOCK_PERMANENT_ONLY === '1' ? [
+        { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+        { optionId: 'never', name: 'Always reject', kind: 'reject_always' },
+      ] : [
         { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
         { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
         { optionId: 'no', name: 'Reject', kind: 'reject_once' },
@@ -102,6 +109,7 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     agentCapabilities: {
       loadSession: capabilities === 'load',
       ...capabilities === 'resume' ? { sessionCapabilities: { resume: {} } } : {},
+      ...process.env.MOCK_IMAGES === '1' ? { promptCapabilities: { image: true } } : {},
     },
     authMethods: authMethod === undefined ? [] : [{ id: authMethod, name: 'Mock sign-in' }],
   }))
@@ -114,12 +122,12 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     requireAuth()
     const sessionId = randomUUID()
     writeFileSync(historyFile(sessionId), '[]')
-    return Promise.resolve({ sessionId })
+    return Promise.resolve({ sessionId, configOptions })
   })
   .onRequest(methods.agent.session.resume, ({ params }) => {
     requireAuth()
     if (!existsSync(historyFile(params.sessionId))) throw RequestError.resourceNotFound(params.sessionId)
-    return Promise.resolve({})
+    return Promise.resolve({ configOptions })
   })
   .onRequest(methods.agent.session.load, async ({ params, client }) => {
     requireAuth()
@@ -138,7 +146,12 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
   })
   .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     const text = params.prompt.flatMap(block => block.type === 'text' ? [block.text] : []).join(' ')
-    return { stopReason: await prompt(params.sessionId, text, client) as 'end_turn' | 'cancelled' }
+    const images = params.prompt.filter(block => block.type === 'image')
+    if (images.length > 0) writeFileSync(join(stateDir, 'input.json'), JSON.stringify(params.prompt))
+    const note = images.length === 0
+      ? ''
+      : ` images=${images.length}:${images.map(block => `${block.mimeType}/${block.data.length}`).join(',')}`
+    return { stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' }
   })
   .onNotification(methods.agent.session.cancel, () => {
     resolveCancel?.()

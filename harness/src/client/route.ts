@@ -16,6 +16,8 @@ export interface EngineChoice {
   readonly name: string
   /** Empty when the native engine has no configured default model. */
   readonly provider: string
+  /** All routes of an external engine. Earlier hosts sent only the default provider. */
+  readonly providers?: readonly string[]
   readonly model: string
   readonly reasoningEffort?: string
 }
@@ -62,8 +64,12 @@ export type EnginePick =
  * @returns the active engine, or undefined when the roster has no native row and no provider match.
  */
 export function activeEngine(engines: readonly EngineChoice[], provider: string | undefined): EngineChoice | undefined {
-  const external = engines.filter(engine => engine.id !== NATIVE_ENGINE_ID && engine.provider !== '')
-  return external.find(engine => engine.provider === provider) ?? engines.find(engine => engine.id === NATIVE_ENGINE_ID)
+  const external = engines.find(engine => engine.id !== NATIVE_ENGINE_ID && provider !== undefined && providersOf(engine).includes(provider))
+  return external ?? engines.find(engine => engine.id === NATIVE_ENGINE_ID)
+}
+
+function providersOf(engine: EngineChoice): readonly string[] {
+  return engine.providers ?? (engine.provider === '' ? [] : [engine.provider])
 }
 
 /**
@@ -84,10 +90,10 @@ export function visibleProviderIds(
   const active = activeEngine(engines, provider)
   if (active === undefined) return null
   if (active.id === NATIVE_ENGINE_ID || active.provider === '') {
-    const owned = new Set(external.map(entry => entry.provider))
+    const owned = new Set(external.flatMap(providersOf))
     return groups.filter(group => !owned.has(group.id)).map(group => group.id)
   }
-  return [active.provider]
+  return providersOf(active)
 }
 
 /**
@@ -105,16 +111,20 @@ export function engineChoices(value: unknown): readonly EngineChoice[] | undefin
     const id: unknown = Reflect.get(entry, 'id')
     const name: unknown = Reflect.get(entry, 'name')
     const provider: unknown = Reflect.get(entry, 'provider')
+    const providers: unknown = Reflect.get(entry, 'providers')
     const model: unknown = Reflect.get(entry, 'model')
     const reasoningEffort: unknown = Reflect.get(entry, 'reasoningEffort')
     if (typeof id !== 'string' || typeof name !== 'string' || typeof provider !== 'string' || typeof model !== 'string') {
       return undefined
     }
     if (reasoningEffort !== undefined && typeof reasoningEffort !== 'string') return undefined
+    if (providers !== undefined && (!Array.isArray(providers) || !providers.every(item => typeof item === 'string' && item.length > 0)
+      || !providers.includes(provider))) return undefined
     rows.push({
       id,
       name,
       provider,
+      ...providers === undefined ? {} : { providers },
       model,
       ...typeof reasoningEffort === 'string' ? { reasoningEffort } : {},
     })
@@ -131,8 +141,8 @@ export function engineChoices(value: unknown): readonly EngineChoice[] | undefin
  * @returns whether the selection stays when that engine is chosen.
  */
 function modelOnEngine(engine: EngineChoice, current: RouteSelection | null, groups: readonly NamedGroup[]): boolean {
-  if (current === null || engine.provider === '' || current.provider !== engine.provider) return false
-  const group = groups.find(entry => entry.id === engine.provider)
+  if (current === null || !providersOf(engine).includes(current.provider)) return false
+  const group = groups.find(entry => entry.id === current.provider)
   return group === undefined || group.models.some(model => model.id === current.model)
 }
 
@@ -165,7 +175,7 @@ export function pickEngine(
       },
     }
   }
-  const owned = new Set(engines.filter(entry => entry.id !== NATIVE_ENGINE_ID && entry.provider !== '').map(entry => entry.provider))
+  const owned = new Set(engines.filter(entry => entry.id !== NATIVE_ENGINE_ID).flatMap(providersOf))
   if (current !== null && !owned.has(current.provider)) return { action: 'close' }
   const group = groups.find(entry => !owned.has(entry.id) && entry.models.length > 0)
   const model = group?.models[0]

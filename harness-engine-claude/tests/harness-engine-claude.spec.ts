@@ -5,13 +5,13 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import HarnessService from 'dsh-harness'
+import HarnessService from '../../harness/src/index.ts'
 import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -53,7 +53,7 @@ async function rig(options: { permission?: claude.PermissionConfig; exit?: boole
   ctx.loader.builtins.group = Group
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(JsonlSessionPersistence, { root: sessions, compression: 'none' })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(AgentPresets, { default: 'harness-mock' })
   await ctx.plugin({
     inject: ['agentPresets'],
@@ -67,6 +67,7 @@ async function rig(options: { permission?: claude.PermissionConfig; exit?: boole
     preset: 'harness-mock',
     command: process.execPath,
     args: [mockClaude],
+    cancelGraceMs: 500,
     ...options.startTimeoutMs === undefined ? {} : { startTimeoutMs: options.startTimeoutMs },
     ...options.settingsFile === undefined ? {} : { settingsFile: options.settingsFile },
     ...options.permission === undefined ? {} : { permission: options.permission },
@@ -115,6 +116,19 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness Claude Code engine', () => {
+  it('releases a process that ignores interruption and resumes on the next turn', { timeout: TIMEOUT }, async () => {
+    const { create, starts, state } = await rig()
+    const { agent } = await create('claude-interrupt')
+    const pending = send(agent, 'hang')
+    await vi.waitFor(() => expect(existsSync(join(state, 'busy'))).toBe(true), { timeout: 10_000 })
+    agent.cancel({ kind: 'user' })
+    await pending
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'aborted' } })
+    await send(agent, 'next')
+    expect(texts(agent).at(-1)).toBe('resumed:next')
+    expect(starts()).toHaveLength(2)
+  })
+
   it('keeps one Claude process across turns and resumes it with --resume', { timeout: TIMEOUT }, async () => {
     const { ctx, create, starts } = await rig()
     const handle = await create('claude-turns')
@@ -164,6 +178,20 @@ describe('harness Claude Code engine', () => {
     expect(blocks.some(block => block.startsWith('text:') && block.includes('streamed'))).toBe(true)
   })
 
+  it('emits each streamed and complete text block once across assistant messages', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-mixed')
+    await send(agent, 'mixed')
+    expect(texts(agent)).toEqual(['first second final'])
+  })
+
+  it('records delivery even when only the result carries the session id', async () => {
+    const { create } = await rig({ initAfterUser: true })
+    const { agent } = await create('claude-result-only')
+    await send(agent, 'result-only')
+    expect((await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/delivered')).toHaveLength(1)
+  })
+
   it('answers a tool permission from the harness policy', { timeout: TIMEOUT }, async () => {
     const { create } = await rig({ permission: { presets: {}, fallback: 'allow' } })
     const { agent } = await create('claude-permission')
@@ -182,6 +210,7 @@ describe('harness Claude Code engine', () => {
         ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'MiniMax-M4',
         CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000',
       },
+      modelSettings: { 'MiniMax-M4[1m]': { effortLevel: 'unsupported' } },
       effortLevel: 'low',
     }))
     const { ctx, starts } = await rig({ settingsFile: file })

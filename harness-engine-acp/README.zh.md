@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-每个作为会话 Harness 运行的 ACP Agent CLI 挂载本插件的一行，例如 Antigravity（`agy acp`）或 Grok Build（`grok agent stdio`）。绑定到该行 preset 的会话保持一个 Agent 进程和一个 ACP 会话。每个模型步骤都是一轮 `session/prompt`，因此 Agent 在消息之间保留自己的上下文，并在重启或空闲释放之后恢复已记录的会话。CLI 保留自己的登录与工具；该行选择命令、模型以及对权限请求的应答。
+每个作为会话 Harness 运行的 ACP Agent CLI 挂载本插件的一行，例如 Antigravity（`agy acp`）或 Grok Build（`grok agent stdio`）。使用该行提供方路由的会话保持一个 Agent 进程和一个 ACP 会话。每个模型步骤都是一轮 `session/prompt`，因此 Agent 在消息之间保留自己的上下文，并在重启或空闲释放之后恢复已记录的会话。CLI 保留自己的登录与工具；该行选择命令、模型以及对权限请求的应答。
 
 ## 目录
 
@@ -53,7 +53,7 @@ kind: "package-reference"
 | `configOptions` | 无 | 接收模型 id（`model`）与推理强度（`effort`）的 ACP 会话配置项 |
 | `authenticate` | 无 | Agent 回答 `auth_required` 时使用一次的认证方式 |
 | `resume` | `[resume, load]` | 依次尝试重新打开已记录 ACP 会话的方法 |
-| `routes` | 必填 | 提供方路由，每条包含显示名、`env`、`credentialEnv`（按变量名给出凭据引用），以及可带 `default`、`contextWindow`、`efforts`、`defaultEffort` 的模型 |
+| `routes` | 必填 | 提供方路由，每条包含显示名、`env`、`credentialEnv`（按变量名给出凭据引用），以及可带 `default`、`contextWindow`、`efforts`、`defaultEffort`、`inputModalities` 的模型 |
 | `auxiliaryRoute` | 无 | 回答会话标题等辅助请求的路由 |
 | `permission` | `workspace-write: ask`、`danger-full-access: allow`，兜底 `reject` | 按会话权限预设应答权限请求 |
 | `idleTimeoutMs` | `1800000` | 会话的 Agent 进程空闲多久后被释放 |
@@ -66,7 +66,9 @@ kind: "package-reference"
 
 ### 会话得到什么
 
-会话的第一个步骤启动 Agent，在不提供客户端文件或终端能力的情况下初始化 ACP，在会话目录中创建 ACP 会话，并应用模型与推理强度。每个步骤把会话的新输入作为文本块发送。Agent 的消息 chunk 成为回答正文，思考 chunk 成为推理，工具调用成为推理行。权限请求由 Harness 策略应答；`allow` 与 `reject` 选择 Agent 提供的一次性选项，从不选择“始终”选项。
+会话的第一个步骤启动 Agent，在不提供客户端文件或终端能力的情况下初始化 ACP，在会话目录中创建 ACP 会话，并应用模型与推理强度。每个步骤按顺序发送文本块与受支持的图片块。Agent 的消息 chunk 成为回答正文，思考 chunk 成为推理，工具调用成为推理行。权限请求由 Harness 策略应答；`allow` 与 `reject` 选择 Agent 提供的一次性选项，没有匹配的单次选项时取消请求。
+
+如果代理未提供配置中指定的独立推理强度选项，且模型选项里明确列出了 `<模型>-<强度>`，引擎在创建和恢复会话时会选择该档位。
 
 ### 失败与恢复
 
@@ -112,7 +114,7 @@ Agent 通过 `ctx.subprocess` 启动，在清理过的父环境之上叠加路�
 <a id="model-experience"></a>
 ## 模型体验
 
-间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选择每一轮的输入；本包把该输入原样作为 ACP 文本块发送。
+间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选择每一轮的输入；本包把该输入按顺序作为 ACP 文本块和图片块发送。
 
 #### KV Cache 影响
 
@@ -123,6 +125,7 @@ Agent 进程及其 ACP 会话在轮次之间持续存在，因此 Agent 可以�
 <a id="known-limitations-and-deferred-work"></a>
 
 - **没有客户端能力** —— Agent 使用自己的文件、终端与工具实现；Harness 的 MCP 服务器不会转发。
+- **图片需要模型声明且 Agent 接受** —— 在 `inputModalities` 中列出 `image` 的模型会在 `session/prompt` 中发送图片块；未声明 `promptCapabilities.image` 的 Agent 会收到替代文本。
 - **没有 token 用量** —— ACP 报告的是上下文大小而非请求 token，因此引擎轮次不记录用量。
 - **不显示计划与模式变化** —— 只有消息正文、思考与工具调用会进入会话。
 - **每个会话一个进程** —— 并发的引擎会话各自运行自己的 Agent 进程。

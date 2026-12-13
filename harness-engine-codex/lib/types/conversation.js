@@ -4,6 +4,9 @@
  * @module
  */
 import { randomUUID } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol';
 /** Failure raised by the Codex app-server process. */
@@ -24,8 +27,19 @@ const THREAD_POLICY = {
     sandbox: 'workspace-write',
 };
 function detailOf(error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const detail = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined;
+    const message = typeof detail === 'string' ? detail : String(error);
     return message.length <= 500 ? message : `${message.slice(0, 499)}…`;
+}
+/** File extension of one image media type. */
+function imageExtension(mediaType) {
+    switch (mediaType) {
+        case 'image/png': return '.png';
+        case 'image/jpeg': return '.jpg';
+        case 'image/webp': return '.webp';
+        case 'image/gif': return '.gif';
+        default: return '.img';
+    }
 }
 function objectOf(value, label) {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -118,7 +132,12 @@ class CodexSession {
         });
         this.transport.start();
         const exited = child.done.then((value) => { this.outcome = value; }, (error) => { this.spec.warn(`${spec.displayName} process failed`, error); });
-        this.closed = exited.then(() => undefined);
+        this.closed = exited.then(() => {
+            this.transport.close();
+            const turn = this.active;
+            if (turn !== undefined)
+                turn.done.resolve(this.closedOutcome(turn.request));
+        });
         stdin.on('error', (error) => { this.spec.warn(`${spec.displayName} stdin failed`, error); });
     }
     /**
@@ -171,45 +190,72 @@ class CodexSession {
         if (this.disposal !== undefined || threadId === undefined) {
             return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} is not running.` };
         }
+        // An already cancelled step never reaches the engine, so its input stays undelivered for the next turn.
+        if (request.signal.aborted)
+            return { kind: 'cancelled' };
         const done = Promise.withResolvers();
-        const active = { request, done, turnId: undefined, sawText: false };
-        this.active = active;
-        const onAbort = () => {
-            const turnId = active.turnId;
-            if (turnId === undefined)
+        const active = { request, done, turnId: undefined, streamedItems: new Set(), early: [] };
+        let timer;
+        const timedOut = Promise.withResolvers();
+        const interrupt = () => {
+            if (active.turnId === undefined)
                 return;
-            void this.transport.request('turn/interrupt', { threadId, turnId }).catch((error) => {
+            void this.transport.request('turn/interrupt', { threadId, turnId: active.turnId }).catch((error) => {
                 this.spec.warn(`${this.spec.displayName} interrupt failed`, error);
             });
         };
-        request.signal.addEventListener('abort', onAbort, { once: true });
-        if (request.signal.aborted)
-            onAbort();
+        const onAbort = () => {
+            timer = setTimeout(() => timedOut.resolve(), this.spec.cancelGraceMs);
+            interrupt();
+        };
+        const input = [];
+        const staged = [];
         try {
-            request.delivered();
-            const response = await this.transport.request('turn/start', {
+            for (const part of request.content ?? [...request.text, ...request.images]) {
+                request.signal.throwIfAborted();
+                if (typeof part === 'string') {
+                    input.push({ type: 'text', text: part, text_elements: [] });
+                    continue;
+                }
+                const image = part;
+                const path = image.path ?? await this.stage(image);
+                if (path === undefined) {
+                    this.spec.warn(`${this.spec.displayName} could not stage ${image.name ?? 'an image'} for the turn`, new Error('no readable path'));
+                    input.push({ type: 'text', text: `[image omitted because this engine could not read it: ${image.name ?? `${image.width}x${image.height} ${image.mediaType}`}]` });
+                    continue;
+                }
+                if (image.path === undefined)
+                    staged.push(path);
+                input.push({ type: 'localImage', path });
+            }
+            request.signal.throwIfAborted();
+            this.active = active;
+            request.signal.addEventListener('abort', onAbort, { once: true });
+            // Keep the start response until the grace period ends. Interrupt needs the assigned turn id.
+            const start = this.transport.request('turn/start', {
                 threadId,
-                input: request.text.map(text => ({ type: 'text', text, text_elements: [] })),
+                input,
                 ...request.reasoningEffort === undefined ? {} : { effort: request.reasoningEffort },
-            }, request.signal);
+            });
+            const response = await Promise.race([start, timedOut.promise]);
+            if (response === undefined && request.signal.aborted) {
+                await this.close();
+                return { kind: 'cancelled' };
+            }
             const turn = objectOf(objectOf(response, 'turn/start response').turn, 'turn');
             active.turnId = textOf(turn.id, 'turn id');
-            let timer;
-            const cancelTimer = new Promise((resolve) => {
-                if (request.signal.aborted) {
-                    timer = setTimeout(() => { resolve({ kind: 'cancelled' }); }, this.spec.cancelGraceMs);
-                    return;
-                }
-                request.signal.addEventListener('abort', () => {
-                    timer = setTimeout(() => { resolve({ kind: 'cancelled' }); }, this.spec.cancelGraceMs);
-                }, { once: true });
-            });
-            return await Promise.race([
-                done.promise,
-                this.closed.then(() => this.closedOutcome(request)),
-                cancelTimer,
-            ]).finally(() => { if (timer !== undefined)
-                clearTimeout(timer); });
+            // The thread accepted the input only now; a rejected start leaves it undelivered for the next turn.
+            request.delivered();
+            if (request.signal.aborted)
+                interrupt();
+            for (const { method, params } of active.early)
+                this.onNotification(method, params);
+            active.early.length = 0;
+            const outcome = await Promise.race([done.promise, timedOut.promise]);
+            if (outcome !== undefined)
+                return outcome;
+            await this.close();
+            return { kind: 'cancelled' };
         }
         catch (error) {
             if (request.signal.aborted)
@@ -222,7 +268,30 @@ class CodexSession {
         }
         finally {
             this.active = undefined;
+            if (timer !== undefined)
+                clearTimeout(timer);
             request.signal.removeEventListener('abort', onAbort);
+            for (const path of staged) {
+                await rm(path, { force: true }).catch((error) => {
+                    this.spec.warn(`${this.spec.displayName} could not remove a staged image`, error);
+                });
+            }
+        }
+    }
+    /**
+     * Write one image the attachment store addresses by bytes to a readable path for the turn.
+     * @param image - image whose bytes are written.
+     * @returns the path, or undefined when the write failed.
+     */
+    async stage(image) {
+        const path = join(tmpdir(), `dsh-harness-codex-${randomUUID()}${imageExtension(image.mediaType)}`);
+        try {
+            await writeFile(path, image.data, { mode: 0o600, flag: 'wx' });
+            return path;
+        }
+        catch (error) {
+            this.spec.warn(`${this.spec.displayName} could not write a staged image`, error);
+            return undefined;
         }
     }
     /**
@@ -259,10 +328,11 @@ class CodexSession {
         if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
             const turn = this.active;
             const command = typeof params.command === 'string' ? params.command : method;
-            const decision = turn === undefined
-                ? 'deny'
-                : await turn.request.decide({ toolName: method, title: command });
-            return { decision: decision === 'allow' ? 'accept' : 'decline' };
+            if (turn === undefined || turn.request.signal.aborted || params.threadId !== this.threadId
+                || (turn.turnId !== undefined && params.turnId !== turn.turnId))
+                return { decision: 'decline' };
+            const decision = await turn.request.decide({ toolName: method, title: command });
+            return { decision: decision === 'allow' && turn === this.active && !turn.request.signal.aborted ? 'accept' : 'decline' };
         }
         if (method === 'item/permissions/requestApproval')
             return { permissions: {}, scope: 'turn' };
@@ -276,12 +346,19 @@ class CodexSession {
         const turn = this.active;
         if (turn === undefined || params.threadId !== this.threadId)
             return;
-        if (turn.turnId !== undefined && params.turnId !== undefined && params.turnId !== turn.turnId)
+        if (turn.turnId === undefined) {
+            // A single transport read may contain notifications and the turn/start reply in any order.
+            if (method === 'item/agentMessage/delta' || method === 'item/completed' || method === 'turn/completed') {
+                turn.early.push({ method, params });
+            }
+            return;
+        }
+        if (params.turnId !== undefined && params.turnId !== turn.turnId)
             return;
         if (method === 'item/agentMessage/delta') {
             const text = typeof params.delta === 'string' ? params.delta : undefined;
             if (text !== undefined && text.length > 0) {
-                turn.sawText = true;
+                turn.streamedItems.add(typeof params.itemId === 'string' ? params.itemId : '');
                 turn.request.emit({ kind: 'text', text });
             }
             return;
@@ -294,6 +371,8 @@ class CodexSession {
         if (method !== 'turn/completed')
             return;
         const completed = objectOf(params.turn, 'turn');
+        if (completed.id !== undefined && completed.id !== turn.turnId)
+            return;
         const status = completed.status;
         if (turn.request.signal.aborted || status === 'interrupted') {
             turn.done.resolve({ kind: 'cancelled' });
@@ -316,7 +395,8 @@ class CodexSession {
     }
     onItem(turn, item) {
         if (item.type === 'agentMessage') {
-            if (item.phase === 'commentary' || turn.sawText)
+            const id = typeof item.id === 'string' ? item.id : '';
+            if (turn.streamedItems.delete(id) || turn.streamedItems.delete('') || item.phase === 'commentary')
                 return;
             if (typeof item.text === 'string' && item.text.length > 0) {
                 turn.request.emit({ kind: 'text', text: item.text });

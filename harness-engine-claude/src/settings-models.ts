@@ -4,10 +4,35 @@
  * @module
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 
 /** Context window used when `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is absent or not a positive integer. */
 export const CLAUDE_SETTINGS_CONTEXT_FALLBACK = 1_000_000
+
+/** Most parsed settings documents kept; one process reads a handful of paths. */
+const MAX_CACHED_DOCUMENTS = 8
+
+/** One parsed settings document and the file state it was read from. */
+interface CachedDocument {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly value: unknown
+}
+
+/**
+ * Parsed settings documents by absolute path. The catalog is read on every model query
+ * (selection, roster, resolution), so the file is parsed once per change instead of once per read.
+ */
+const documents = new Map<string, CachedDocument>()
+
+/**
+ * Forget the parsed document of one settings file, or of every file.
+ * @param file - absolute path whose cached document is dropped; omission drops all.
+ */
+export function invalidateClaudeSettings(file?: string): void {
+  if (file === undefined) documents.clear()
+  else documents.delete(file)
+}
 
 /** Effort defaults written by CC Switch into `settings.json`. */
 export interface ClaudeSettingsEffort {
@@ -120,10 +145,20 @@ export function readClaudeSettingsEffort(file: string): ClaudeSettingsEffort {
 
 function readSettingsDocument(file: string): unknown {
   try {
-    return JSON.parse(readFileSync(file, 'utf8'))
+    const stats = statSync(file)
+    const cached = documents.get(file)
+    if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value
+    const value: unknown = JSON.parse(readFileSync(file, 'utf8'))
+    if (documents.size >= MAX_CACHED_DOCUMENTS) {
+      const oldest = documents.keys().next()
+      if (oldest.done !== true) documents.delete(oldest.value)
+    }
+    documents.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value })
+    return value
   } catch (error: unknown) {
     // A missing file, a partial write, or invalid JSON keeps the configured models.
     void error
+    documents.delete(file)
     return undefined
   }
 }

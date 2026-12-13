@@ -3,6 +3,7 @@
  * Session's external engine conversation, plus the per-Session conversation pool behind it.
  * @module
  */
+import { createHash } from 'node:crypto';
 import { brandString } from '@deepseek-ai/dsh-brand';
 import { resolveCredentialValue } from "./host.js";
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
@@ -153,6 +154,22 @@ class TurnWriter {
         this.push({ type: 'block-end', index: this.index, block: { type: open.type, text: open.text } });
     }
 }
+/** Modalities a route's model advertises; an undeclared model accepts text only. */
+function modalitiesOf(model) {
+    return model.inputModalities ?? ['text'];
+}
+/** Text an engine receives in place of an image it cannot take. */
+function imagePlaceholder(ref) {
+    const digest = String(ref.attachmentId).slice('sha256:'.length, 'sha256:'.length + 8);
+    return `[image omitted because this engine accepts text only; attachment sha256:${digest}]`;
+}
+/** Text an engine receives in place of an image the Session already offloaded. */
+function offloadedPlaceholder(ref, path) {
+    const identity = `image omitted to fit request image limits; ${ref.name === undefined ? String(ref.attachmentId) : `${JSON.stringify(ref.name)} (${ref.attachmentId})`}.`;
+    return path === undefined
+        ? `[${identity} No local image path is available; ask the user to attach it again if needed.]`
+        : `[${identity} Read-only copy at ${JSON.stringify(path)}.]`;
+}
 /** One registered engine's provider routes, conversation pool, and turn execution. */
 export class EngineRoute {
     ctx;
@@ -161,6 +178,8 @@ export class EngineRoute {
     /** The adapter registered on `ctx.llm` for every route of the engine. */
     adapter;
     entries = new Map();
+    pending = new Map();
+    active = new Map();
     closing = false;
     /**
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
@@ -180,7 +199,7 @@ export class EngineRoute {
      * @throws LlmError `NO_ADAPTER` when the engine does not serve the route.
      */
     route(provider) {
-        const route = this.engine.routes[provider];
+        const route = Object.hasOwn(this.engine.routes, provider) ? this.engine.routes[provider] : undefined;
         if (route === undefined)
             throw new LlmError(`${this.engine.displayName} serves no route "${provider}"`, 'NO_ADAPTER');
         return route;
@@ -200,45 +219,95 @@ export class EngineRoute {
         if (agent === undefined) {
             throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${name} answers the conversation steps of a live Session only.`);
         }
+        const queue = new ChunkQueue();
+        const controller = new AbortController();
+        const signal = options.signal === undefined
+            ? controller.signal
+            : AbortSignal.any([options.signal, controller.signal]);
+        // One process can serve only one turn at a time. Read its delivery cursor after the preceding turn settles.
+        const prior = this.pending.get(agent.id) ?? Promise.resolve();
+        const work = prior.then(async () => {
+            signal.throwIfAborted();
+            if (this.closing || this.ctx.agents.get(agent.id) !== agent) {
+                throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${name} is no longer available for this session.`);
+            }
+            this.active.set(agent, controller);
+            try {
+                await this.runTurn(agent, options, queue, signal);
+            }
+            finally {
+                this.active.delete(agent);
+            }
+        }).then(() => queue.close(), (error) => queue.fail(error));
+        this.pending.set(agent.id, work);
+        void work.then(() => {
+            if (this.pending.get(agent.id) === work)
+                this.pending.delete(agent.id);
+        });
+        // A queued request can be cancelled without interrupting the preceding turn.
+        const onAbort = () => {
+            if (this.active.get(agent) !== controller)
+                queue.fail(signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted)
+            onAbort();
+        try {
+            yield* queue.drain();
+        }
+        finally {
+            signal.removeEventListener('abort', onAbort);
+            queue.close();
+            if (this.active.get(agent) === controller || this.pending.get(agent.id) === work)
+                controller.abort();
+        }
+    }
+    async runTurn(agent, options, queue, signal) {
+        const name = this.engine.displayName;
         const binding = this.records.bindingOf(agent.session);
-        if (binding !== null && binding.engine !== this.engine.id) {
+        if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider
+            || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort))) {
             throw stepFailure('HARNESS_MODEL_LOCKED', `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
         }
         const previous = this.records.conversationOf(agent.session, this.engine.id);
         if (previous?.inherited === true) {
             throw stepFailure('HARNESS_ENGINE_FORK_UNSUPPORTED', `A forked session cannot continue the ${name} conversation of its source; start a new session.`);
         }
-        const input = this.newInput(options.messages, previous?.deliveredThrough ?? null);
+        const input = await this.newInput(options.messages, previous?.deliveredThrough ?? null, options, signal);
         if (input === undefined) {
             throw stepFailure('HARNESS_ENGINE_NO_INPUT', `${name} already received every message of this session; send a new message to continue.`);
         }
-        const signal = options.signal ?? new AbortController().signal;
-        const conversation = await this.conversationFor(agent, options, previous, signal);
-        const queue = new ChunkQueue();
-        const writer = new TurnWriter((chunk) => { queue.push(chunk); });
-        const turn = conversation.turn({
-            text: input.text,
-            ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
-            signal,
-            delivered: () => {
-                const externalSessionId = conversation.externalSessionId;
-                this.rememberConversation(agent, externalSessionId, this.directoryOf(agent));
-                if (externalSessionId.length === 0)
-                    return;
-                this.records.recordDelivered(agent.session, {
-                    engine: this.engine.id,
-                    externalSessionId,
-                    throughMessageId: input.throughMessageId,
-                });
-            },
-            emit: (event) => { writer.write(event); },
-            decide: request => this.decide(agent, request, signal),
-        });
-        void turn.then((outcome) => {
+        signal.throwIfAborted();
+        const entry = await this.conversationFor(agent, options, previous, signal);
+        try {
+            signal.throwIfAborted();
+            const conversation = entry.conversation;
+            const writer = new TurnWriter((chunk) => { queue.push(chunk); });
+            const outcome = await conversation.turn({
+                content: input.content,
+                text: input.content.filter(part => typeof part === 'string'),
+                images: input.content.filter(part => typeof part !== 'string'),
+                ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
+                signal,
+                delivered: () => {
+                    const externalSessionId = conversation.externalSessionId;
+                    this.rememberConversation(agent, externalSessionId, entry.cwd);
+                    if (externalSessionId.length === 0)
+                        return;
+                    this.records.recordDelivered(agent.session, {
+                        engine: this.engine.id,
+                        externalSessionId,
+                        throughMessageId: input.throughMessageId,
+                    });
+                },
+                emit: (event) => { writer.write(event); },
+                decide: request => this.decide(agent, request, signal),
+            });
             writer.finish(outcome, name);
-            queue.close();
-        }, (error) => { queue.fail(error); }).finally(() => { this.scheduleIdle(agent); });
-        yield* queue.drain();
+        }
+        finally {
+            this.scheduleIdle(agent);
+        }
     }
     /**
      * Close the conversation of one Session, when this engine holds one.
@@ -246,6 +315,7 @@ export class EngineRoute {
      * @returns after the conversation process is released.
      */
     async release(agent) {
+        this.active.get(agent)?.abort();
         const entry = this.entries.get(agent.id);
         if (entry === undefined || entry.agent !== agent)
             return;
@@ -257,7 +327,9 @@ export class EngineRoute {
      */
     async close() {
         this.closing = true;
-        await Promise.all([...this.entries.values()].map(async (entry) => this.drop(entry)));
+        for (const controller of this.active.values())
+            controller.abort();
+        await Promise.all([...this.pending.values(), ...[...this.entries.values()].map(entry => this.drop(entry))]);
     }
     async drop(entry) {
         if (this.entries.get(entry.agent.id) === entry)
@@ -288,13 +360,14 @@ export class EngineRoute {
             if (existing.idle !== undefined)
                 clearTimeout(existing.idle);
             existing.idle = undefined;
-            return existing.conversation;
+            return existing;
         }
         if (existing !== undefined)
             await this.drop(existing);
         const route = this.route(options.provider);
         const cwd = previous?.cwd ?? this.directoryOf(agent);
         const env = await this.environment(route);
+        signal.throwIfAborted();
         const conversation = await this.engine.open({
             agent,
             provider: options.provider,
@@ -305,12 +378,18 @@ export class EngineRoute {
             ...previous === undefined ? {} : { resume: { externalSessionId: previous.externalSessionId } },
             signal,
         });
-        if (this.closing || this.ctx.agents.get(agent.id) !== agent) {
-            await conversation.close();
-            throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `The session left before ${this.engine.displayName} finished starting.`);
+        try {
+            signal.throwIfAborted();
+            if (this.closing || this.ctx.agents.get(agent.id) !== agent) {
+                throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `The session left before ${this.engine.displayName} finished starting.`);
+            }
+            this.rememberConversation(agent, conversation.externalSessionId, cwd);
         }
-        this.rememberConversation(agent, conversation.externalSessionId, cwd);
-        const entry = { agent, conversation, idle: undefined };
+        catch (error) {
+            await conversation.close();
+            throw error;
+        }
+        const entry = { agent, conversation, cwd, idle: undefined };
         this.entries.set(agent.id, entry);
         void conversation.closed.then(() => {
             if (this.entries.get(agent.id) !== entry)
@@ -319,7 +398,7 @@ export class EngineRoute {
             if (entry.idle !== undefined)
                 clearTimeout(entry.idle);
         });
-        return conversation;
+        return entry;
     }
     /** Record an engine conversation id once the process has reported one. */
     rememberConversation(agent, externalSessionId, cwd) {
@@ -352,11 +431,11 @@ export class EngineRoute {
         }
         return env;
     }
-    newInput(messages, deliveredThrough) {
+    async newInput(messages, deliveredThrough, options, signal) {
         let start = deliveredThrough === null ? -1 : messages.findIndex(message => message.id === deliveredThrough);
         if (start === -1)
             start = messages.findLastIndex(message => message.role === 'assistant');
-        const text = [];
+        const content = [];
         let through;
         for (const message of messages.slice(start + 1)) {
             if (message.role !== 'user' || message.source === undefined)
@@ -364,16 +443,24 @@ export class EngineRoute {
             // Context the harness adds for its own loop (runtime snapshots, notices, catalogs) is not engine input.
             if ('form' in message.source && message.source.form !== undefined)
                 continue;
-            const parts = this.textOf(message.content);
-            if (parts.length === 0)
+            const before = content.length;
+            await this.collect(message.content, options, signal, content);
+            if (content.length === before)
                 continue;
-            text.push(...parts);
             through = message.id;
         }
-        return through === undefined ? undefined : { text, throughMessageId: through };
+        return through === undefined ? undefined : { content, throughMessageId: through };
     }
-    textOf(content) {
-        const parts = [];
+    /**
+     * Append one Session message's content to the turn input. An image the route's model does not
+     * accept, and an image the Session already offloaded, become text the engine can still read.
+     * @param content - blocks of one user message.
+     * @param options - the request, naming the route and model the turn runs on.
+     * @param signal - cancellation of the image reads.
+     * @param parts - text and images in message order.
+     */
+    async collect(content, options, signal, parts) {
+        const acceptsImages = this.acceptsImages(options);
         for (const block of content) {
             switch (block.type) {
                 case 'text':
@@ -383,12 +470,68 @@ export class EngineRoute {
                 case 'file':
                     parts.push(this.ctx.llm.fileRequestText(block.attachment));
                     break;
-                // Images and any block a later producer adds have no engine representation here.
+                case 'image':
+                    if (block.offloaded === true) {
+                        parts.push(offloadedPlaceholder(block.attachment, this.imageHostPath(block.attachment)));
+                        break;
+                    }
+                    if (!acceptsImages) {
+                        parts.push(imagePlaceholder(block.attachment));
+                        break;
+                    }
+                    parts.push(await this.imageOf(block.attachment, options, signal));
+                    break;
                 default:
-                    throw stepFailure('HARNESS_ENGINE_UNSUPPORTED_CONTENT', `${this.engine.displayName} accepts text and file references only; remove the ${block.type} content and send again.`);
+                    throw stepFailure('HARNESS_ENGINE_UNSUPPORTED_CONTENT', `${this.engine.displayName} accepts text, file references, and images only; remove the ${block.type} content and send again.`);
             }
         }
-        return parts;
+    }
+    /** Whether the route's model declares image input. */
+    acceptsImages(options) {
+        const entry = this.route(options.provider).models.find(model => model.id === options.model);
+        return entry !== undefined && modalitiesOf(entry).includes('image');
+    }
+    /** Absolute host path of one stored image, when the attachment backend is host-file-backed. */
+    imageHostPath(ref) {
+        const attachments = this.ctx.get('attachments');
+        if (attachments === undefined || typeof attachments.imageHostPath !== 'function')
+            return undefined;
+        try {
+            const path = attachments.imageHostPath(ref);
+            return typeof path === 'string' && path.length > 0 ? path : undefined;
+        }
+        catch (error) {
+            this.ctx.logger.warn(`harness ${this.engine.id}: image path lookup failed: %o`, error);
+            return undefined;
+        }
+    }
+    /**
+     * Read one image from the host's attachment store in the request version the route asks for.
+     * @param ref - durable normalized attachment reference.
+     * @param options - the request, naming the route and model the turn runs on.
+     * @param signal - cancellation of the read.
+     * @returns the bytes and metadata the engine turn carries.
+     */
+    async imageOf(ref, options, signal) {
+        const attachments = this.ctx.get('attachments');
+        if (attachments === undefined || typeof attachments.readImageRequest !== 'function') {
+            throw stepFailure('HARNESS_ENGINE_UNSUPPORTED_CONTENT', `${this.engine.displayName} cannot read image attachments: this host mounts no attachment service.`);
+        }
+        const target = this.ctx.llm.imageRequestTarget(options.provider, options.model, ref);
+        const request = await attachments.readImageRequest(ref, target, signal);
+        // A resized or re-encoded variant must not be replaced by the original file.
+        const stored = this.imageHostPath(ref);
+        const path = stored !== undefined && `sha256:${createHash('sha256').update(request.data).digest('hex')}` === ref.attachmentId
+            ? stored
+            : undefined;
+        return {
+            mediaType: request.mediaType,
+            data: request.data,
+            width: request.width,
+            height: request.height,
+            ...ref.name === undefined ? {} : { name: ref.name },
+            ...path === undefined ? {} : { path },
+        };
     }
     async decide(agent, request, signal) {
         const preset = this.ctx.get('permissionPresets')?.current(agent.session);
@@ -442,7 +585,7 @@ class EngineRouteAdapter extends LlmAdapter {
     }
     listModels(provider) {
         return Promise.resolve(this.owner.route(provider).models.map((model) => ({
-            provider, id: model.id, name: model.name, inputModalities: ['text'],
+            provider, id: model.id, name: model.name, inputModalities: [...modalitiesOf(model)],
         })));
     }
     resolveModel(provider, model) {
@@ -455,7 +598,7 @@ class EngineRouteAdapter extends LlmAdapter {
             provider,
             id: entry.id,
             name: entry.name,
-            inputModalities: ['text'],
+            inputModalities: [...modalitiesOf(entry)],
             ...entry.contextWindow === undefined ? {} : { context: { contextWindow: entry.contextWindow } },
             ...efforts.length === 0 ? {} : {
                 reasoning: {

@@ -26,6 +26,8 @@ import {
   engineSessionsProjection,
   type BindingState,
   type EngineSessionsState,
+  type HarnessEngineChoice,
+  type HarnessEngineRoster,
 } from './records.ts'
 import type { HarnessBinding, HarnessEngine } from './types.ts'
 
@@ -159,7 +161,10 @@ export class HarnessService extends Service {
     this.assertRegistrable(engine)
     const records: EngineRecords = {
       bindingOf: session => this.bindingOf(session),
-      conversationOf: (session, id) => this.conversationHandle.stateOf(session).engines[id],
+      conversationOf: (session, id) => {
+        const entries = this.conversationHandle.stateOf(session).engines
+        return Object.hasOwn(entries, id) ? entries[id] : undefined
+      },
       recordConversation: (session, record) => { appendHostRecord(session, ENGINE_SESSION_RECORD, record) },
       recordDelivered: (session, record) => { appendHostRecord(session, DELIVERED_RECORD, record) },
     }
@@ -210,14 +215,22 @@ export class HarnessService extends Service {
         if (model.defaultEffort !== undefined && !(model.efforts ?? []).includes(model.defaultEffort)) {
           invalid(`model "${model.id}" names default effort "${model.defaultEffort}" outside its efforts`)
         }
+        for (const modality of model.inputModalities ?? []) {
+          if (modality !== 'text' && modality !== 'image') {
+            invalid(`model "${model.id}" declares unknown input modality "${modality}"`)
+          }
+        }
       }
     }
-    const defaults = engine.routes[engine.defaultModel.provider]
-    if (defaults?.models.some(model => model.id === engine.defaultModel.model) !== true) {
-      invalid(`default model ${engine.defaultModel.provider}/${engine.defaultModel.model} is not listed by the engine`)
+    const { provider, model } = engine.defaultModel
+    if (!Object.hasOwn(engine.routes, provider) || !engine.routes[provider]?.models.some(entry => entry.id === model)) {
+      invalid(`default model ${provider}/${model} is not listed by the engine`)
     }
-    if (engine.auxiliaryRoute !== undefined && Object.hasOwn(engine.routes, engine.auxiliaryRoute.provider)) {
-      invalid('the auxiliary route must be another engine\'s or a native route')
+    // A newly registered route may close a cycle through an existing engine.
+    let auxiliary = engine.auxiliaryRoute
+    while (auxiliary !== undefined) {
+      if (Object.hasOwn(engine.routes, auxiliary.provider)) invalid('the auxiliary route must not lead back to this engine')
+      auxiliary = this.engineForProvider(auxiliary.provider)?.auxiliaryRoute
     }
     for (const [label, value] of [['idleTimeoutMs', engine.idleTimeoutMs], ['approvalTimeoutMs', engine.approvalTimeoutMs]] as const) {
       if (value !== undefined && (!Number.isFinite(value) || value <= 0 || value > MAX_TIMER_DELAY_MS)) {
@@ -230,9 +243,9 @@ export class HarnessService extends Service {
    * Engines the composer button offers. The native row has an empty provider when no native default is configured;
    * the button then picks a catalog model that belongs to no engine.
    */
-  private roster(): { engines: Array<{ id: string; name: string; provider: string; model: string; reasoningEffort?: string }> } {
+  private roster(): HarnessEngineRoster {
     const native = this.config.nativeDefault
-    const engines = [{
+    const engines: HarnessEngineChoice[] = [{
       id: NATIVE_ENGINE_ID,
       name: NATIVE_ENGINE_NAME,
       provider: native?.provider ?? '',
@@ -240,12 +253,14 @@ export class HarnessService extends Service {
       ...native?.reasoningEffort === undefined ? {} : { reasoningEffort: native.reasoningEffort },
     }]
     for (const { engine } of this.engines.values()) {
-      const listed = engine.routes[engine.defaultModel.provider]?.models.find(model => model.id === engine.defaultModel.model)
+      const { provider, model } = engine.defaultModel
+      const listed = engine.routes[provider]?.models.find(entry => entry.id === model)
       engines.push({
         id: engine.id,
         name: engine.displayName,
-        provider: engine.defaultModel.provider,
-        model: engine.defaultModel.model,
+        provider,
+        providers: Object.keys(engine.routes),
+        model,
         ...listed?.defaultEffort === undefined ? {} : { reasoningEffort: listed.defaultEffort },
       })
     }

@@ -14,8 +14,11 @@ export const ENGINE_PANE_KEY = 'harness-engine';
  * @returns the active engine, or undefined when the roster has no native row and no provider match.
  */
 export function activeEngine(engines, provider) {
-    const external = engines.filter(engine => engine.id !== NATIVE_ENGINE_ID && engine.provider !== '');
-    return external.find(engine => engine.provider === provider) ?? engines.find(engine => engine.id === NATIVE_ENGINE_ID);
+    const external = engines.find(engine => engine.id !== NATIVE_ENGINE_ID && provider !== undefined && providersOf(engine).includes(provider));
+    return external ?? engines.find(engine => engine.id === NATIVE_ENGINE_ID);
+}
+function providersOf(engine) {
+    return engine.providers ?? (engine.provider === '' ? [] : [engine.provider]);
 }
 /**
  * Provider ids the model menu lists for the active engine.
@@ -33,10 +36,10 @@ export function visibleProviderIds(engines, provider, groups) {
     if (active === undefined)
         return null;
     if (active.id === NATIVE_ENGINE_ID || active.provider === '') {
-        const owned = new Set(external.map(entry => entry.provider));
+        const owned = new Set(external.flatMap(providersOf));
         return groups.filter(group => !owned.has(group.id)).map(group => group.id);
     }
-    return [active.provider];
+    return providersOf(active);
 }
 /**
  * Parse a `harnessEngines` snapshot into engine rows.
@@ -56,6 +59,7 @@ export function engineChoices(value) {
         const id = Reflect.get(entry, 'id');
         const name = Reflect.get(entry, 'name');
         const provider = Reflect.get(entry, 'provider');
+        const providers = Reflect.get(entry, 'providers');
         const model = Reflect.get(entry, 'model');
         const reasoningEffort = Reflect.get(entry, 'reasoningEffort');
         if (typeof id !== 'string' || typeof name !== 'string' || typeof provider !== 'string' || typeof model !== 'string') {
@@ -63,10 +67,14 @@ export function engineChoices(value) {
         }
         if (reasoningEffort !== undefined && typeof reasoningEffort !== 'string')
             return undefined;
+        if (providers !== undefined && (!Array.isArray(providers) || !providers.every(item => typeof item === 'string' && item.length > 0)
+            || !providers.includes(provider)))
+            return undefined;
         rows.push({
             id,
             name,
             provider,
+            ...providers === undefined ? {} : { providers },
             model,
             ...typeof reasoningEffort === 'string' ? { reasoningEffort } : {},
         });
@@ -82,9 +90,9 @@ export function engineChoices(value) {
  * @returns whether the selection stays when that engine is chosen.
  */
 function modelOnEngine(engine, current, groups) {
-    if (current === null || engine.provider === '' || current.provider !== engine.provider)
+    if (current === null || !providersOf(engine).includes(current.provider))
         return false;
-    const group = groups.find(entry => entry.id === engine.provider);
+    const group = groups.find(entry => entry.id === current.provider);
     return group === undefined || group.models.some(model => model.id === current.model);
 }
 /**
@@ -112,7 +120,7 @@ export function pickEngine(engine, engines, current, groups) {
             },
         };
     }
-    const owned = new Set(engines.filter(entry => entry.id !== NATIVE_ENGINE_ID && entry.provider !== '').map(entry => entry.provider));
+    const owned = new Set(engines.filter(entry => entry.id !== NATIVE_ENGINE_ID).flatMap(providersOf));
     if (current !== null && !owned.has(current.provider))
         return { action: 'close' };
     const group = groups.find(entry => !owned.has(entry.id) && entry.models.length > 0);

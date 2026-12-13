@@ -30,6 +30,8 @@ export interface HarnessEngineChoice {
   readonly name: string
   /** Empty for the native engine when no native default model is configured. */
   readonly provider: string
+  /** All routes owned by an external engine, including its default provider. */
+  readonly providers?: readonly string[]
   readonly model: string
   readonly reasoningEffort?: string
 }
@@ -193,6 +195,7 @@ const engineChoiceSchema: z.ZodType<HarnessEngineChoice> = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   provider: z.string(),
+  providers: z.array(z.string().min(1)).exactOptional(),
   model: z.string(),
   reasoningEffort: z.string().min(1).exactOptional(),
 }).strict()

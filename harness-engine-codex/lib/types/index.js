@@ -5,10 +5,10 @@
  * @module dsh-harness-engine-codex
  */
 import { watch } from 'node:fs';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
-import { readCodexCatalogModel, readCodexConfigFile } from "./config-model.js";
+import { invalidateCodexConfig, readCodexCatalogModel, readCodexConfigFile } from "./config-model.js";
 import { openCodexConversation } from "./conversation.js";
 export const name = 'harness-engine-codex';
 export const inject = ['harness', 'subprocess'];
@@ -21,6 +21,7 @@ const Model = z.object({
     contextWindow: z.natural().min(1).description('Combined request and response context in tokens.'),
     efforts: z.array(z.string().min(1)).default([]).description('Selectable reasoning efforts passed as turn effort.'),
     defaultEffort: z.string().min(1).description('Effort used when a session selects none.'),
+    inputModalities: z.array(z.union(['text', 'image'])).default(['text']).description('Input modalities the model accepts.'),
 });
 const Route = z.object({
     displayName: z.string().min(1).required().description('Provider group name in model selectors.'),
@@ -58,6 +59,7 @@ function listedModels(models) {
         ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
         ...model.efforts === undefined || model.efforts.length === 0 ? {} : { efforts: model.efforts },
         ...model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort },
+        inputModalities: model.inputModalities ?? ['text'],
     }));
 }
 function policyModel(models) {
@@ -78,7 +80,7 @@ function fromConfig(found, fallback) {
     const known = fallback.find(model => model.id === found.id);
     const policy = policyModel(fallback);
     const catalog = found.catalogFile === undefined ? undefined : readCodexCatalogModel(found.catalogFile, found.id);
-    const efforts = [...(catalog?.efforts ?? known?.efforts ?? policy?.efforts ?? [])];
+    const efforts = [...(catalog?.efforts.length ? catalog.efforts : known?.efforts ?? policy?.efforts ?? [])];
     const defaultEffort = included(efforts, found.effort)
         ?? included(efforts, catalog?.defaultEffort)
         ?? included(efforts, known?.defaultEffort ?? policy?.defaultEffort);
@@ -90,6 +92,7 @@ function fromConfig(found, fallback) {
             ...contextWindow === undefined ? {} : { contextWindow },
             ...efforts.length === 0 ? {} : { efforts },
             ...defaultEffort === undefined ? {} : { defaultEffort },
+            inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ['text'],
         }];
 }
 function harnessRoutes(routes, read) {
@@ -167,48 +170,69 @@ export function apply(ctx, config) {
 }
 /** Reload the composer catalog when CC Switch rewrites the shared Codex config. */
 function watchConfig(ctx, engine, file, routes) {
-    const base = basename(file);
     let previous = catalogKey(routes);
     let timer;
-    let watcher;
-    const relevant = (filename) => {
-        if (filename == null)
-            return true;
-        const name = basename(filename.toString());
-        if (name === base)
-            return true;
-        const catalog = readCodexConfigFile(file)?.catalogFile;
-        return catalog !== undefined && basename(catalog) === name && dirname(catalog) === dirname(file);
-    };
-    try {
-        watcher = watch(dirname(file), { persistent: false }, (_event, filename) => {
-            if (!relevant(filename))
+    const watchers = new Map();
+    let catalog = readCodexConfigFile(file)?.catalogFile;
+    function changed(dir, filename) {
+        const path = filename === null ? undefined : join(dir, filename.toString());
+        if (path !== undefined && path !== file && path !== catalog)
+            return;
+        if (timer !== undefined)
+            clearTimeout(timer);
+        timer = setTimeout(() => {
+            timer = undefined;
+            invalidateCodexConfig(file);
+            catalog = readCodexConfigFile(file)?.catalogFile;
+            if (catalog !== undefined)
+                invalidateCodexConfig(catalog);
+            updateWatchers();
+            const next = catalogKey(routes);
+            if (next === previous)
                 return;
-            if (timer !== undefined)
-                clearTimeout(timer);
-            timer = setTimeout(() => {
-                timer = undefined;
-                const next = catalogKey(routes);
-                if (next === previous)
-                    return;
-                previous = next;
-                for (const provider of Object.keys(routes))
-                    ctx.emit('llm/models-updated', provider);
-            }, 200);
-        });
+            previous = next;
+            for (const provider of Object.keys(routes))
+                ctx.emit('llm/models-updated', provider);
+        }, 200);
     }
-    catch (error) {
-        const detail = error instanceof Error ? error.message : 'watch failed';
-        ctx.logger.warn(`harness-engine-codex "${engine}": not watching ${file}: ${detail}`);
-        return;
+    function updateWatchers() {
+        const dirs = new Set([dirname(file)]);
+        if (catalog !== undefined)
+            dirs.add(dirname(catalog));
+        for (const [dir, watcher] of watchers) {
+            if (dirs.has(dir))
+                continue;
+            watcher.close();
+            watchers.delete(dir);
+        }
+        for (const dir of dirs) {
+            if (watchers.has(dir))
+                continue;
+            try {
+                const watcher = watch(dir, { persistent: false }, (_event, filename) => changed(dir, filename));
+                watchers.set(dir, watcher);
+                watcher.on('error', (error) => {
+                    ctx.logger.warn(`harness-engine-codex "${engine}": stopped watching ${dir}: %o`, error);
+                    if (watchers.get(dir) === watcher)
+                        watchers.delete(dir);
+                    watcher.close();
+                });
+            }
+            catch (error) {
+                ctx.logger.warn(`harness-engine-codex "${engine}": not watching ${dir}: %o`, error);
+            }
+        }
     }
+    updateWatchers();
     ctx.effect(() => () => {
         if (timer !== undefined)
             clearTimeout(timer);
-        watcher.close();
+        for (const watcher of watchers.values())
+            watcher.close();
+        watchers.clear();
     }, `harness-engine-codex "${engine}": config watch`);
 }
 function catalogKey(routes) {
-    return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}`).join('\n')}`).join('\n');
+    return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n')}`).join('\n');
 }
 //# sourceMappingURL=index.js.map

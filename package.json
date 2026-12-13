@@ -3,6 +3,8 @@
   "private": true,
   "description": "按会话绑定的 DSH 引擎插件：harness 与 harness-engine-{acp,claude,codex}",
   "scripts": {
-    "build": "node scripts/build.mjs"
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "verify:images": "node scripts/verify-image-input.mjs"
   }
 }

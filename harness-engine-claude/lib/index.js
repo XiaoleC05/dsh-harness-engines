@@ -1,4 +1,4 @@
-import { readFileSync, watch } from "node:fs";
+import { readFileSync, statSync, watch } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
@@ -116,7 +116,6 @@ var ClaudeSession = class {
 	initRequestId;
 	protocolSettled = false;
 	pendingDelivered;
-	ready;
 	protocolReady;
 	decoder = new StringDecoder("utf8");
 	buffer = "";
@@ -128,8 +127,6 @@ var ClaudeSession = class {
 		this.spec = spec;
 		this.child = child;
 		this.stdin = stdin;
-		this.ready = Promise.withResolvers();
-		this.ready.promise.catch(() => {});
 		this.protocolReady = Promise.withResolvers();
 		this.protocolReady.promise.catch(() => {});
 		const exited = child.done.then((value) => {
@@ -138,6 +135,9 @@ var ClaudeSession = class {
 			this.spec.warn(`${spec.displayName} process failed`, error);
 		});
 		this.closed = exited.then(() => void 0);
+		stdin.on("error", (error) => {
+			this.fail(error);
+		});
 		stdout.on("data", (chunk) => {
 			this.onData(chunk);
 		});
@@ -145,6 +145,8 @@ var ClaudeSession = class {
 			this.fail(error);
 		});
 		this.closed.then(() => {
+			const turn = this.active;
+			if (turn !== void 0) turn.done.resolve(this.closedOutcome(turn.request));
 			this.fail(new ClaudeEngineError(`${spec.displayName} ended before its session was ready.`, "HARNESS_ENGINE_START_FAILED"));
 		}, () => {});
 	}
@@ -158,10 +160,7 @@ var ClaudeSession = class {
 	*/
 	async opened(request) {
 		const resumeId = request.resume?.externalSessionId;
-		if (resumeId !== void 0 && this.sessionId === void 0) {
-			this.sessionId = resumeId;
-			this.ready.resolve(resumeId);
-		}
+		if (resumeId !== void 0 && this.sessionId === void 0) this.sessionId = resumeId;
 		const requestId = randomUUID();
 		this.initRequestId = requestId;
 		writeLine(this.stdin, {
@@ -206,51 +205,59 @@ var ClaudeSession = class {
 			code: "HARNESS_ENGINE_TURN_FAILED",
 			message: `${this.spec.displayName} is not running.`
 		};
+		if (request.signal.aborted) return { kind: "cancelled" };
 		const done = Promise.withResolvers();
-		this.active = {
-			request,
-			done,
-			sawText: false,
-			sawReasoning: false
-		};
-		const message = {
-			type: "user",
-			message: {
-				role: "user",
-				content: request.text.map((text) => ({
-					type: "text",
-					text
-				}))
+		let timer;
+		const timedOut = Promise.withResolvers();
+		const onAbort = () => {
+			timer = setTimeout(() => timedOut.resolve(), this.spec.cancelGraceMs);
+			try {
+				writeLine(this.stdin, {
+					type: "control_request",
+					request_id: randomUUID(),
+					request: { subtype: "interrupt" }
+				});
+			} catch (error) {
+				this.spec.warn(`${this.spec.displayName} interrupt failed`, error);
+				timedOut.resolve();
 			}
 		};
-		if (this.sessionId !== void 0) message.session_id = this.sessionId;
-		writeLine(this.stdin, message);
-		this.noteDelivered(request);
-		const onAbort = () => {
-			writeLine(this.stdin, {
-				type: "control_request",
-				request_id: randomUUID(),
-				request: { subtype: "interrupt" }
-			});
-		};
-		request.signal.addEventListener("abort", onAbort, { once: true });
-		if (request.signal.aborted) onAbort();
-		let timer;
-		const cancelTimer = new Promise((resolve) => {
-			if (!request.signal.aborted) request.signal.addEventListener("abort", () => {
-				timer = setTimeout(() => {
-					resolve({ kind: "cancelled" });
-				}, this.spec.cancelGraceMs);
-			}, { once: true });
-		});
 		try {
-			return await Promise.race([
-				done.promise,
-				this.closed.then(() => this.closedOutcome(request)),
-				cancelTimer
-			]);
+			this.active = {
+				request,
+				done,
+				sawText: false,
+				streamed: /* @__PURE__ */ new Set()
+			};
+			const message = {
+				type: "user",
+				message: {
+					role: "user",
+					content: (request.content ?? [...request.text, ...request.images]).map((part) => typeof part === "string" ? {
+						type: "text",
+						text: part
+					} : {
+						type: "image",
+						source: {
+							type: "base64",
+							media_type: part.mediaType,
+							data: Buffer.from(part.data).toString("base64")
+						}
+					})
+				}
+			};
+			if (this.sessionId !== void 0) message.session_id = this.sessionId;
+			writeLine(this.stdin, message);
+			this.noteDelivered(request);
+			request.signal.addEventListener("abort", onAbort, { once: true });
+			if (request.signal.aborted) onAbort();
+			const outcome = await Promise.race([done.promise, timedOut.promise]);
+			if (outcome !== void 0) return outcome;
+			await this.close();
+			return { kind: "cancelled" };
 		} finally {
 			this.active = void 0;
+			this.pendingDelivered = void 0;
 			if (timer !== void 0) clearTimeout(timer);
 			request.signal.removeEventListener("abort", onAbort);
 		}
@@ -307,12 +314,9 @@ var ClaudeSession = class {
 		const type = message.type;
 		if (type === "system" && message.subtype === "init") {
 			const id = textOf(message.session_id);
-			if (id !== void 0 && this.sessionId === void 0) {
-				this.sessionId = id;
-				this.ready.resolve(id);
-			}
+			if (id !== void 0 && this.sessionId === void 0) this.sessionId = id;
 			this.markProtocolReady();
-			this.pendingDelivered?.();
+			if (this.sessionId !== void 0) this.pendingDelivered?.();
 			return;
 		}
 		if (type === "control_request") {
@@ -339,12 +343,15 @@ var ClaudeSession = class {
 	}
 	onStream(turn, event) {
 		const record = objectOf(event);
+		if (record?.type === "message_start") turn.streamed.clear();
 		const delta = objectOf(record?.delta);
 		if (record?.type !== "content_block_delta" || delta === void 0) return;
+		const index = typeof record.index === "number" ? record.index : "*";
 		if (delta.type === "text_delta") {
 			const text = textOf(delta.text);
 			if (text === void 0) return;
 			turn.sawText = true;
+			turn.streamed.add(`text:${index}`);
 			turn.request.emit({
 				kind: "text",
 				text
@@ -354,7 +361,7 @@ var ClaudeSession = class {
 		if (delta.type === "thinking_delta") {
 			const text = textOf(delta.thinking) ?? textOf(delta.text);
 			if (text === void 0) return;
-			turn.sawReasoning = true;
+			turn.streamed.add(`reasoning:${index}`);
 			turn.request.emit({
 				kind: "reasoning",
 				text
@@ -364,10 +371,11 @@ var ClaudeSession = class {
 	onAssistant(turn, message) {
 		const content = objectOf(message)?.content;
 		if (!Array.isArray(content)) return;
-		for (const block of content) {
+		for (const [index, block] of content.entries()) {
 			const item = objectOf(block);
 			if (item === void 0) continue;
-			if (item.type === "text" && !turn.sawText) {
+			if (item.type === "text") {
+				if (turn.streamed.has(`text:${index}`) || turn.streamed.delete("text:*")) continue;
 				const text = textOf(item.text);
 				if (text !== void 0) {
 					turn.sawText = true;
@@ -376,7 +384,8 @@ var ClaudeSession = class {
 						text
 					});
 				}
-			} else if ((item.type === "thinking" || item.type === "reasoning") && !turn.sawReasoning) {
+			} else if (item.type === "thinking" || item.type === "reasoning") {
+				if (turn.streamed.has(`reasoning:${index}`) || turn.streamed.delete("reasoning:*")) continue;
 				const text = textOf(item.thinking) ?? textOf(item.text);
 				if (text !== void 0) turn.request.emit({
 					kind: "reasoning",
@@ -394,10 +403,14 @@ var ClaudeSession = class {
 				});
 			}
 		}
+		turn.streamed.clear();
 	}
 	onResult(turn, message) {
 		const id = textOf(message.session_id);
-		if (id !== void 0) this.sessionId = id;
+		if (id !== void 0) {
+			this.sessionId = id;
+			this.pendingDelivered?.();
+		}
 		if (turn.request.signal.aborted) {
 			turn.done.resolve({ kind: "cancelled" });
 			return;
@@ -438,7 +451,7 @@ var ClaudeSession = class {
 				title: textOf(request?.tool_name) ?? "tool"
 			});
 			const input = objectOf(request?.input) ?? {};
-			response = decision === "allow" ? {
+			response = decision === "allow" && turn !== void 0 && turn === this.active && !turn.request.signal.aborted ? {
 				behavior: "allow",
 				updatedInput: input
 			} : {
@@ -484,7 +497,6 @@ var ClaudeSession = class {
 			this.protocolSettled = true;
 			this.protocolReady.reject(error);
 		}
-		if (this.sessionId === void 0) this.ready.reject(error);
 		this.active?.done.resolve({
 			kind: "failed",
 			code: "HARNESS_ENGINE_TURN_FAILED",
@@ -501,6 +513,21 @@ var ClaudeSession = class {
 */
 /** Context window used when `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is absent or not a positive integer. */
 const CLAUDE_SETTINGS_CONTEXT_FALLBACK = 1e6;
+/** Most parsed settings documents kept; one process reads a handful of paths. */
+const MAX_CACHED_DOCUMENTS = 8;
+/**
+* Parsed settings documents by absolute path. The catalog is read on every model query
+* (selection, roster, resolution), so the file is parsed once per change instead of once per read.
+*/
+const documents = /* @__PURE__ */ new Map();
+/**
+* Forget the parsed document of one settings file, or of every file.
+* @param file - absolute path whose cached document is dropped; omission drops all.
+*/
+function invalidateClaudeSettings(file) {
+	if (file === void 0) documents.clear();
+	else documents.delete(file);
+}
 const MODEL_SLOTS = [
 	["ANTHROPIC_MODEL", "ANTHROPIC_MODEL_NAME"],
 	["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"],
@@ -585,8 +612,22 @@ function readClaudeSettingsEffort(file) {
 }
 function readSettingsDocument(file) {
 	try {
-		return JSON.parse(readFileSync(file, "utf8"));
+		const stats = statSync(file);
+		const cached = documents.get(file);
+		if (cached !== void 0 && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value;
+		const value = JSON.parse(readFileSync(file, "utf8"));
+		if (documents.size >= MAX_CACHED_DOCUMENTS) {
+			const oldest = documents.keys().next();
+			if (oldest.done !== true) documents.delete(oldest.value);
+		}
+		documents.set(file, {
+			mtimeMs: stats.mtimeMs,
+			size: stats.size,
+			value
+		});
+		return value;
 	} catch (error) {
+		documents.delete(file);
 		return;
 	}
 }
@@ -636,7 +677,8 @@ const Model = z.object({
 	default: z.boolean().default(false).description("Whether a blank session that switches to this engine records this model."),
 	contextWindow: z.natural().min(1).description("Combined request and response context in tokens."),
 	efforts: z.array(z.string().min(1)).default([]).description("Selectable reasoning efforts passed to --effort."),
-	defaultEffort: z.string().min(1).description("Effort used when a session selects none.")
+	defaultEffort: z.string().min(1).description("Effort used when a session selects none."),
+	inputModalities: z.array(z.union(["text", "image"])).default(["text"]).description("Input modalities the model accepts.")
 });
 const Route = z.object({
 	displayName: z.string().min(1).required().description("Provider group name in model selectors."),
@@ -676,15 +718,19 @@ function listedModels(models) {
 		name: model.name ?? model.id,
 		...model.contextWindow === void 0 ? {} : { contextWindow: model.contextWindow },
 		...model.efforts === void 0 || model.efforts.length === 0 ? {} : { efforts: model.efforts },
-		...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort }
+		...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort },
+		inputModalities: model.inputModalities ?? ["text"]
 	}));
 }
 function policyModel(models) {
 	return models.find((model) => model.default === true) ?? models[0];
 }
 function effortFor(modelId, declared, effort, fallbackDefault) {
-	const preferred = effort.byModel[modelId] ?? effort.effortLevel ?? fallbackDefault;
-	return preferred !== void 0 && declared.includes(preferred) ? preferred : void 0;
+	return [
+		effort.byModel[modelId],
+		effort.effortLevel,
+		fallbackDefault
+	].find((value) => value !== void 0 && declared.includes(value));
 }
 function withPolicy(derived, fallback, effort) {
 	const policy = policyModel(fallback);
@@ -698,7 +744,8 @@ function withPolicy(derived, fallback, effort) {
 			default: model.default,
 			contextWindow: model.contextWindow,
 			...declared.length === 0 ? {} : { efforts: declared },
-			...defaultEffort === void 0 ? {} : { defaultEffort }
+			...defaultEffort === void 0 ? {} : { defaultEffort },
+			inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ["text"]
 		};
 	});
 }
@@ -801,6 +848,7 @@ function watchSettings(ctx, engine, file, routes) {
 			if (timer !== void 0) clearTimeout(timer);
 			timer = setTimeout(() => {
 				timer = void 0;
+				invalidateClaudeSettings(file);
 				const next = catalogKey(routes);
 				if (next === previous) return;
 				previous = next;
@@ -812,6 +860,12 @@ function watchSettings(ctx, engine, file, routes) {
 		ctx.logger.warn(`harness-engine-claude "${engine}": not watching ${file}: ${detail}`);
 		return;
 	}
+	watcher.on("error", (error) => {
+		ctx.logger.warn(`harness-engine-claude "${engine}": stopped watching ${file}: %o`, error);
+		if (timer !== void 0) clearTimeout(timer);
+		timer = void 0;
+		watcher.close();
+	});
 	ctx.effect(() => () => {
 		if (timer !== void 0) clearTimeout(timer);
 		watcher.close();
@@ -831,7 +885,7 @@ function claudeChildEnv(env, settingsFile) {
 	return copy;
 }
 function catalogKey(routes) {
-	return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map((model) => `${model.id}\t${model.name}\t${model.contextWindow ?? ""}\t${model.defaultEffort ?? ""}\t${(model.efforts ?? []).join(",")}`).join("\n")}`).join("\n");
+	return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map((model) => `${model.id}\t${model.name}\t${model.contextWindow ?? ""}\t${model.defaultEffort ?? ""}\t${(model.efforts ?? []).join(",")}\t${(model.inputModalities ?? ["text"]).join(",")}`).join("\n")}`).join("\n");
 }
 //#endregion
 export { Config, apply, inject, name };

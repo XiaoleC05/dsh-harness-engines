@@ -28,6 +28,14 @@ var AcpEngineError = class extends HarnessError {
 const AUTH_REQUIRED_CODE = -32e3;
 /** Longest engine error text carried into a failure message. */
 const MAX_DETAIL_CHARS = 500;
+/** Some agents expose effort as a model variant instead of a separate configuration option. */
+function variantFor(options, modelOption, effortOption, request) {
+	if (request.reasoningEffort === void 0 || options?.some((option) => option.id === effortOption)) return void 0;
+	const selector = options?.find((option) => option.id === modelOption);
+	if (selector?.type !== "select") return void 0;
+	const variant = `${request.model}-${request.reasoningEffort}`;
+	return selector.options.some((item) => "options" in item ? item.options.some((entry) => entry.value === variant) : item.value === variant) ? variant : void 0;
+}
 /** Bounded engine-provided text for a failure message. */
 function detailOf(error) {
 	const message = error instanceof Error ? error.message : String(error);
@@ -159,15 +167,19 @@ async function openAcpConversation(spec, request) {
 	let sessionId;
 	let loading = false;
 	let active;
+	/** Whether the agent advertised image content in `session/prompt`. */
+	let acceptsImages = false;
 	const answer = async (params) => {
 		const turn = active;
 		if (turn === void 0 || params.sessionId !== sessionId) return { outcome: { outcome: "cancelled" } };
 		const call = params.toolCall;
-		const preferred = await turn.request.decide({
+		const decision = await turn.request.decide({
 			toolName: call.name ?? call.kind ?? "tool",
 			title: call.title ?? call.toolCallId
-		}) === "allow" ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
-		const option = params.options.find((candidate) => candidate.kind === preferred[0]) ?? params.options.find((candidate) => candidate.kind === preferred[1]);
+		});
+		if (turn !== active || turn.request.signal.aborted) return { outcome: { outcome: "cancelled" } };
+		const preferred = decision === "allow" ? "allow_once" : "reject_once";
+		const option = params.options.find((candidate) => candidate.kind === preferred);
 		return option === void 0 ? { outcome: { outcome: "cancelled" } } : { outcome: {
 			outcome: "selected",
 			optionId: option.optionId
@@ -247,24 +259,23 @@ async function openAcpConversation(spec, request) {
 			if (method === "resume" && (capabilities?.sessionCapabilities?.resume ?? null) === null) continue;
 			if (method === "load" && capabilities?.loadSession !== true) continue;
 			try {
-				if (method === "resume") await authenticated(() => agent.request(methods.agent.session.resume, {
+				if (method === "resume") return (await authenticated(() => agent.request(methods.agent.session.resume, {
 					sessionId: id,
 					cwd: request.cwd,
 					mcpServers: []
-				}), "session resume");
+				}), "session resume")).configOptions;
 				else {
 					loading = true;
 					try {
-						await authenticated(() => agent.request(methods.agent.session.load, {
+						return (await authenticated(() => agent.request(methods.agent.session.load, {
 							sessionId: id,
 							cwd: request.cwd,
 							mcpServers: []
-						}), "session load");
+						}), "session load"))?.configOptions;
 					} finally {
 						loading = false;
 					}
 				}
-				return;
 			} catch (error) {
 				if (error instanceof AcpEngineError && error.code === "HARNESS_ENGINE_AUTH_REQUIRED") throw error;
 				request.signal.throwIfAborted();
@@ -278,6 +289,8 @@ async function openAcpConversation(spec, request) {
 			protocolVersion: PROTOCOL_VERSION,
 			clientCapabilities: {}
 		}), "initialization");
+		acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true;
+		let advertised;
 		if (request.resume === void 0) {
 			const created = await authenticated(() => agent.request(methods.agent.session.new, {
 				cwd: request.cwd,
@@ -286,21 +299,24 @@ async function openAcpConversation(spec, request) {
 			const id = Reflect.get(created, "sessionId");
 			if (typeof id !== "string" || id.length === 0) throw new AcpEngineError(`${spec.displayName} created a session without an id.`, "HARNESS_ENGINE_START_FAILED");
 			sessionId = id;
+			advertised = created.configOptions;
 		} else {
-			await resumeSession(initialized, request.resume.externalSessionId);
+			advertised = await resumeSession(initialized, request.resume.externalSessionId);
 			sessionId = request.resume.externalSessionId;
 		}
 		const options = spec.configOptions;
 		const current = sessionId;
+		const variant = options?.model === void 0 ? void 0 : variantFor(advertised, options.model, options.effort, request);
 		if (options?.model !== void 0) {
 			const configId = options.model;
+			const value = variant ?? request.model;
 			await during(agent.request(methods.agent.session.setConfigOption, {
 				sessionId: current,
 				configId,
-				value: request.model
-			}), `model selection (${request.model})`);
+				value
+			}), `model selection (${value})`);
 		}
-		if (options?.effort !== void 0 && request.reasoningEffort !== void 0) {
+		if (variant === void 0 && options?.effort !== void 0 && request.reasoningEffort !== void 0) {
 			const configId = options.effort;
 			const value = request.reasoningEffort;
 			await during(agent.request(methods.agent.session.setConfigOption, {
@@ -328,18 +344,10 @@ async function openAcpConversation(spec, request) {
 				code: "HARNESS_ENGINE_TURN_FAILED",
 				message: `${spec.displayName} ${exitText(outcome)} before the turn started.`
 			};
-			active = { request: turn };
-			const blocks = turn.text.map((text) => ({
-				type: "text",
-				text
-			}));
-			const prompt = agent.request(methods.agent.session.prompt, {
-				sessionId: externalSessionId,
-				prompt: blocks
-			});
-			turn.delivered();
+			if (turn.signal.aborted) return { kind: "cancelled" };
 			const cancelled = Promise.withResolvers();
 			let timer;
+			let listening = false;
 			const onAbort = () => {
 				agent.notify(methods.agent.session.cancel, { sessionId: externalSessionId }).catch((error) => {
 					spec.warn(`${spec.displayName} cancel notification failed`, error);
@@ -348,9 +356,40 @@ async function openAcpConversation(spec, request) {
 					cancelled.resolve("cancel-timeout");
 				}, spec.cancelGraceMs);
 			};
-			turn.signal.addEventListener("abort", onAbort, { once: true });
-			if (turn.signal.aborted) onAbort();
 			try {
+				active = { request: turn };
+				const blocks = [];
+				for (const part of turn.content ?? [...turn.text, ...turn.images]) {
+					if (typeof part === "string") {
+						blocks.push({
+							type: "text",
+							text: part
+						});
+						continue;
+					}
+					const image = part;
+					if (!acceptsImages) {
+						spec.warn(`${spec.displayName} did not advertise image input; ${image.name ?? "an image"} was sent as text`, /* @__PURE__ */ new Error("promptCapabilities.image is false"));
+						blocks.push({
+							type: "text",
+							text: `[image omitted because this agent accepts text only: ${image.name ?? `${image.width}x${image.height} ${image.mediaType}`}]`
+						});
+						continue;
+					}
+					blocks.push({
+						type: "image",
+						mimeType: image.mediaType,
+						data: Buffer.from(image.data).toString("base64")
+					});
+				}
+				const prompt = agent.request(methods.agent.session.prompt, {
+					sessionId: externalSessionId,
+					prompt: blocks
+				});
+				turn.delivered();
+				turn.signal.addEventListener("abort", onAbort, { once: true });
+				listening = true;
+				if (turn.signal.aborted) onAbort();
 				const settled = await Promise.race([
 					prompt.then((response) => ({
 						kind: "response",
@@ -386,7 +425,7 @@ async function openAcpConversation(spec, request) {
 			} finally {
 				active = void 0;
 				if (timer !== void 0) clearTimeout(timer);
-				turn.signal.removeEventListener("abort", onAbort);
+				if (listening) turn.signal.removeEventListener("abort", onAbort);
 			}
 		}
 	};
@@ -412,7 +451,8 @@ const Model = z.object({
 	default: z.boolean().default(false).description("Whether a blank session that switches to this engine records this model."),
 	contextWindow: z.natural().min(1).description("Combined request and response context in tokens."),
 	efforts: z.array(z.string().min(1)).default([]).description("Selectable reasoning efforts, from least to greatest."),
-	defaultEffort: z.string().min(1).description("Effort used when a session selects none.")
+	defaultEffort: z.string().min(1).description("Effort used when a session selects none."),
+	inputModalities: z.array(z.union(["text", "image"])).default(["text"]).description("Input modalities the model accepts.")
 });
 const Route = z.object({
 	displayName: z.string().min(1).required().description("Provider group name in model selectors."),
@@ -471,7 +511,8 @@ function harnessRoutes(routes) {
 			name: model.name ?? model.id,
 			...model.contextWindow === void 0 ? {} : { contextWindow: model.contextWindow },
 			...model.efforts === void 0 || model.efforts.length === 0 ? {} : { efforts: model.efforts },
-			...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort }
+			...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort },
+			inputModalities: model.inputModalities ?? ["text"]
 		}))
 	}]));
 }

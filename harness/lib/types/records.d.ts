@@ -17,6 +17,8 @@ export interface HarnessEngineChoice {
     readonly name: string;
     /** Empty for the native engine when no native default model is configured. */
     readonly provider: string;
+    /** All routes owned by an external engine, including its default provider. */
+    readonly providers?: readonly string[];
     readonly model: string;
     readonly reasoningEffort?: string;
 }

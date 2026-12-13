@@ -13,6 +13,8 @@ export interface EngineChoice {
     readonly name: string;
     /** Empty when the native engine has no configured default model. */
     readonly provider: string;
+    /** All routes of an external engine. Earlier hosts sent only the default provider. */
+    readonly providers?: readonly string[];
     readonly model: string;
     readonly reasoningEffort?: string;
 }

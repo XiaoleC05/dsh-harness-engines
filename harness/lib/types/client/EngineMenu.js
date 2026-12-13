@@ -12,8 +12,9 @@ import css from './EngineMenu.module.css';
 export function EngineRow({ useProjection, locked, openPane, t }) {
     const roster = useProjection('harnessEngines');
     const selection = useProjection('modelSelection');
+    const lock = useProjection('modelSelectionLock');
     const engines = roster?.engines ?? [];
-    const active = activeEngine(engines, selection?.next?.provider);
+    const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider);
     if (engines.length === 0 || active === undefined)
         return null;
     return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, disabled: locked, "aria-label": t('engine.aria', { engine: active.name }), onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), _jsx(IconChevronRightOutlineRegular, { className: css.chevron, "aria-hidden": "true" })] }));
@@ -25,7 +26,9 @@ export function EngineRow({ useProjection, locked, openPane, t }) {
  */
 export function EnginePane({ useProjection, useCatalog, locked, dismiss, reportFailure, selectEngine, t, }) {
     const roster = useProjection('harnessEngines');
-    const selection = useProjection('modelSelection')?.next ?? null;
+    const recorded = useProjection('modelSelection')?.next;
+    const lock = useProjection('modelSelectionLock');
+    const selection = lock?.selection ?? recorded ?? null;
     const catalog = useCatalog(value => value);
     const engines = roster?.engines ?? [];
     const active = activeEngine(engines, selection?.provider);

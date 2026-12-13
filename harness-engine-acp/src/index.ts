@@ -29,6 +29,12 @@ export interface ModelConfig {
   efforts?: string[]
   /** Effort used when a Session selects none; one of `efforts`. */
   defaultEffort?: string
+  /**
+   * Input modalities the model accepts; omission declares text only.
+   * A model that lists `image` receives the Session's images as `session/prompt` image blocks,
+   * which the agent must advertise through `promptCapabilities.image`.
+   */
+  inputModalities?: ('text' | 'image')[]
 }
 
 /** Arguments inserted into `args` to pass the Session's model and effort. */
@@ -132,6 +138,7 @@ const Model: z<ModelConfig> = z.object({
   contextWindow: z.natural().min(1).description('Combined request and response context in tokens.'),
   efforts: z.array(z.string().min(1)).default([]).description('Selectable reasoning efforts, from least to greatest.'),
   defaultEffort: z.string().min(1).description('Effort used when a session selects none.'),
+  inputModalities: z.array(z.union(['text', 'image'] as const)).default(['text']).description('Input modalities the model accepts.'),
 })
 
 const Route: z<RouteConfig> = z.object({
@@ -193,6 +200,7 @@ function harnessRoutes(routes: Record<string, RouteConfig>): Record<string, Harn
       ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
       ...model.efforts === undefined || model.efforts.length === 0 ? {} : { efforts: model.efforts },
       ...model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort },
+      inputModalities: model.inputModalities ?? ['text'],
     })),
   }]))
 }

@@ -56,6 +56,18 @@ describe('harness engine route', () => {
     expect(visibleProviderIds([native, claude, codex], 'deepseek-official', catalog)).toEqual(['deepseek-official'])
   })
 
+  it('keeps secondary routes with their engine in the menu and native fallback', () => {
+    const multi = { ...claude, providers: ['claude-code', 'second'] }
+    const engines = engineChoices({ engines: [native, multi] })!
+    const catalog = [{ id: 'second', models: [{ id: 'other', name: 'Other' }] }, ...groups]
+    const current = { provider: 'second', model: 'other' }
+    expect(activeEngine(engines, current.provider)).toEqual(multi)
+    expect(visibleProviderIds(engines, current.provider, catalog)).toEqual(multi.providers)
+    expect(visibleProviderIds(engines, 'deepseek-official', catalog)).toEqual(['deepseek-official'])
+    expect(pickEngine(multi, engines, current, catalog)).toEqual({ action: 'close' })
+    expect(pickEngine(native, engines, current, catalog)).toEqual({ action: 'select', selection: { provider: 'deepseek-official', model: 'deepseek-chat' } })
+  })
+
   it('reads an engine roster snapshot and rejects a malformed one', () => {
     expect(engineChoices({ engines: [claude] })).toEqual([claude])
     expect(engineChoices({ engines: [{ id: 'a', name: 'b', provider: 'c', model: 'd' }] }))

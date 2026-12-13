@@ -50,6 +50,8 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 
 Omitted `args` are `-p`, stream-json input and output, `--verbose`, `--include-partial-messages`, and host permission prompts. The engine appends `--model`, `--effort` when the Session chose one, and `--resume` when reopening a recorded session. Sign in with the Claude CLI before the first Session.
 
+If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine closes the process. The next turn resumes the recorded conversation.
+
 -----
 
 <a id="further-exploration"></a>
@@ -64,7 +66,7 @@ Omitted `args` are `-p`, stream-json input and output, `--verbose`, `--include-p
 <a id="model-experience"></a>
 ## Model Experience
 
-Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input unchanged as stream-json user text.
+Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input as ordered stream-json text and base64 image blocks.
 
 #### KV Cache effect
 
@@ -74,7 +76,7 @@ The Claude process stays up between turns, so Claude can reuse its session. Afte
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **Text turns only** — images are not forwarded to Claude.
+- **Images need a declared model** — a model that lists `image` in `inputModalities` receives Anthropic image blocks; every other model receives text in their place.
 - **Tool calls are reasoning lines** — the Session does not grow a structured tool card for Claude's own tools.
 - **Sign-in stays with the CLI** — the engine does not store Claude credentials.
 - **One process per Session** — concurrent Sessions each start their own `claude` process.

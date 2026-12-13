@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { openClaudeConversation } from "./conversation.js";
-import { readClaudeSettingsEffort, readClaudeSettingsFile } from "./settings-models.js";
+import { readClaudeSettingsEffort, readClaudeSettingsFile, invalidateClaudeSettings } from "./settings-models.js";
 export const name = 'harness-engine-claude';
 export const inject = ['harness', 'subprocess'];
 const STREAM_ARGS = [
@@ -29,6 +29,7 @@ const Model = z.object({
     contextWindow: z.natural().min(1).description('Combined request and response context in tokens.'),
     efforts: z.array(z.string().min(1)).default([]).description('Selectable reasoning efforts passed to --effort.'),
     defaultEffort: z.string().min(1).description('Effort used when a session selects none.'),
+    inputModalities: z.array(z.union(['text', 'image'])).default(['text']).description('Input modalities the model accepts.'),
 });
 const Route = z.object({
     displayName: z.string().min(1).required().description('Provider group name in model selectors.'),
@@ -66,14 +67,15 @@ function listedModels(models) {
         ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
         ...model.efforts === undefined || model.efforts.length === 0 ? {} : { efforts: model.efforts },
         ...model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort },
+        inputModalities: model.inputModalities ?? ['text'],
     }));
 }
 function policyModel(models) {
     return models.find(model => model.default === true) ?? models[0];
 }
 function effortFor(modelId, declared, effort, fallbackDefault) {
-    const preferred = effort.byModel[modelId] ?? effort.effortLevel ?? fallbackDefault;
-    return preferred !== undefined && declared.includes(preferred) ? preferred : undefined;
+    return [effort.byModel[modelId], effort.effortLevel, fallbackDefault]
+        .find(value => value !== undefined && declared.includes(value));
 }
 function withPolicy(derived, fallback, effort) {
     const policy = policyModel(fallback);
@@ -88,6 +90,7 @@ function withPolicy(derived, fallback, effort) {
             contextWindow: model.contextWindow,
             ...declared.length === 0 ? {} : { efforts: declared },
             ...defaultEffort === undefined ? {} : { defaultEffort },
+            inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ['text'],
         };
     });
 }
@@ -181,6 +184,8 @@ function watchSettings(ctx, engine, file, routes) {
                 clearTimeout(timer);
             timer = setTimeout(() => {
                 timer = undefined;
+                // A write that keeps the file's size and modification time must still reach the catalog.
+                invalidateClaudeSettings(file);
                 const next = catalogKey(routes);
                 if (next === previous)
                     return;
@@ -195,6 +200,14 @@ function watchSettings(ctx, engine, file, routes) {
         ctx.logger.warn(`harness-engine-claude "${engine}": not watching ${file}: ${detail}`);
         return;
     }
+    // A watcher failure arrives asynchronously; an unhandled `error` event would take the host down.
+    watcher.on('error', (error) => {
+        ctx.logger.warn(`harness-engine-claude "${engine}": stopped watching ${file}: %o`, error);
+        if (timer !== undefined)
+            clearTimeout(timer);
+        timer = undefined;
+        watcher.close();
+    });
     ctx.effect(() => () => {
         if (timer !== undefined)
             clearTimeout(timer);
@@ -216,6 +229,6 @@ function claudeChildEnv(env, settingsFile) {
     return copy;
 }
 function catalogKey(routes) {
-    return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}`).join('\n')}`).join('\n');
+    return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n')}`).join('\n');
 }
 //# sourceMappingURL=index.js.map

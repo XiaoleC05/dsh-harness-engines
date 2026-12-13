@@ -3,9 +3,26 @@
  * CC Switch writes the active provider into `env`; this reader never starts the CLI.
  * @module
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 /** Context window used when `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is absent or not a positive integer. */
 export const CLAUDE_SETTINGS_CONTEXT_FALLBACK = 1_000_000;
+/** Most parsed settings documents kept; one process reads a handful of paths. */
+const MAX_CACHED_DOCUMENTS = 8;
+/**
+ * Parsed settings documents by absolute path. The catalog is read on every model query
+ * (selection, roster, resolution), so the file is parsed once per change instead of once per read.
+ */
+const documents = new Map();
+/**
+ * Forget the parsed document of one settings file, or of every file.
+ * @param file - absolute path whose cached document is dropped; omission drops all.
+ */
+export function invalidateClaudeSettings(file) {
+    if (file === undefined)
+        documents.clear();
+    else
+        documents.delete(file);
+}
 const MODEL_SLOTS = [
     ['ANTHROPIC_MODEL', 'ANTHROPIC_MODEL_NAME'],
     ['ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME'],
@@ -95,11 +112,23 @@ export function readClaudeSettingsEffort(file) {
 }
 function readSettingsDocument(file) {
     try {
-        return JSON.parse(readFileSync(file, 'utf8'));
+        const stats = statSync(file);
+        const cached = documents.get(file);
+        if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size)
+            return cached.value;
+        const value = JSON.parse(readFileSync(file, 'utf8'));
+        if (documents.size >= MAX_CACHED_DOCUMENTS) {
+            const oldest = documents.keys().next();
+            if (oldest.done !== true)
+                documents.delete(oldest.value);
+        }
+        documents.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value });
+        return value;
     }
     catch (error) {
         // A missing file, a partial write, or invalid JSON keeps the configured models.
         void error;
+        documents.delete(file);
         return undefined;
     }
 }

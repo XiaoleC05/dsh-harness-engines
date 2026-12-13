@@ -4,6 +4,11 @@
  * The reader never starts the CLI and does not return other fields.
  * @module
  */
+/**
+ * Forget the cached contents of one file, or of every file.
+ * @param file - absolute path whose entry is dropped; omission drops all.
+ */
+export declare function invalidateCodexConfig(file?: string): void;
 /** The model named by a Codex `config.toml`. */
 export interface CodexConfigModel {
     /** Model id passed to the Codex thread. */
@@ -35,7 +40,7 @@ export declare function codexModelFromConfig(text: string): CodexConfigModel | u
  * Read one model's advertised efforts from a CC Switch Codex catalog document.
  * @param value - parsed catalog JSON.
  * @param modelId - the top-level Codex model id.
- * @returns that model's efforts, or undefined when the catalog has no matching row with a level.
+ * @returns that model's efforts and context window, or undefined when neither is available.
  */
 export declare function codexCatalogModel(value: unknown, modelId: string): CodexCatalogModel | undefined;
 /**

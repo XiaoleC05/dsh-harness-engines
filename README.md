@@ -46,7 +46,24 @@ Codex 引擎只读取 profile 里 `configFile` 指向的现有 `config.toml`，�
 
 这些包是从 DeepSeek Harness 工作区的 `packages/<group>/<package>/` 抽出来的，tsconfig 的 `../../../tsconfig.base.json`、`../../core/agent` 和 `harness/tsdown.config.ts` 的 `../../client/tsdown.client.ts` 都按那个深度解析，而且打包器 `tsdown` 只从工作区里解析。所以仓库里不能就地构建。
 
-`npm run build` 走 `scripts/build.mjs`：它沿 `node_modules` 联接找到工作区，把包镜像到 `<工作区>/packages/.build/`（点目录不会被 `packages/*/*` 的 workspace glob 收走），用工作区自带的 `tsc` 与 `tsdown` 编译，把 `lib/` 复制回来，再删掉镜像。可用 `DSH_WORKSPACE` 指定工作区，或 `npm run build -- harness` 只构建一个包。
+`npm run build` 沿 `node_modules` 联接找到宿主工作区，也可以通过 `DSH_WORKSPACE` 指定路径。构建和测试各自在宿主的 `packages/` 下创建独立的 `.dsh-harness-*` 临时目录，结束时只清理本次目录。构建使用宿主的 `tsc` 和 `tsdown`，所有选中包编译成功后才复制回 `lib/`。单独构建引擎时也会先从本次源码生成 Harness 类型。
 
 宿主按绝对路径加载 `lib/index.js`，所以改完源码必须重新构建；`src` 与 `lib` 不同步时，跑起来的仍是旧产物。
+
+## 本地验证
+
+| 命令 | 验证内容 |
+|---|---|
+| `npm test` | 通过宿主 Vitest 运行全部五个包的源码测试，包括客户端和组合补丁 |
+| `npm test -- harness-engine-acp` | 单独测试一个包，可在后面追加其他包名 |
+| `npm run build -- harness` | 只更新主插件的宿主和客户端产物 |
+| `npm run verify:images` | 使用构建后的插件和本地模拟进程，检查图文顺序、图片字节、文本降级和临时文件清理 |
+
+以上测试无需登录供应商。排查测试环境时可设置 `KEEP_MIRROR=1` 保留本次测试目录。更新宿主插件后需要重启桌面端。
+
+## 引擎与图片
+
+会话模式沿用所选的 Agent preset。引擎由模型所属的提供方决定，同一引擎可拥有多个提供方。侧栏引擎面板只展示当前选择，切换入口在输入框旁的模型菜单。首轮之后切换组合需要新建会话。
+
+组合补丁与本机桌面配置都为模板里的 11 个模型声明了 `inputModalities: [text, image]`。请按实际提供方能力配置，纯文本模型可设为 `[text]`。省略该字段时默认只接收文本。ACP 代理还需要声明 `promptCapabilities.image`。Claude 和 Codex 从本地配置发现的新模型沿用路由默认模型的输入类型。
 

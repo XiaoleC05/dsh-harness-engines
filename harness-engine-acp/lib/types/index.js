@@ -17,6 +17,7 @@ const Model = z.object({
     contextWindow: z.natural().min(1).description('Combined request and response context in tokens.'),
     efforts: z.array(z.string().min(1)).default([]).description('Selectable reasoning efforts, from least to greatest.'),
     defaultEffort: z.string().min(1).description('Effort used when a session selects none.'),
+    inputModalities: z.array(z.union(['text', 'image'])).default(['text']).description('Input modalities the model accepts.'),
 });
 const Route = z.object({
     displayName: z.string().min(1).required().description('Provider group name in model selectors.'),
@@ -75,6 +76,7 @@ function harnessRoutes(routes) {
                 ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
                 ...model.efforts === undefined || model.efforts.length === 0 ? {} : { efforts: model.efforts },
                 ...model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort },
+                inputModalities: model.inputModalities ?? ['text'],
             })),
         }]));
 }

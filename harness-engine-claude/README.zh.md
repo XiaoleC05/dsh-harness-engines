@@ -50,6 +50,8 @@ kind: "package-reference"
 
 省略 `args` 时使用 `-p`、stream-json 输入与输出、`--verbose`、`--include-partial-messages`，以及由 Host 回答的权限提示。引擎会追加 `--model`、会话选择了推理强度时的 `--effort`，以及重新打开已记录会话时的 `--resume`。第一个会话之前先用 Claude CLI 登录。
 
+如果 CLI 在 `cancelGraceMs` 内仍未响应取消，引擎会关闭进程。下一轮会恢复已记录的对话。
+
 -----
 
 <a id="further-exploration"></a>
@@ -64,7 +66,7 @@ kind: "package-reference"
 <a id="model-experience"></a>
 ## 模型体验
 
-间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入原样写成 stream-json 用户文本。
+间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入按顺序写成 stream-json 文本块和 Base64 图片块。
 
 #### KV Cache 效果
 
@@ -74,7 +76,7 @@ Claude 进程在轮次之间保持运行，因此 Claude 可以复用自己的�
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **只有文本轮次** —— 图片不会转给 Claude。
+- **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会收到 Anthropic 图片块；其余模型收到替代文本。
 - **工具调用显示为推理行** —— 会话不会为 Claude 自己的工具生成结构化工具卡片。
 - **登录留在 CLI** —— 引擎不保存 Claude 凭据。
 - **每个会话一个进程** —— 并发会话各自启动自己的 `claude` 进程。

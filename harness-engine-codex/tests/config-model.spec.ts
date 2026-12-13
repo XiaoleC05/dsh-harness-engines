@@ -73,6 +73,7 @@ describe('codexModelFromConfig', () => {
   })
 
   it('omits an invalid context window', () => {
+    expect(codexModelFromConfig('model = "m"\nmodel_context_window = 1_000_000\n')?.contextWindow).toBe(1_000_000)
     expect(codexModelFromConfig('model = switch-model\nmodel_context_window = 0\n')).toEqual({ id: 'switch-model' })
   })
 })

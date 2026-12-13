@@ -36,8 +36,9 @@ export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'>
 export function EngineRow({ useProjection, locked, openPane, t }: EngineRowProps): ReactNode {
   const roster = useProjection('harnessEngines')
   const selection = useProjection('modelSelection')
+  const lock = useProjection('modelSelectionLock')
   const engines = roster?.engines ?? []
-  const active = activeEngine(engines, selection?.next?.provider)
+  const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider)
   if (engines.length === 0 || active === undefined) return null
   return (
     <button
@@ -65,7 +66,9 @@ export function EnginePane({
   useProjection, useCatalog, locked, dismiss, reportFailure, selectEngine, t,
 }: EnginePaneProps): ReactNode {
   const roster = useProjection('harnessEngines')
-  const selection = useProjection('modelSelection')?.next ?? null
+  const recorded = useProjection('modelSelection')?.next
+  const lock = useProjection('modelSelectionLock')
+  const selection = lock?.selection ?? recorded ?? null
   const catalog = useCatalog(value => value)
   const engines = roster?.engines ?? []
   const active = activeEngine(engines, selection?.provider)

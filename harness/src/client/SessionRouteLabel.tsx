@@ -32,11 +32,12 @@ export function SessionRouteLabel({
   sessionId, useProjection, useSession, useSessions, useCatalog, t,
 }: SessionRouteLabelProps): ReactNode {
   const roster = useProjection('harnessEngines')
+  const lock = useProjection('modelSelectionLock')
   const recorded = useProjection('modelSelection')?.next ?? null
   const catalog = useCatalog(value => value)
   const addressed = useSession(snapshot => snapshot.subagent !== null)
   const listed = useSessions(state => state.byId[sessionId]?.origin === 'subagent')
-  const selection = recorded ?? (addressed || listed ? null : catalog?.default ?? null)
+  const selection = lock?.selection ?? recorded ?? (addressed || listed ? null : catalog?.default ?? null)
   const summary = routeSummary({
     engines: roster?.engines,
     selection,

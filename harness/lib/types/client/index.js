@@ -1,5 +1,6 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { EnginePane, EngineRow } from "./EngineMenu.js";
+import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID } from "./EnginePanel.js";
 import { SessionRouteLabel } from "./SessionRouteLabel.js";
 import { de, en, es, fr, ja, NS, pt, ru, zh } from "./locales.js";
 import { engineChoices, visibleProviderIds } from "./route.js";
@@ -60,6 +61,26 @@ export function apply(ctx) {
         locale: NS,
         inject: () => ({ hooks: { catalog } }),
     }, SessionRouteLabel));
+    // Resident sidebar entry: the engine roster of the Session the main column shows.
+    const panelLabel = () => ctx.locale.bind(NS)('panel.title');
+    ctx.slots.inject('main', () => ctx.slots.register({
+        name: 'main',
+        key: PANEL_ID,
+        locale: NS,
+        children: { 'harness.panel': { kind: 'single', scope: 'session-maybe' } },
+    }, EnginePanelFrame));
+    ctx.slots.inject('harness.panel', () => ctx.slots.register({
+        name: 'harness.panel',
+        locale: NS,
+        inject: () => ({ hooks: { catalog } }),
+    }, EnginePanelBody));
+    ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist',
+        id: PANEL_ID,
+        order: 5,
+        locale: NS,
+        label: panelLabel,
+    }, EnginePanelIcon));
     const scope = {
         visibleProviders: (sessionId, selection, groups) => visibleProviderIds(engineChoices(ctx.sessions.binding(sessionId)?.session.projections.faceOf('harnessEngines').getSnapshot()), selection?.provider, groups),
         watch: (sessionId, onChange) => {

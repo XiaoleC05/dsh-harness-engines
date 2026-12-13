@@ -5,6 +5,11 @@
  */
 /** Context window used when `CLAUDE_CODE_AUTO_COMPACT_WINDOW` is absent or not a positive integer. */
 export declare const CLAUDE_SETTINGS_CONTEXT_FALLBACK = 1000000;
+/**
+ * Forget the parsed document of one settings file, or of every file.
+ * @param file - absolute path whose cached document is dropped; omission drops all.
+ */
+export declare function invalidateClaudeSettings(file?: string): void;
 /** Effort defaults written by CC Switch into `settings.json`. */
 export interface ClaudeSettingsEffort {
     /** Top-level `effortLevel`, when it is a non-empty string. */

@@ -23,6 +23,11 @@ export interface ModelConfig {
     efforts?: string[];
     /** Effort used when a Session selects none; one of `efforts`. */
     defaultEffort?: string;
+    /**
+     * Input modalities the model accepts; omission declares text only.
+     * A model that lists `image` receives the Session's images as Anthropic image blocks.
+     */
+    inputModalities?: ('text' | 'image')[];
 }
 /** One provider route of the engine. */
 export interface RouteConfig {

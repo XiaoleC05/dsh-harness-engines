@@ -2,7 +2,7 @@
  * Mock Claude Code stream-json process. Speaks the lines the harness engine writes and
  * records its argv so tests can see `--resume`.
  */
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 
@@ -66,7 +66,7 @@ async function serve(): Promise<void> {
     const message = JSON.parse(line) as {
       type?: string
       request_id?: string
-      message?: { content?: Array<{ text?: string }> }
+      message?: { content?: Array<{ type?: string, text?: string, source?: { media_type?: string, data?: string } }> }
     }
     if (message.type === 'control_request') {
       send({
@@ -76,8 +76,24 @@ async function serve(): Promise<void> {
       continue
     }
     if (message.type !== 'user') continue
-    announce()
-    const text = message.message?.content?.[0]?.text ?? ''
+    const content = message.message?.content ?? []
+    const text = content.filter(block => block.type === 'text').map(block => block.text ?? '').join(' ')
+    if (text !== 'result-only') announce()
+    if (text === 'hang') {
+      if (state !== undefined) appendFileSync(join(state, 'busy'), text)
+      continue
+    }
+    if (text === 'mixed') {
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'first ' } } })
+      send({ type: 'assistant', message: { content: [{ type: 'text', text: 'first ' }, { type: 'text', text: 'second ' }] } })
+      finish('final')
+      continue
+    }
+    const images = content.filter(block => block.type === 'image')
+    if (state !== undefined && images.length > 0) writeFileSync(join(state, 'input.json'), JSON.stringify(content))
+    const imageNote = images.length === 0
+      ? ''
+      : `:images=${images.length}:${images.map(block => `${block.source?.media_type ?? '?'}/${(block.source?.data ?? '').length}`).join(',')}`
     if (process.env['MOCK_THINKING'] === '1') {
       send({
         type: 'stream_event',
@@ -89,7 +105,7 @@ async function serve(): Promise<void> {
       })
     }
     if (!text.includes('needs-permission')) {
-      finish(`${resumed ? 'resumed' : 'fresh'}:${text}`)
+      finish(`${resumed ? 'resumed' : 'fresh'}:${text}${imageNote}`)
       continue
     }
     send({

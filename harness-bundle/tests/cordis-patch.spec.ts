@@ -21,6 +21,13 @@ function engineModelWindows(patch: string): Record<string, number> {
 }
 
 describe('harness bundle routes', () => {
+  it('enables image input for the models in the desktop template', () => {
+    const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+    const rows = patch.split(/^ {14}- id: /mu).slice(1)
+    expect(rows).toHaveLength(11)
+    for (const row of rows) expect(row).toMatch(/^ {16}inputModalities: \[text, image\]\s*$/mu)
+  })
+
   it('sets a positive context window on every engine model', () => {
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     expect(engineModelWindows(patch)).toEqual({

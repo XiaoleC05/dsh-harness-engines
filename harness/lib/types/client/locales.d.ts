@@ -4,6 +4,13 @@ export declare const zh: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** Engine copy keys. */
 export type HarnessKey = keyof typeof zh;
@@ -15,6 +22,13 @@ export declare const en: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** Japanese dictionary. */
 export declare const ja: {
@@ -22,6 +36,13 @@ export declare const ja: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** Spanish dictionary. */
 export declare const es: {
@@ -29,6 +50,13 @@ export declare const es: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** French dictionary. */
 export declare const fr: {
@@ -36,6 +64,13 @@ export declare const fr: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** German dictionary. */
 export declare const de: {
@@ -43,6 +78,13 @@ export declare const de: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** Russian dictionary. */
 export declare const ru: {
@@ -50,6 +92,13 @@ export declare const ru: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 /** Portuguese dictionary. */
 export declare const pt: {
@@ -57,10 +106,17 @@ export declare const pt: {
     'engine.aria': string;
     'header.aria': string;
     'error.action': string;
+    'panel.title': string;
+    'panel.noSession': string;
+    'panel.empty': string;
+    'panel.unbound': string;
+    'panel.native': string;
+    'panel.hint': string;
+    'panel.locked': string;
 };
 declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     interface LocaleNamespaceMap {
-        /** Engine row and session header copy. */
+        /** Engine row, session header, and resident panel copy. */
         harness: HarnessKey;
     }
 }

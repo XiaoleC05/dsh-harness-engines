@@ -123,6 +123,7 @@ const engineChoiceSchema = z.object({
     id: z.string().min(1),
     name: z.string().min(1),
     provider: z.string(),
+    providers: z.array(z.string().min(1)).exactOptional(),
     model: z.string(),
     reasoningEffort: z.string().min(1).exactOptional(),
 }).strict();

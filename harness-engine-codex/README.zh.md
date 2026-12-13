@@ -47,9 +47,11 @@ kind: "package-reference"
             defaultEffort: high
 ```
 
-`configFile` 是 Codex 的 `config.toml`。每次读取目录时使用第一个表之前的顶层 `model`。设置了 `model_catalog_json` 时，该模型的 `supported_reasoning_levels` 是菜单提供的全部推理强度。`model_reasoning_effort` 在属于这些强度时作为默认强度，否则在目录默认值或路由默认值属于该列表时使用它。上下文窗口取路由、`model_context_window`，以及目录的 `context_window` 与 `max_context_window` 中最大的正整数。已知 id 保留该模型的显示名。文件缺失，或没有顶层 model 时，仍使用 `models`。加载本行不会启动 CLI。之后写入该文件，或写入它旁边的目录文件，会发出 `llm/models-updated`，作曲器重新加载目录。
+`configFile` 是 Codex 的 `config.toml`。每次读取目录时使用第一个表之前的顶层 `model`。设置了 `model_catalog_json` 时，该模型的 `supported_reasoning_levels` 是菜单提供的全部推理强度。`model_reasoning_effort` 在属于这些强度时作为默认强度，否则在目录默认值或路由默认值属于该列表时使用它。上下文窗口取路由、`model_context_window`，以及目录的 `context_window` 与 `max_context_window` 中最大的正整数。已知 id 保留该模型的显示名。文件缺失，或没有顶层 model 时，仍使用 `models`。加载本行不会启动 CLI。之后写入该文件，或写入它引用的模型目录文件，会发出 `llm/models-updated`，作曲器重新加载目录。
 
 线程以 `approvalPolicy: on-request` 和 `sandbox: workspace-write` 启动，因此权限请求会到达 Harness。会话选择了推理强度时，`effort` 写在 `turn/start` 上。第一个会话之前先用 Codex CLI 登录。
+
+如果 CLI 在 `cancelGraceMs` 内仍未响应取消，引擎会关闭进程。下一轮会恢复已记录的对话。
 
 -----
 
@@ -65,7 +67,7 @@ kind: "package-reference"
 <a id="model-experience"></a>
 ## 模型体验
 
-间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入原样写成 `turn/start` 文本。
+间接地，通过 [`dsh-harness`](../harness/README.zh.md#model-experience)：它选定每一轮的输入，本包把该输入按顺序写成 `turn/start` 的文本与 `localImage` 条目。
 
 #### KV Cache 效果
 
@@ -75,7 +77,7 @@ app-server 进程在轮次之间保持运行，因此线程保留自己的上下
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **只有文本轮次** —— 图片不会转给 Codex。
+- **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会收到 `localImage` 轮次输入；其余模型收到替代文本。
 - **工具调用显示为推理行** —— 命令与文件条目不是结构化工具卡片。
 - **登录留在 CLI** —— 引擎不保存 Codex 凭据。
 - **每个会话一个进程** —— 并发会话各自启动自己的 app-server。

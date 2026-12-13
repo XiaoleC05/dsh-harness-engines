@@ -6,14 +6,14 @@
  */
 
 import { watch, type FSWatcher } from 'node:fs'
-import { basename, dirname, isAbsolute, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { HarnessEngineRoute, HarnessPermissionMode } from 'dsh-harness'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
-import { readCodexCatalogModel, readCodexConfigFile } from './config-model.ts'
+import { invalidateCodexConfig, readCodexCatalogModel, readCodexConfigFile } from './config-model.ts'
 import { openCodexConversation, type CodexConversationSpec } from './conversation.ts'
 
 export const name = 'harness-engine-codex'
@@ -33,6 +33,11 @@ export interface ModelConfig {
   efforts?: string[]
   /** Effort used when a Session selects none; one of `efforts`. */
   defaultEffort?: string
+  /**
+   * Input modalities the model accepts; omission declares text only.
+   * A model that lists `image` receives the Session's images as `localImage` turn input.
+   */
+  inputModalities?: ('text' | 'image')[]
 }
 
 /** One provider route of the engine. */
@@ -111,6 +116,7 @@ const Model: z<ModelConfig> = z.object({
   contextWindow: z.natural().min(1).description('Combined request and response context in tokens.'),
   efforts: z.array(z.string().min(1)).default([]).description('Selectable reasoning efforts passed as turn effort.'),
   defaultEffort: z.string().min(1).description('Effort used when a session selects none.'),
+  inputModalities: z.array(z.union(['text', 'image'] as const)).default(['text']).description('Input modalities the model accepts.'),
 })
 
 const Route: z<RouteConfig> = z.object({
@@ -151,6 +157,7 @@ function listedModels(models: readonly ModelConfig[]): HarnessEngineRoute['model
     ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
     ...model.efforts === undefined || model.efforts.length === 0 ? {} : { efforts: model.efforts },
     ...model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort },
+    inputModalities: model.inputModalities ?? ['text'],
   }))
 }
 
@@ -174,7 +181,7 @@ function fromConfig(found: { id: string; contextWindow?: number; effort?: string
   const known = fallback.find(model => model.id === found.id)
   const policy = policyModel(fallback)
   const catalog = found.catalogFile === undefined ? undefined : readCodexCatalogModel(found.catalogFile, found.id)
-  const efforts = [...(catalog?.efforts ?? known?.efforts ?? policy?.efforts ?? [])]
+  const efforts = [...(catalog?.efforts.length ? catalog.efforts : known?.efforts ?? policy?.efforts ?? [])]
   const defaultEffort = included(efforts, found.effort)
     ?? included(efforts, catalog?.defaultEffort)
     ?? included(efforts, known?.defaultEffort ?? policy?.defaultEffort)
@@ -186,6 +193,7 @@ function fromConfig(found: { id: string; contextWindow?: number; effort?: string
     ...contextWindow === undefined ? {} : { contextWindow },
     ...efforts.length === 0 ? {} : { efforts },
     ...defaultEffort === undefined ? {} : { defaultEffort },
+    inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ['text'],
   }]
 }
 
@@ -272,42 +280,62 @@ export function apply(ctx: Context, config: Config): void {
 
 /** Reload the composer catalog when CC Switch rewrites the shared Codex config. */
 function watchConfig(ctx: Context, engine: string, file: string, routes: Record<string, HarnessEngineRoute>): void {
-  const base = basename(file)
   let previous = catalogKey(routes)
   let timer: ReturnType<typeof setTimeout> | undefined
-  let watcher: FSWatcher
-  const relevant = (filename: string | Buffer | null): boolean => {
-    if (filename == null) return true
-    const name = basename(filename.toString())
-    if (name === base) return true
-    const catalog = readCodexConfigFile(file)?.catalogFile
-    return catalog !== undefined && basename(catalog) === name && dirname(catalog) === dirname(file)
+  const watchers = new Map<string, FSWatcher>()
+  let catalog = readCodexConfigFile(file)?.catalogFile
+
+  function changed(dir: string, filename: string | Buffer | null): void {
+    const path = filename === null ? undefined : join(dir, filename.toString())
+    if (path !== undefined && path !== file && path !== catalog) return
+    if (timer !== undefined) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      invalidateCodexConfig(file)
+      catalog = readCodexConfigFile(file)?.catalogFile
+      if (catalog !== undefined) invalidateCodexConfig(catalog)
+      updateWatchers()
+      const next = catalogKey(routes)
+      if (next === previous) return
+      previous = next
+      for (const provider of Object.keys(routes)) ctx.emit('llm/models-updated', provider)
+    }, 200)
   }
-  try {
-    watcher = watch(dirname(file), { persistent: false }, (_event, filename) => {
-      if (!relevant(filename)) return
-      if (timer !== undefined) clearTimeout(timer)
-      timer = setTimeout(() => {
-        timer = undefined
-        const next = catalogKey(routes)
-        if (next === previous) return
-        previous = next
-        for (const provider of Object.keys(routes)) ctx.emit('llm/models-updated', provider)
-      }, 200)
-    })
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : 'watch failed'
-    ctx.logger.warn(`harness-engine-codex "${engine}": not watching ${file}: ${detail}`)
-    return
+
+  function updateWatchers(): void {
+    const dirs = new Set([dirname(file)])
+    if (catalog !== undefined) dirs.add(dirname(catalog))
+    for (const [dir, watcher] of watchers) {
+      if (dirs.has(dir)) continue
+      watcher.close()
+      watchers.delete(dir)
+    }
+    for (const dir of dirs) {
+      if (watchers.has(dir)) continue
+      try {
+        const watcher = watch(dir, { persistent: false }, (_event, filename) => changed(dir, filename))
+        watchers.set(dir, watcher)
+        watcher.on('error', (error: unknown) => {
+          ctx.logger.warn(`harness-engine-codex "${engine}": stopped watching ${dir}: %o`, error)
+          if (watchers.get(dir) === watcher) watchers.delete(dir)
+          watcher.close()
+        })
+      } catch (error: unknown) {
+        ctx.logger.warn(`harness-engine-codex "${engine}": not watching ${dir}: %o`, error)
+      }
+    }
   }
+
+  updateWatchers()
   ctx.effect(() => () => {
     if (timer !== undefined) clearTimeout(timer)
-    watcher.close()
+    for (const watcher of watchers.values()) watcher.close()
+    watchers.clear()
   }, `harness-engine-codex "${engine}": config watch`)
 }
 
 function catalogKey(routes: Record<string, HarnessEngineRoute>): string {
   return Object.entries(routes).map(([provider, route]) =>
-    `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}`).join('\n')}`,
+    `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n')}`,
   ).join('\n')
 }

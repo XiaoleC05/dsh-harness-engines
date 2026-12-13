@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-当每个会话都应保持其启动时的 Harness 与模型、而同一 Host 中的其他会话运行其他组合时，使用 `dsh-harness`。Harness 就是会话的 Agent preset：Antigravity、Grok Build 等外部引擎各自拥有一个 preset，其余 preset 运行原生 DeepSeek Harness 循环。模型就是会话的模型选择。第一个模型步骤记录这一对选择；之后的步骤与选择必须保持不变，因此换组合需要新建会话。外部引擎在 `ctx.harness` 上注册，并把这些步骤作为同一个持久对话中的轮次来回答。
+每个会话在第一次模型调用时锁定引擎与模型。提供方决定使用哪个引擎，Agent preset 独立决定会话模式。外部引擎在 `ctx.harness` 上注册，并为每个会话保持一个持久对话。
 
 ## 目录
 
@@ -25,7 +25,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-在 Host 上与 Agent 循环、Session 投影注册表和 LLM 服务一起挂载该服务。[`dsh-harness-bundle`](../harness-bundle/README.zh.md) 会把它与 ACP 引擎及其 preset 一起挂载。
+在 Host 上与 Agent 循环、Session 投影注册表和 LLM 服务一起挂载该服务。[`dsh-harness-bundle`](../harness-bundle/README.zh.md) 会把它与 ACP、Claude Code 和 Codex 引擎一起挂载。
 
 ```yaml
 - id: harness
@@ -50,14 +50,14 @@ kind: "package-reference"
 - `api-session/model-selecting` 拒绝不同的选择，因此 `session.selectModel` 在记录任何内容之前以 `session/model-locked` 拒绝。不发出该事件的 Host 仍会在下一步以 `HARNESS_MODEL_LOCKED` 失败。
 - `modelSelectionLock` 投影携带已绑定的选择；Web 模型选择器把该会话的模型显示为只读，并撤下 `/model`。
 
-把引擎模型与非引擎 preset 组合、或把引擎 preset 与其他模型组合的步骤，会以 `HARNESS_COMPOSITION_MISMATCH` 失败，会话保持未绑定。恢复会话时会从日志还原其 preset 与模型，因此绑定在重启之后继续生效。
+侧栏只读面板优先展示已锁定的选择。首轮之前可在输入框旁的模型菜单中切换引擎。恢复会话时会从日志中还原绑定。
 
 ### 引擎
 
 引擎插件在其生命周期内调用 `ctx.harness.registerEngine(engine)`，提供身份、preset、提供方路由、默认模型、权限策略、空闲超时，以及打开或恢复单个会话对话的 `open(request)` 操作。服务把这些路由注册到 `ctx.llm`，并回答已绑定会话的每个模型步骤：
 
 - 每个会话一个对话：在第一个步骤打开，并一直复用，直到会话的 Agent 离开、空闲超时释放它或其进程结束。之后的步骤用 `request.resume` 重新打开已记录的对话。
-- 一轮的输入是会话中引擎最后接收的消息之后各条用户消息的文本；Harness 自身添加的上下文（如运行时快照与通知）不会发送。文件引用以其句柄文本发送。
+- 同一会话中的轮次依次执行。每轮按消息顺序接收上次送达后的用户文本、文件句柄和受支持的图片。运行时快照与通知留在宿主中。
 - 引擎的正文与推理流入助手消息；引擎的每次工具调用会在推理块中加入一行开始与一行结果。
 - 引擎路由从不重试失败的请求，因为重试会重新发送引擎可能已经执行过的输入。
 - 辅助请求（如会话标题）发往引擎的 `auxiliaryRoute`，否则以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。
@@ -133,7 +133,7 @@ kind: "package-reference"
 
 #### 模型看到的内容
 
-引擎模型按顺序原样收到会话新用户消息的文本，以及附件的句柄文本；它收不到 Harness 的 `system` 提示、工具 schema、运行时上下文或更早的历史，这些已由引擎对话自己持有。
+引擎模型按顺序原样收到会话新用户消息的文本，以及文件句柄和受支持的图片。它收不到 Harness 的 `system` 提示、工具 schema、运行时上下文或更早的历史，这些已由引擎对话自己持有。
 
 #### Token 影响
 
@@ -148,7 +148,7 @@ kind: "package-reference"
 <a id="known-limitations-and-deferred-work"></a>
 
 - **引擎会话的 fork 无法继续** —— fork 继承了源会话的引擎对话，会在其第一个步骤以 `HARNESS_ENGINE_FORK_UNSUPPORTED` 失败。
-- **只支持文本与文件引用** —— 引擎路由声明只接受文本输入，因此 Web 会拒绝向它们发送图片提示；其他内容以 `HARNESS_ENGINE_UNSUPPORTED_CONTENT` 失败。
+- **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会在轮次中收到会话的图片；其余模型收到替代文本。其他内容以 `HARNESS_ENGINE_UNSUPPORTED_CONTENT` 失败。
 - **引擎运行中的输入需要等待** —— 引导消息会在当前轮结束后作为下一轮发给引擎。
 - **引擎工具调用显示为推理行** —— 引擎调用没有结构化的工具卡片。
 - **Harness 压缩不作用于引擎会话** —— 引擎自己管理上下文；引擎 preset 不挂载压缩。

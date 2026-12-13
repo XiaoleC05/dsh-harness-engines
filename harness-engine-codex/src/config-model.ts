@@ -5,8 +5,88 @@
  * @module
  */
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
+
+/** Most cached files kept; one process reads a handful of config and catalog paths. */
+const MAX_CACHED_FILES = 8
+
+/** One file's text and the state it was read from. */
+interface CachedText {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly text: string
+}
+
+/** One parsed JSON document and the state it was read from. */
+interface CachedDocument {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly value: unknown
+}
+
+/**
+ * File contents by absolute path. The catalog is read on every model query (selection, roster,
+ * resolution), so each file is read and parsed once per change instead of once per query.
+ */
+const texts = new Map<string, CachedText>()
+const documents = new Map<string, CachedDocument>()
+
+/**
+ * Forget the cached contents of one file, or of every file.
+ * @param file - absolute path whose entry is dropped; omission drops all.
+ */
+export function invalidateCodexConfig(file?: string): void {
+  if (file === undefined) {
+    texts.clear()
+    documents.clear()
+    return
+  }
+  texts.delete(file)
+  documents.delete(file)
+}
+
+/** Read one file, reusing the text while its modification time and size are unchanged. */
+function readText(file: string): string | undefined {
+  try {
+    const stats = statSync(file)
+    const cached = texts.get(file)
+    if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.text
+    const text = readFileSync(file, 'utf8')
+    if (texts.size >= MAX_CACHED_FILES) {
+      const oldest = texts.keys().next()
+      if (oldest.done !== true) texts.delete(oldest.value)
+    }
+    texts.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, text })
+    return text
+  } catch (error: unknown) {
+    // A missing file or a partial write keeps the route's models.
+    void error
+    texts.delete(file)
+    return undefined
+  }
+}
+
+/** Read and parse one JSON file, reusing the document while the file is unchanged. */
+function readDocument(file: string): unknown {
+  try {
+    const stats = statSync(file)
+    const cached = documents.get(file)
+    if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value
+    const value: unknown = JSON.parse(readFileSync(file, 'utf8'))
+    if (documents.size >= MAX_CACHED_FILES) {
+      const oldest = documents.keys().next()
+      if (oldest.done !== true) documents.delete(oldest.value)
+    }
+    documents.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value })
+    return value
+  } catch (error: unknown) {
+    // A missing catalog or a partial write keeps the route's efforts.
+    void error
+    documents.delete(file)
+    return undefined
+  }
+}
 
 /** The model named by a Codex `config.toml`. */
 export interface CodexConfigModel {
@@ -67,7 +147,7 @@ export function codexModelFromConfig(text: string): CodexConfigModel | undefined
  * Read one model's advertised efforts from a CC Switch Codex catalog document.
  * @param value - parsed catalog JSON.
  * @param modelId - the top-level Codex model id.
- * @returns that model's efforts, or undefined when the catalog has no matching row with a level.
+ * @returns that model's efforts and context window, or undefined when neither is available.
  */
 export function codexCatalogModel(value: unknown, modelId: string): CodexCatalogModel | undefined {
   if (typeof value !== 'object' || value === null) return undefined
@@ -87,9 +167,9 @@ export function codexCatalogModel(value: unknown, modelId: string): CodexCatalog
       if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort)
     }
   }
-  if (efforts.length === 0) return undefined
   const preferred = text(Reflect.get(row, 'default_reasoning_level'))
   const contextWindow = widest(positiveNumber(Reflect.get(row, 'context_window')), positiveNumber(Reflect.get(row, 'max_context_window')))
+  if (efforts.length === 0 && contextWindow === undefined) return undefined
   return {
     efforts,
     ...preferred !== undefined && efforts.includes(preferred) ? { defaultEffort: preferred } : {},
@@ -104,14 +184,8 @@ export function codexCatalogModel(value: unknown, modelId: string): CodexCatalog
  * @returns that model's efforts, or undefined when the file is missing, invalid, or has no matching row.
  */
 export function readCodexCatalogModel(file: string, modelId: string): CodexCatalogModel | undefined {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    return codexCatalogModel(parsed, modelId)
-  } catch (error: unknown) {
-    // A missing catalog or a partial write keeps the route's efforts.
-    void error
-    return undefined
-  }
+  const parsed = readDocument(file)
+  return parsed === undefined ? undefined : codexCatalogModel(parsed, modelId)
 }
 
 /**
@@ -120,16 +194,12 @@ export function readCodexCatalogModel(file: string, modelId: string): CodexCatal
  * @returns the model, or undefined when the file is missing, unreadable, or has no top-level model.
  */
 export function readCodexConfigFile(file: string): CodexConfigModel | undefined {
-  try {
-    const found = codexModelFromConfig(readFileSync(file, 'utf8'))
-    if (found?.catalogFile === undefined) return found
-    const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile)
-    return { ...found, catalogFile }
-  } catch (error: unknown) {
-    // A missing file or a partial write keeps the configured models.
-    void error
-    return undefined
-  }
+  const text = readText(file)
+  if (text === undefined) return undefined
+  const found = codexModelFromConfig(text)
+  if (found?.catalogFile === undefined) return found
+  const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile)
+  return { ...found, catalogFile }
 }
 
 function scalar(raw: string): string | undefined {
@@ -160,8 +230,8 @@ function scalar(raw: string): string | undefined {
 }
 
 function positiveInteger(value: string | undefined): number | undefined {
-  if (value === undefined || !/^[1-9]\d*$/u.test(value)) return undefined
-  const parsed = Number(value)
+  if (value === undefined || !/^[1-9](?:_?\d)*$/u.test(value)) return undefined
+  const parsed = Number(value.replaceAll('_', ''))
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 

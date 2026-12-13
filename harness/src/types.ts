@@ -67,6 +67,9 @@ export interface HarnessPermissionPolicy {
   readonly fallback: HarnessPermissionMode
 }
 
+/** Input modality an engine model accepts; the vocabulary mirrors `ModelModality` of `ctx.llm`. */
+export type HarnessEngineModality = 'text' | 'image'
+
 /** One model an engine route lists in the model catalog. */
 export interface HarnessEngineModel {
   /** Engine model id passed to the engine. */
@@ -79,6 +82,12 @@ export interface HarnessEngineModel {
   readonly efforts?: readonly string[]
   /** Effort used when a Session selects none; must be one of `efforts`. */
   readonly defaultEffort?: string
+  /**
+   * Input modalities the model accepts; omission declares text only.
+   * A model that lists `image` receives the Session's images in its turn, and the route advertises
+   * image input to the host, which then admits image prompts for it.
+   */
+  readonly inputModalities?: readonly HarnessEngineModality[]
 }
 
 /** One provider route an engine answers. */
@@ -156,10 +165,40 @@ export interface HarnessEnginePermissionRequest {
 /** The answer to one engine permission request. */
 export type HarnessEnginePermissionDecision = 'allow' | 'deny'
 
+/** One image of a Session's new input, read from the host's attachment store for one engine turn. */
+export interface HarnessEngineImage {
+  /** Media type of `data`, such as `image/png`. */
+  readonly mediaType: string
+  /** Exact request bytes the engine receives. */
+  readonly data: Uint8Array
+  /** Encoded width in pixels. */
+  readonly width: number
+  /** Encoded height in pixels. */
+  readonly height: number
+  /** Display name of the attachment, when it has one. */
+  readonly name?: string
+  /**
+   * Absolute host path of the stored image, when the attachment backend is host-file-backed.
+   * Engines that address images by path use it; engines that inline bytes use `data`.
+   */
+  readonly path?: string
+}
+
+/** A text part or an image in the order it appeared in the Session. */
+export type HarnessEngineInput = string | HarnessEngineImage
+
 /** One engine turn's input and the callbacks through which the engine reports it. */
 export interface HarnessEngineTurnRequest {
+  /** Interleaved input. Older hosts provide only the text and image lists. */
+  readonly content?: readonly HarnessEngineInput[]
   /** Text parts of the new Session input, in order. */
   readonly text: readonly string[]
+  /**
+   * Images of the new Session input, in message order; empty when the input carries none.
+   * The route's model declares image input, otherwise the host replaces every image with text
+   * before the turn and this list stays empty.
+   */
+  readonly images: readonly HarnessEngineImage[]
   /** Model reasoning effort for the turn, when the Session chose one. */
   readonly reasoningEffort?: string
   /** Turn cancellation; the engine stops the turn and resolves `cancelled`. */

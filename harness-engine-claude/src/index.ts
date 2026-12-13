@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { openClaudeConversation, type ClaudeConversationSpec } from './conversation.ts'
-import { readClaudeSettingsEffort, readClaudeSettingsFile, type ClaudeSettingsEffort, type ClaudeSettingsModel } from './settings-models.ts'
+import { readClaudeSettingsEffort, readClaudeSettingsFile, invalidateClaudeSettings, type ClaudeSettingsEffort, type ClaudeSettingsModel } from './settings-models.ts'
 
 export const name = 'harness-engine-claude'
 export const inject = ['harness', 'subprocess']
@@ -33,6 +33,11 @@ export interface ModelConfig {
   efforts?: string[]
   /** Effort used when a Session selects none; one of `efforts`. */
   defaultEffort?: string
+  /**
+   * Input modalities the model accepts; omission declares text only.
+   * A model that lists `image` receives the Session's images as Anthropic image blocks.
+   */
+  inputModalities?: ('text' | 'image')[]
 }
 
 /** One provider route of the engine. */
@@ -122,6 +127,7 @@ const Model: z<ModelConfig> = z.object({
   contextWindow: z.natural().min(1).description('Combined request and response context in tokens.'),
   efforts: z.array(z.string().min(1)).default([]).description('Selectable reasoning efforts passed to --effort.'),
   defaultEffort: z.string().min(1).description('Effort used when a session selects none.'),
+  inputModalities: z.array(z.union(['text', 'image'] as const)).default(['text']).description('Input modalities the model accepts.'),
 })
 
 const Route: z<RouteConfig> = z.object({
@@ -162,6 +168,7 @@ function listedModels(models: readonly ModelConfig[]): HarnessEngineRoute['model
     ...model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow },
     ...model.efforts === undefined || model.efforts.length === 0 ? {} : { efforts: model.efforts },
     ...model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort },
+    inputModalities: model.inputModalities ?? ['text'],
   }))
 }
 
@@ -175,8 +182,8 @@ function effortFor(
   effort: ClaudeSettingsEffort,
   fallbackDefault: string | undefined,
 ): string | undefined {
-  const preferred = effort.byModel[modelId] ?? effort.effortLevel ?? fallbackDefault
-  return preferred !== undefined && declared.includes(preferred) ? preferred : undefined
+  return [effort.byModel[modelId], effort.effortLevel, fallbackDefault]
+    .find(value => value !== undefined && declared.includes(value))
 }
 
 function withPolicy(
@@ -196,6 +203,7 @@ function withPolicy(
       contextWindow: model.contextWindow,
       ...declared.length === 0 ? {} : { efforts: declared },
       ...defaultEffort === undefined ? {} : { defaultEffort },
+      inputModalities: known?.inputModalities ?? policy?.inputModalities ?? ['text'],
     }
   })
 }
@@ -296,6 +304,8 @@ function watchSettings(ctx: Context, engine: string, file: string, routes: Recor
       if (timer !== undefined) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = undefined
+        // A write that keeps the file's size and modification time must still reach the catalog.
+        invalidateClaudeSettings(file)
         const next = catalogKey(routes)
         if (next === previous) return
         previous = next
@@ -307,6 +317,13 @@ function watchSettings(ctx: Context, engine: string, file: string, routes: Recor
     ctx.logger.warn(`harness-engine-claude "${engine}": not watching ${file}: ${detail}`)
     return
   }
+  // A watcher failure arrives asynchronously; an unhandled `error` event would take the host down.
+  watcher.on('error', (error: unknown) => {
+    ctx.logger.warn(`harness-engine-claude "${engine}": stopped watching ${file}: %o`, error)
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+    watcher.close()
+  })
   ctx.effect(() => () => {
     if (timer !== undefined) clearTimeout(timer)
     watcher.close()
@@ -329,6 +346,6 @@ function claudeChildEnv(env: NodeJS.ProcessEnv | undefined, settingsFile: string
 
 function catalogKey(routes: Record<string, HarnessEngineRoute>): string {
   return Object.entries(routes).map(([provider, route]) =>
-    `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}`).join('\n')}`,
+    `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n')}`,
   ).join('\n')
 }

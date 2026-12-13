@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Mount one row per ACP agent CLI that runs as a Session harness, such as Antigravity (`agy acp`) or Grok Build (`grok agent stdio`). A Session bound to that row's preset keeps one agent process and one ACP session. Each model step is one `session/prompt` turn, so the agent keeps its context between messages and resumes the recorded session after a restart or an idle release. The CLI keeps its own sign-in and tools; the row chooses the command, model, and permission answers.
+Mount one row per ACP agent CLI that runs as a Session harness, such as Antigravity (`agy acp`) or Grok Build (`grok agent stdio`). A Session using one of that row's provider routes keeps one agent process and one ACP session. Each model step is one `session/prompt` turn, so the agent keeps its context between messages and resumes the recorded session after a restart or an idle release. The CLI keeps its own sign-in and tools; the row chooses the command, model, and permission answers.
 
 ## Table of Contents
 
@@ -53,7 +53,7 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 | `configOptions` | none | ACP session configuration options that receive the model id (`model`) and the effort (`effort`) |
 | `authenticate` | none | Authentication method used once when the agent answers `auth_required` |
 | `resume` | `[resume, load]` | Methods tried in order to reopen a recorded ACP session |
-| `routes` | required | Provider routes, each with a display name, `env`, `credentialEnv` (credential references by variable name), and models with optional `default`, `contextWindow`, `efforts`, and `defaultEffort` |
+| `routes` | required | Provider routes, each with a display name, `env`, `credentialEnv` (credential references by variable name), and models with optional `default`, `contextWindow`, `efforts`, `defaultEffort`, and `inputModalities` |
 | `auxiliaryRoute` | none | Route answering auxiliary requests such as Session titles |
 | `permission` | `workspace-write: ask`, `danger-full-access: allow`, fallback `reject` | Answer to permission requests by the Session's permission preset |
 | `idleTimeoutMs` | `1800000` | Idle time after which a Session's agent process is released |
@@ -66,7 +66,9 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 ### What a Session gets
 
-The first step of a Session starts the agent, initializes ACP without client file or terminal capabilities, creates an ACP session in the Session's directory, and applies the model and effort. Each step sends the Session's new input as text blocks. Agent message chunks become answer text, thought chunks become reasoning, and tool calls become reasoning lines. A permission request is answered by the harness policy; `allow` and `reject` select the agent's one-time option, never an always option.
+The first step of a Session starts the agent, initializes ACP without client file or terminal capabilities, creates an ACP session in the Session's directory, and applies the model and effort. Each step preserves the order of text and supported image blocks. Agent message chunks become answer text, thought chunks become reasoning, and tool calls become reasoning lines. A permission request is answered by the harness policy; `allow` and `reject` select the agent's one-time option, and cancel if that option is unavailable.
+
+If the model selector offers an exact `<model>-<effort>` variant and there is no separate configured effort selector, the engine selects the variant when opening or resuming the Session.
 
 ### Failure and recovery
 
@@ -112,7 +114,7 @@ The agent starts through `ctx.subprocess` with the route's `env` and resolved cr
 <a id="model-experience"></a>
 ## Model Experience
 
-Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input unchanged as ACP text blocks.
+Indirectly, through [`dsh-harness`](../harness/README.md#model-experience), which selects each turn's input; this package sends that input as ordered ACP text and image blocks.
 
 #### KV Cache effect
 
@@ -123,6 +125,7 @@ The agent process and its ACP session persist between turns, so the agent can re
 <a id="known-limitations-and-deferred-work"></a>
 
 - **No client capabilities** — the agent uses its own file, terminal, and tool implementations; Harness MCP servers are not forwarded.
+- **Images need a declared model and an agent that accepts them** — a model that lists `image` in `inputModalities` sends image blocks in `session/prompt`; an agent that does not advertise `promptCapabilities.image` receives text in their place.
 - **No token usage** — ACP reports context size, not request tokens, so engine turns record no usage.
 - **Plans and mode changes are not shown** — only message text, thoughts, and tool calls reach the Session.
 - **One process per Session** — concurrent engine Sessions each run their own agent process.

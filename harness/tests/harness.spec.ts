@@ -12,11 +12,11 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import HarnessService from '../src/index.ts'
 import type { Config } from '../src/index.ts'
-import type { HarnessEngine, HarnessEngineConversation, HarnessEngineOpenRequest } from '../src/types.ts'
+import type { HarnessEngine, HarnessEngineConversation, HarnessEngineImage, HarnessEngineOpenRequest } from '../src/types.ts'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
@@ -53,11 +53,13 @@ function textOf(content: readonly { readonly type: string; readonly text?: strin
 interface EngineLog {
   readonly opens: HarnessEngineOpenRequest[]
   readonly turns: string[][]
+  readonly images: HarnessEngineImage[][]
+  readonly aborted: boolean[]
   readonly conversations: HarnessEngineConversation[]
 }
 
 /** An engine whose conversations echo each turn's input and report one tool call. */
-function fakeEngine(log: EngineLog): HarnessEngine {
+function fakeEngine(log: EngineLog, options: { hang?: boolean } = {}): HarnessEngine {
   return {
     id: 'fake',
     displayName: 'Fake Engine',
@@ -68,6 +70,7 @@ function fakeEngine(log: EngineLog): HarnessEngine {
         models: [
           { id: 'm1', name: 'M1' },
           { id: 'm2', name: 'M2', contextWindow: 256_000 },
+          { id: 'm3', name: 'M3', inputModalities: ['text', 'image'] },
         ],
         env: {},
         credentialEnv: {},
@@ -89,16 +92,51 @@ function fakeEngine(log: EngineLog): HarnessEngine {
         },
         turn: (turn) => {
           log.turns.push([...turn.text])
+          log.images.push([...turn.images])
           turn.delivered()
           turn.emit({ kind: 'tool', callId: 'call-1', title: 'Read file', toolKind: 'read', status: 'pending' })
           turn.emit({ kind: 'tool', callId: 'call-1', title: '', toolKind: 'read', status: 'completed' })
           turn.emit({ kind: 'text', text: `engine:${request.model}:${turn.text.join('|')}` })
+          if (options.hang === true) {
+            // A turn that only ends when the caller cancels it.
+            return new Promise((resolve) => {
+              turn.signal.addEventListener('abort', () => {
+                log.aborted.push(true)
+                resolve({ kind: 'cancelled' })
+              }, { once: true })
+            })
+          }
           return Promise.resolve({ kind: 'completed' })
         },
       }
       log.conversations.push(conversation)
       return Promise.resolve(conversation)
     },
+  }
+}
+
+/** One durable image reference with the bytes the fake attachment store returns. */
+const IMAGE_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+
+function imageBlock(): { type: 'image', attachment: { attachmentId: never, mediaType: 'image/png', bytes: number, width: number, height: number, name?: string } } {
+  return {
+    type: 'image',
+    attachment: {
+      attachmentId: brandString<never>('sha256:0123456789abcdef'),
+      mediaType: 'image/png',
+      bytes: IMAGE_BYTES.length,
+      width: 2,
+      height: 2,
+      name: 'shot.png',
+    },
+  }
+}
+
+/** The two attachment reads an engine route uses, answered without a stored object. */
+function fakeAttachments(): { imageHostPath: () => string | undefined, readImageRequest: (ref: { mediaType: string, width: number, height: number }) => Promise<{ data: Uint8Array, mediaType: string, width: number, height: number }> } {
+  return {
+    imageHostPath: () => undefined,
+    readImageRequest: ref => Promise.resolve({ data: IMAGE_BYTES, mediaType: ref.mediaType, width: ref.width, height: ref.height }),
   }
 }
 
@@ -116,14 +154,14 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
-async function harness(options: { config?: Config; presets?: readonly string[] } = {}): Promise<Harness> {
+async function harness(options: { config?: Config; presets?: readonly string[]; attachments?: boolean; hang?: boolean } = {}): Promise<Harness> {
   const ctx = new Context()
   contexts.push(ctx)
   ctx.baseUrl = new URL('./', import.meta.url).href
   await ctx.plugin(Loader)
   ctx.loader.builtins.group = Group
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(AgentPresets, { default: 'standard' })
   for (const id of options.presets ?? ['standard', 'harness-fake']) {
     await ctx.plugin({
@@ -131,12 +169,13 @@ async function harness(options: { config?: Config; presets?: readonly string[] }
       async* apply(child: Context) { yield await child.agentPresets.register({ id, plugins: [] }) },
     })
   }
+  if (options.attachments === true) ctx.provide('attachments', fakeAttachments())
   await ctx.plugin(HarnessService, options.config ?? {})
   ctx.llm.registerAdapter(['alpha', 'beta'], new EchoAdapter())
-  const log: EngineLog = { opens: [], turns: [], conversations: [] }
+  const log: EngineLog = { opens: [], turns: [], images: [], aborted: [], conversations: [] }
   const engine = ctx.plugin({
     inject: ['harness'],
-    apply: (child: Context) => { child.harness.registerEngine(fakeEngine(log)) },
+    apply: (child: Context) => { child.harness.registerEngine(fakeEngine(log, { hang: options.hang })) },
   })
   await engine
   return { ctx, log, engine }
@@ -156,6 +195,11 @@ async function agentOn(ctx: Context, id: string, preset: string, provider: strin
 
 async function send(agent: Agent, text: string): Promise<void> {
   agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+  await agent.whenIdle()
+}
+
+async function sendContent(agent: Agent, content: readonly ContentBlock[]): Promise<void> {
+  agent.followup(createUserMessage({ content: [...content], source: { kind: 'user' } }))
   await agent.whenIdle()
 }
 
@@ -267,6 +311,96 @@ describe('harness engines', () => {
     await engine.dispose()
     expect(ctx.llm.listProviders().map(provider => provider.id)).not.toContain('fake')
     await expect(closed).resolves.toBeUndefined()
+  })
+
+  it('serializes overlapping turns, skips cancelled waiters and advances the delivery cursor', async () => {
+    const { ctx, log } = await harness({ hang: true })
+    const agent = await agentOn(ctx, 'engine-overlap', 'standard', 'fake', 'm1')
+    const messages = ['first', 'second'].map(text => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    const stream = (count: number, signal?: AbortSignal) => ctx.llm.stream({
+      provider: 'fake', model: 'm1', sessionId: agent.id, messages: messages.slice(0, count), signal,
+    })[Symbol.asyncIterator]()
+    const first = stream(1)
+    const cancelled = new AbortController()
+    const waiter = stream(2, cancelled.signal)
+    const next = stream(2)
+    const started = first.next()
+    const waiting = waiter.next()
+    const following = next.next()
+    await started
+    await tick()
+    expect(log.turns).toEqual([['first']])
+    cancelled.abort()
+    expect(await waiting).toMatchObject({ value: { type: 'finish', reason: { kind: 'aborted' } } })
+    await first.return?.()
+    await following
+    await next.return?.()
+    expect(log.opens).toHaveLength(1)
+    expect(log.turns).toEqual([['first'], ['second']])
+    expect(log.aborted).toEqual([true, true])
+  })
+
+  it('cancels the engine turn when the consumer stops reading', async () => {
+    const { ctx, log } = await harness({ hang: true })
+    const agent = await agentOn(ctx, 'engine-abandon', 'harness-fake', 'fake', 'm1')
+
+    for await (const _chunk of ctx.llm.stream({
+      provider: 'fake',
+      model: 'm1',
+      sessionId: agent.id,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })],
+    })) {
+      break
+    }
+    await tick()
+    expect(log.turns).toEqual([['hello']])
+    expect(log.aborted).toEqual([true])
+    expect(agent.session.deriveMessages().some(message => message.role === 'assistant')).toBe(false)
+  })
+})
+
+describe('engine image input', () => {
+  it('advertises the modalities each model declares', async () => {
+    const { ctx } = await harness()
+    await expect(ctx.llm.resolveModelInfo('fake', 'm3')).resolves.toMatchObject({ inputModalities: ['text', 'image'] })
+    await expect(ctx.llm.resolveModelInfo('fake', 'm1')).resolves.toMatchObject({ inputModalities: ['text'] })
+    await expect(ctx.llm.listModels('fake')).resolves.toMatchObject([
+      { id: 'm1', inputModalities: ['text'] },
+      { id: 'm2', inputModalities: ['text'] },
+      { id: 'm3', inputModalities: ['text', 'image'] },
+    ])
+  })
+
+  it('carries the images of the new input into the turn of a model that declares image input', async () => {
+    const { ctx, log } = await harness({ attachments: true })
+    const agent = await agentOn(ctx, 'image-1', 'harness-fake', 'fake', 'm3')
+
+    await sendContent(agent, [{ type: 'text', text: 'look' }, imageBlock()])
+    expect(log.turns).toEqual([['look']])
+    expect(log.images[0]).toHaveLength(1)
+    expect(log.images[0]?.[0]).toMatchObject({ mediaType: 'image/png', width: 2, height: 2, name: 'shot.png' })
+    expect([...(log.images[0]?.[0]?.data ?? [])]).toEqual([...IMAGE_BYTES])
+    expect(assistantTexts(agent)).toEqual(['engine:m3:look'])
+  })
+
+  it('sends text in place of an image the model does not accept', async () => {
+    const { ctx, log } = await harness({ attachments: true })
+    const agent = await agentOn(ctx, 'image-2', 'harness-fake', 'fake', 'm1')
+
+    await sendContent(agent, [{ type: 'text', text: 'look' }, imageBlock()])
+    expect(log.images).toEqual([[]])
+    expect(log.turns[0]?.join('|')).toContain('image omitted because this model accepts text only')
+    expect(assistantTexts(agent)).toHaveLength(1)
+  })
+
+  it('advances the delivery cursor for an image-only message', async () => {
+    const { ctx, log } = await harness({ attachments: true })
+    const agent = await agentOn(ctx, 'image-3', 'harness-fake', 'fake', 'm3')
+
+    await sendContent(agent, [imageBlock()])
+    await sendContent(agent, [{ type: 'text', text: 'next' }])
+    expect(log.images[0]).toHaveLength(1)
+    expect(log.turns).toEqual([[], ['next']])
   })
 })
 

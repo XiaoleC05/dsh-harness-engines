@@ -5,13 +5,13 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import HarnessService from 'dsh-harness'
+import HarnessService from '../../harness/src/index.ts'
 import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -53,7 +53,7 @@ async function rig(options: { permission?: codex.PermissionConfig; resume?: 'fai
   ctx.loader.builtins.group = Group
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(JsonlSessionPersistence, { root: sessions, compression: 'none' })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(AgentPresets, { default: 'harness-mock' })
   await ctx.plugin({
     inject: ['agentPresets'],
@@ -67,6 +67,7 @@ async function rig(options: { permission?: codex.PermissionConfig; resume?: 'fai
     preset: 'harness-mock',
     command: process.execPath,
     args: [mockCodex],
+    cancelGraceMs: 500,
     ...options.configFile === undefined ? {} : { configFile: options.configFile },
     ...options.permission === undefined ? {} : { permission: options.permission },
     routes: {
@@ -112,6 +113,19 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness Codex engine', () => {
+  it('releases a process that ignores interruption and resumes on the next turn', { timeout: TIMEOUT }, async () => {
+    const { create, starts, state } = await rig()
+    const { agent } = await create('codex-interrupt')
+    const pending = send(agent, 'hang')
+    await vi.waitFor(() => expect(existsSync(join(state, 'busy'))).toBe(true), { timeout: 10_000 })
+    agent.cancel({ kind: 'user' })
+    await pending
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'aborted' } })
+    await send(agent, 'next')
+    expect(texts(agent).at(-1)).toBe('resumed:next')
+    expect(starts()).toHaveLength(2)
+  })
+
   it('keeps one app-server across turns and resumes the recorded thread', { timeout: TIMEOUT }, async () => {
     const { ctx, create, starts } = await rig()
     const handle = await create('codex-turns')
@@ -128,6 +142,27 @@ describe('harness Codex engine', () => {
     await send(resumed.agent, 'third')
     expect(texts(resumed.agent).at(-1)).toBe('resumed:third')
     expect(starts()).toHaveLength(2)
+  })
+
+  it('interrupts a delayed start by id and keeps the acknowledged thread', { timeout: TIMEOUT }, async () => {
+    const { create, starts, state } = await rig()
+    const { agent } = await create('codex-late')
+    const pending = send(agent, 'late-start')
+    await vi.waitFor(() => expect(existsSync(join(state, 'busy'))).toBe(true), { timeout: 10_000 })
+    agent.cancel({ kind: 'user' })
+    await pending
+    await send(agent, 'next')
+    expect(texts(agent).at(-1)).toBe('fresh:next')
+    expect(starts()).toHaveLength(1)
+    expect((await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/delivered')).toHaveLength(2)
+  })
+
+  it('keeps the final message after a streamed item and ignores a stale completion', async () => {
+    const { create } = await rig()
+    const { agent } = await create('codex-mixed')
+    await send(agent, 'mixed')
+    expect(texts(agent)).toEqual(['partial fresh:mixed'])
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
   })
 
   it('accepts a command when the harness policy allows it', { timeout: TIMEOUT }, async () => {
@@ -168,9 +203,20 @@ describe('harness Codex engine', () => {
     expect((await ctx.llm.listModels('mock')).map(model => model.id)).toEqual(['m1'])
   })
 
+  it('uses a catalog window even when efforts come from the route', async () => {
+    const root = directory('dsh-codex-window-')
+    const file = join(root, 'config.toml')
+    writeFileSync(join(root, 'catalog.json'), JSON.stringify({ models: [{ id: 'm1', context_window: 800000 }] }))
+    writeFileSync(file, 'model = "m1"\nmodel_catalog_json = "catalog.json"\nmodel_context_window = 200_000\n')
+    const { ctx } = await rig({ configFile: file })
+    const info = await ctx.llm.resolveModelInfo('mock', 'm1')
+    expect(info.context?.contextWindow).toBe(800_000)
+    expect(info.reasoning?.defaultEffort).toBe('high')
+  })
+
   it('lists only the efforts the catalog model advertises', async () => {
     const root = directory('dsh-codex-catalog-')
-    const catalog = join(root, 'catalog.json')
+    const catalog = join(directory('dsh-codex-external-'), 'catalog.json')
     const file = join(root, 'config.toml')
     writeFileSync(catalog, JSON.stringify({
       models: [{
@@ -192,6 +238,15 @@ describe('harness Codex engine', () => {
     expect(resolved.reasoning?.defaultEffort).toBe('high')
     expect(resolved.context).toEqual({ contextWindow: 872_000 })
     expect(starts()).toEqual([])
+    const updated = new Promise<string>((resolve) => {
+      ctx.on('llm/models-updated', (provider) => { resolve(provider) })
+    })
+    writeFileSync(catalog, JSON.stringify({
+      models: [{ slug: 'switch-model', supported_reasoning_levels: [{ effort: 'medium' }] }],
+    }))
+    expect(await updated).toBe('mock')
+    const changed = await ctx.llm.resolveModelInfo('mock', 'switch-model')
+    expect(changed.reasoning?.efforts.map(level => level.id)).toEqual(['medium'])
   })
 
   it('fails the turn when the recorded thread cannot be resumed', { timeout: TIMEOUT }, async () => {

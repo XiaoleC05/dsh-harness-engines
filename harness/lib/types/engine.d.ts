@@ -24,6 +24,8 @@ export declare class EngineRoute {
     /** The adapter registered on `ctx.llm` for every route of the engine. */
     readonly adapter: LlmAdapter;
     private readonly entries;
+    private readonly pending;
+    private readonly active;
     private closing;
     /**
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
@@ -44,6 +46,7 @@ export declare class EngineRoute {
      * @returns the turn's chunks.
      */
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    private runTurn;
     /**
      * Close the conversation of one Session, when this engine holds one.
      * @param agent - Agent whose conversation is released; a later replacement under the same id is untouched.
@@ -63,7 +66,27 @@ export declare class EngineRoute {
     private directoryOf;
     private environment;
     private newInput;
-    private textOf;
+    /**
+     * Append one Session message's content to the turn input. An image the route's model does not
+     * accept, and an image the Session already offloaded, become text the engine can still read.
+     * @param content - blocks of one user message.
+     * @param options - the request, naming the route and model the turn runs on.
+     * @param signal - cancellation of the image reads.
+     * @param parts - text and images in message order.
+     */
+    private collect;
+    /** Whether the route's model declares image input. */
+    private acceptsImages;
+    /** Absolute host path of one stored image, when the attachment backend is host-file-backed. */
+    private imageHostPath;
+    /**
+     * Read one image from the host's attachment store in the request version the route asks for.
+     * @param ref - durable normalized attachment reference.
+     * @param options - the request, naming the route and model the turn runs on.
+     * @param signal - cancellation of the read.
+     * @returns the bytes and metadata the engine turn carries.
+     */
+    private imageOf;
     private decide;
     private auxiliary;
 }

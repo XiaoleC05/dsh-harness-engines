@@ -4,8 +4,75 @@
  * The reader never starts the CLI and does not return other fields.
  * @module
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+/** Most cached files kept; one process reads a handful of config and catalog paths. */
+const MAX_CACHED_FILES = 8;
+/**
+ * File contents by absolute path. The catalog is read on every model query (selection, roster,
+ * resolution), so each file is read and parsed once per change instead of once per query.
+ */
+const texts = new Map();
+const documents = new Map();
+/**
+ * Forget the cached contents of one file, or of every file.
+ * @param file - absolute path whose entry is dropped; omission drops all.
+ */
+export function invalidateCodexConfig(file) {
+    if (file === undefined) {
+        texts.clear();
+        documents.clear();
+        return;
+    }
+    texts.delete(file);
+    documents.delete(file);
+}
+/** Read one file, reusing the text while its modification time and size are unchanged. */
+function readText(file) {
+    try {
+        const stats = statSync(file);
+        const cached = texts.get(file);
+        if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size)
+            return cached.text;
+        const text = readFileSync(file, 'utf8');
+        if (texts.size >= MAX_CACHED_FILES) {
+            const oldest = texts.keys().next();
+            if (oldest.done !== true)
+                texts.delete(oldest.value);
+        }
+        texts.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, text });
+        return text;
+    }
+    catch (error) {
+        // A missing file or a partial write keeps the route's models.
+        void error;
+        texts.delete(file);
+        return undefined;
+    }
+}
+/** Read and parse one JSON file, reusing the document while the file is unchanged. */
+function readDocument(file) {
+    try {
+        const stats = statSync(file);
+        const cached = documents.get(file);
+        if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size)
+            return cached.value;
+        const value = JSON.parse(readFileSync(file, 'utf8'));
+        if (documents.size >= MAX_CACHED_FILES) {
+            const oldest = documents.keys().next();
+            if (oldest.done !== true)
+                documents.delete(oldest.value);
+        }
+        documents.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value });
+        return value;
+    }
+    catch (error) {
+        // A missing catalog or a partial write keeps the route's efforts.
+        void error;
+        documents.delete(file);
+        return undefined;
+    }
+}
 /**
  * Read the top-level model from Codex config text.
  * Lines inside `[tables]` are ignored, so provider credentials there are not catalog fields.
@@ -50,7 +117,7 @@ export function codexModelFromConfig(text) {
  * Read one model's advertised efforts from a CC Switch Codex catalog document.
  * @param value - parsed catalog JSON.
  * @param modelId - the top-level Codex model id.
- * @returns that model's efforts, or undefined when the catalog has no matching row with a level.
+ * @returns that model's efforts and context window, or undefined when neither is available.
  */
 export function codexCatalogModel(value, modelId) {
     if (typeof value !== 'object' || value === null)
@@ -76,10 +143,10 @@ export function codexCatalogModel(value, modelId) {
                 efforts.push(effort);
         }
     }
-    if (efforts.length === 0)
-        return undefined;
     const preferred = text(Reflect.get(row, 'default_reasoning_level'));
     const contextWindow = widest(positiveNumber(Reflect.get(row, 'context_window')), positiveNumber(Reflect.get(row, 'max_context_window')));
+    if (efforts.length === 0 && contextWindow === undefined)
+        return undefined;
     return {
         efforts,
         ...preferred !== undefined && efforts.includes(preferred) ? { defaultEffort: preferred } : {},
@@ -93,15 +160,8 @@ export function codexCatalogModel(value, modelId) {
  * @returns that model's efforts, or undefined when the file is missing, invalid, or has no matching row.
  */
 export function readCodexCatalogModel(file, modelId) {
-    try {
-        const parsed = JSON.parse(readFileSync(file, 'utf8'));
-        return codexCatalogModel(parsed, modelId);
-    }
-    catch (error) {
-        // A missing catalog or a partial write keeps the route's efforts.
-        void error;
-        return undefined;
-    }
+    const parsed = readDocument(file);
+    return parsed === undefined ? undefined : codexCatalogModel(parsed, modelId);
 }
 /**
  * Read the top-level model from a Codex `config.toml` file.
@@ -109,18 +169,14 @@ export function readCodexCatalogModel(file, modelId) {
  * @returns the model, or undefined when the file is missing, unreadable, or has no top-level model.
  */
 export function readCodexConfigFile(file) {
-    try {
-        const found = codexModelFromConfig(readFileSync(file, 'utf8'));
-        if (found?.catalogFile === undefined)
-            return found;
-        const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile);
-        return { ...found, catalogFile };
-    }
-    catch (error) {
-        // A missing file or a partial write keeps the configured models.
-        void error;
+    const text = readText(file);
+    if (text === undefined)
         return undefined;
-    }
+    const found = codexModelFromConfig(text);
+    if (found?.catalogFile === undefined)
+        return found;
+    const catalogFile = isAbsolute(found.catalogFile) ? found.catalogFile : resolve(dirname(file), found.catalogFile);
+    return { ...found, catalogFile };
 }
 function scalar(raw) {
     if (raw.startsWith('\'')) {
@@ -152,9 +208,9 @@ function scalar(raw) {
     return cleaned.length === 0 ? undefined : cleaned;
 }
 function positiveInteger(value) {
-    if (value === undefined || !/^[1-9]\d*$/u.test(value))
+    if (value === undefined || !/^[1-9](?:_?\d)*$/u.test(value))
         return undefined;
-    const parsed = Number(value);
+    const parsed = Number(value.replaceAll('_', ''));
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 function positiveNumber(value) {

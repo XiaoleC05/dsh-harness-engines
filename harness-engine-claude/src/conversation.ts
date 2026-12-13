@@ -56,7 +56,7 @@ interface ActiveTurn {
   readonly request: HarnessEngineTurnRequest
   readonly done: PromiseWithResolvers<HarnessEngineTurnOutcome>
   sawText: boolean
-  sawReasoning: boolean
+  readonly streamed: Set<string>
 }
 
 /**
@@ -154,7 +154,6 @@ class ClaudeSession {
   private initRequestId: string | undefined
   private protocolSettled = false
   private pendingDelivered: (() => void) | undefined
-  private readonly ready: PromiseWithResolvers<string>
   private readonly protocolReady: PromiseWithResolvers<void>
   private readonly decoder = new StringDecoder('utf8')
   private buffer = ''
@@ -170,8 +169,6 @@ class ClaudeSession {
     private readonly stdin: Writable,
     stdout: Readable,
   ) {
-    this.ready = Promise.withResolvers<string>()
-    this.ready.promise.catch(() => {})
     this.protocolReady = Promise.withResolvers<void>()
     this.protocolReady.promise.catch(() => {})
     const exited = child.done.then(
@@ -179,9 +176,12 @@ class ClaudeSession {
       (error: unknown) => { this.spec.warn(`${spec.displayName} process failed`, error) },
     )
     this.closed = exited.then(() => undefined)
+    stdin.on('error', (error: Error) => { this.fail(error) })
     stdout.on('data', (chunk: Buffer | string) => { this.onData(chunk) })
     stdout.on('error', (error: Error) => { this.fail(error) })
     this.closed.then(() => {
+      const turn = this.active
+      if (turn !== undefined) turn.done.resolve(this.closedOutcome(turn.request))
       this.fail(new ClaudeEngineError(`${spec.displayName} ended before its session was ready.`, 'HARNESS_ENGINE_START_FAILED'))
     }, () => {})
   }
@@ -198,7 +198,6 @@ class ClaudeSession {
     const resumeId = request.resume?.externalSessionId
     if (resumeId !== undefined && this.sessionId === undefined) {
       this.sessionId = resumeId
-      this.ready.resolve(resumeId)
     }
     const requestId = randomUUID()
     this.initRequestId = requestId
@@ -241,36 +240,48 @@ class ClaudeSession {
     if (this.disposal !== undefined || !this.protocolSettled) {
       return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} is not running.` }
     }
+    // An already cancelled step never reaches the process, so its input stays undelivered for the next turn.
+    if (request.signal.aborted) return { kind: 'cancelled' }
     const done = Promise.withResolvers<HarnessEngineTurnOutcome>()
-    this.active = { request, done, sawText: false, sawReasoning: false }
-    const message: Record<string, unknown> = {
-      type: 'user',
-      message: { role: 'user', content: request.text.map(text => ({ type: 'text', text })) },
-    }
-    if (this.sessionId !== undefined) message.session_id = this.sessionId
-    writeLine(this.stdin, message)
-    this.noteDelivered(request)
-    const onAbort = (): void => {
-      writeLine(this.stdin, {
-        type: 'control_request',
-        request_id: randomUUID(),
-        request: { subtype: 'interrupt' },
-      })
-    }
-    request.signal.addEventListener('abort', onAbort, { once: true })
-    if (request.signal.aborted) onAbort()
     let timer: ReturnType<typeof setTimeout> | undefined
-    const cancelTimer = new Promise<HarnessEngineTurnOutcome>((resolve) => {
-      if (!request.signal.aborted) {
-        request.signal.addEventListener('abort', () => {
-          timer = setTimeout(() => { resolve({ kind: 'cancelled' }) }, this.spec.cancelGraceMs)
-        }, { once: true })
+    const timedOut = Promise.withResolvers<void>()
+    const onAbort = (): void => {
+      timer = setTimeout(() => timedOut.resolve(), this.spec.cancelGraceMs)
+      try {
+        writeLine(this.stdin, {
+          type: 'control_request',
+          request_id: randomUUID(),
+          request: { subtype: 'interrupt' },
+        })
+      } catch (error: unknown) {
+        this.spec.warn(`${this.spec.displayName} interrupt failed`, error)
+        timedOut.resolve()
       }
-    })
+    }
     try {
-      return await Promise.race([done.promise, this.closed.then(() => this.closedOutcome(request)), cancelTimer])
+      // Every step that can throw runs inside the block that clears the active turn.
+      this.active = { request, done, sawText: false, streamed: new Set() }
+      const content = (request.content ?? [...request.text, ...request.images]).map(part =>
+        typeof part === 'string' ? { type: 'text', text: part } : {
+          type: 'image',
+          source: { type: 'base64', media_type: part.mediaType, data: Buffer.from(part.data).toString('base64') },
+        })
+      const message: Record<string, unknown> = {
+        type: 'user',
+        message: { role: 'user', content },
+      }
+      if (this.sessionId !== undefined) message.session_id = this.sessionId
+      writeLine(this.stdin, message)
+      this.noteDelivered(request)
+      request.signal.addEventListener('abort', onAbort, { once: true })
+      if (request.signal.aborted) onAbort()
+      const outcome = await Promise.race([done.promise, timedOut.promise])
+      if (outcome !== undefined) return outcome
+      await this.close()
+      return { kind: 'cancelled' }
     } finally {
       this.active = undefined
+      this.pendingDelivered = undefined
       if (timer !== undefined) clearTimeout(timer)
       request.signal.removeEventListener('abort', onAbort)
     }
@@ -331,10 +342,9 @@ class ClaudeSession {
       const id = textOf(message.session_id)
       if (id !== undefined && this.sessionId === undefined) {
         this.sessionId = id
-        this.ready.resolve(id)
       }
       this.markProtocolReady()
-      this.pendingDelivered?.()
+      if (this.sessionId !== undefined) this.pendingDelivered?.()
       return
     }
     if (type === 'control_request') {
@@ -364,19 +374,22 @@ class ClaudeSession {
 
   private onStream(turn: ActiveTurn, event: unknown): void {
     const record = objectOf(event)
+    if (record?.type === 'message_start') turn.streamed.clear()
     const delta = objectOf(record?.delta)
     if (record?.type !== 'content_block_delta' || delta === undefined) return
+    const index = typeof record.index === 'number' ? record.index : '*'
     if (delta.type === 'text_delta') {
       const text = textOf(delta.text)
       if (text === undefined) return
       turn.sawText = true
+      turn.streamed.add(`text:${index}`)
       turn.request.emit({ kind: 'text', text })
       return
     }
     if (delta.type === 'thinking_delta') {
       const text = textOf(delta.thinking) ?? textOf(delta.text)
       if (text === undefined) return
-      turn.sawReasoning = true
+      turn.streamed.add(`reasoning:${index}`)
       turn.request.emit({ kind: 'reasoning', text })
     }
   }
@@ -385,16 +398,18 @@ class ClaudeSession {
     const record = objectOf(message)
     const content = record?.content
     if (!Array.isArray(content)) return
-    for (const block of content) {
+    for (const [index, block] of content.entries()) {
       const item = objectOf(block)
       if (item === undefined) continue
-      if (item.type === 'text' && !turn.sawText) {
+      if (item.type === 'text') {
+        if (turn.streamed.has(`text:${index}`) || turn.streamed.delete('text:*')) continue
         const text = textOf(item.text)
         if (text !== undefined) {
           turn.sawText = true
           turn.request.emit({ kind: 'text', text })
         }
-      } else if ((item.type === 'thinking' || item.type === 'reasoning') && !turn.sawReasoning) {
+      } else if (item.type === 'thinking' || item.type === 'reasoning') {
+        if (turn.streamed.has(`reasoning:${index}`) || turn.streamed.delete('reasoning:*')) continue
         const text = textOf(item.thinking) ?? textOf(item.text)
         if (text !== undefined) turn.request.emit({ kind: 'reasoning', text })
       } else if (item.type === 'tool_use') {
@@ -403,11 +418,15 @@ class ClaudeSession {
         turn.request.emit({ kind: 'tool', callId, title: name, toolKind: 'execute', status: 'completed' })
       }
     }
+    turn.streamed.clear()
   }
 
   private onResult(turn: ActiveTurn, message: Record<string, unknown>): void {
     const id = textOf(message.session_id)
-    if (id !== undefined) this.sessionId = id
+    if (id !== undefined) {
+      this.sessionId = id
+      this.pendingDelivered?.()
+    }
     if (turn.request.signal.aborted) {
       turn.done.resolve({ kind: 'cancelled' })
       return
@@ -443,7 +462,7 @@ class ClaudeSession {
           title: textOf(request?.tool_name) ?? 'tool',
         })
       const input = objectOf(request?.input) ?? {}
-      response = decision === 'allow'
+      response = decision === 'allow' && turn !== undefined && turn === this.active && !turn.request.signal.aborted
         ? { behavior: 'allow', updatedInput: input }
         : { behavior: 'deny', message: `${this.spec.displayName} denied this tool.` }
     }
@@ -484,7 +503,6 @@ class ClaudeSession {
       this.protocolSettled = true
       this.protocolReady.reject(error)
     }
-    if (this.sessionId === undefined) this.ready.reject(error)
     this.active?.done.resolve({
       kind: 'failed',
       code: 'HARNESS_ENGINE_TURN_FAILED',

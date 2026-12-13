@@ -12,7 +12,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import HarnessService from 'dsh-harness'
+import HarnessService from '../../harness/src/index.ts'
 import { createUserMessage, type Message, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -57,7 +57,7 @@ async function rig(options: { env?: Record<string, string>; engine?: Partial<acp
   ctx.loader.builtins.group = Group
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(JsonlSessionPersistence, { root: sessions, compression: 'none' })
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
   await ctx.plugin(AgentPresets, { default: 'harness-mock' })
   await ctx.plugin({
     inject: ['agentPresets'],
@@ -174,6 +174,13 @@ describe('harness ACP engine', () => {
     expect(await lastTurnEnd(resumed.agent)).toMatchObject({ reason: { kind: 'error', error: { code: 'HARNESS_ENGINE_SESSION_LOST' } } })
   })
 
+  it('uses an advertised model variant when the agent encodes effort in its model id', { timeout: TIMEOUT }, async () => {
+    const { create } = await rig({ env: { MOCK_VARIANTS: '1' }, engine: { configOptions: { model: 'model', effort: 'effort' } } })
+    const { agent } = await create('acp-variant', 'high')
+    await send(agent, 'hello')
+    expect(textOf(assistants(agent)[0])).toBe('turn 1: hello model=m1-high effort=-')
+  })
+
   it('passes the model and effort as process arguments', { timeout: TIMEOUT }, async () => {
     const { create } = await rig({
       engine: {
@@ -184,6 +191,13 @@ describe('harness ACP engine', () => {
     const { agent } = await create('acp-argv', 'high')
     await send(agent, 'hello')
     expect(textOf(assistants(agent)[0])).toBe('turn 1: hello model=m1 effort=high')
+  })
+
+  it.each(['allow', 'reject'] as const)('never makes a permanent permission choice for %s', { timeout: TIMEOUT }, async (fallback) => {
+    const { create } = await rig({ env: { MOCK_PERMANENT_ONLY: '1' }, engine: { permission: { fallback } } })
+    const { agent } = await create('acp-once')
+    await send(agent, 'needs-permission')
+    expect(textOf(assistants(agent)[0])).toContain('permission=cancelled')
   })
 
   it.each([
