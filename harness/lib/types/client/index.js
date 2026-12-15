@@ -2,10 +2,12 @@ import { SETTINGS_CHANNEL } from "../preferences.js";
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { EnginePane, EngineRow } from "./EngineMenu.js";
 import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID } from "./EnginePanel.js";
-import { ComposerContext, SessionRouteLabel } from "./SessionRouteLabel.js";
-import { SubagentBar } from "./SubagentBar.js";
-import { observeProcesses } from "./processes.js";
-import { de, en, es, fr, ja, NS, pt, ru, zh } from "./locales.js";
+import { SessionRouteLabel } from "./SessionRouteLabel.js";
+import { registerActivities } from "./processes.js";
+import { registerContextReadings } from "./context.js";
+import { makeOperationsRequest } from "./operation-request.js";
+import { registerCatalogScope } from "./catalog-scope.js";
+import { en, NS, zh } from "./locales.js";
 import { engineChoices, visibleProviderIds } from "./route.js";
 /** Client services required to mount the engine row and header. */
 export const inject = [
@@ -23,11 +25,11 @@ export const inject = [
  * @param ctx - client root context.
  */
 export function apply(ctx) {
-    ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'harness: dictionaries');
+    ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'harness: dictionaries');
     const catalog = createSnapshotStore(null);
     const connection = ctx.get('connection');
-    const request = async (method, data = null) => {
-        const result = await connection.rpc.call(SETTINGS_CHANNEL, method, data);
+    const request = async (method, data = null, signal) => {
+        const result = await connection.rpc.call(SETTINGS_CHANNEL, method, data, signal);
         if (!result.ok)
             throw new Error(result.error.code);
         return result.value;
@@ -46,6 +48,12 @@ export function apply(ctx) {
         });
     };
     const actions = {
+        request: makeOperationsRequest(ctx, async (method, data, signal) => {
+            const result = await request(method, data, signal);
+            if (method === 'add-engine' || method === 'remove-engine' || method === 'provider')
+                refresh();
+            return result;
+        }),
         load: async () => await request('load'),
         save: async (preferences, revision) => {
             const result = await request('save', { preferences, revision });
@@ -65,10 +73,11 @@ export function apply(ctx) {
             : await ctx.remote.subagents.selectModelByUser({ childSessionId: sessionId, ...selection });
         return response.ok ? null : `${response.error.code}: ${response.error.message}`;
     };
-    ctx.slots.inject('conversation.input.model.leading', () => ctx.slots.register({
-        name: 'conversation.input.model.leading',
+    ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+        name: 'conversation.input.model.options',
         id: 'harness-engine',
         locale: NS,
+        inject: () => ({ hooks: { catalog } }),
     }, EngineRow));
     ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
         name: 'conversation.input.model.pane',
@@ -79,9 +88,7 @@ export function apply(ctx) {
             selectEngine: selection => selectEngine(sessionId, selection),
         }),
     }, EnginePane));
-    const sessionStatus = (sessionId) => ({
-        hooks: { catalog, processes: observeProcesses(ctx, sessionId) },
-    });
+    const sessionStatus = () => ({ hooks: { catalog } });
     ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
         name: 'conversation.session.header.actions',
         id: 'harness-route',
@@ -89,35 +96,20 @@ export function apply(ctx) {
         locale: NS,
         inject: sessionStatus,
     }, SessionRouteLabel));
-    ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-        name: 'conversation.session.header.utilities',
-        id: 'harness-subagents',
-        order: -20,
-        locale: NS,
-        inject: (sessionId) => ({ hooks: { processes: observeProcesses(ctx, sessionId) } }),
-    }, SubagentBar));
-    ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-        name: 'conversation.composer.dock',
-        id: 'harness-context',
-        order: 100,
-        locale: NS,
-        inject: sessionStatus,
-    }, ComposerContext));
-    // Resident sidebar entry: the engine roster of the Session the main column shows.
+    registerContextReadings(ctx);
+    registerActivities(ctx);
+    // Sidebar entry opens a root-scoped global console; it never injects a session.
     const panelLabel = () => ctx.locale.bind(NS)('panel.title');
     ctx.slots.inject('main', () => ctx.slots.register({
         name: 'main',
         key: PANEL_ID,
         locale: NS,
-        children: { 'harness.panel': { kind: 'single', scope: 'session-maybe' } },
+        children: { 'harness.panel': { kind: 'single', scope: 'root' } },
     }, EnginePanelFrame));
     ctx.slots.inject('harness.panel', () => ctx.slots.register({
         name: 'harness.panel',
         locale: NS,
-        inject: (sessionId) => ({
-            hooks: { catalog }, actions,
-            ...sessionId === undefined ? {} : { selectModel: selection => selectEngine(sessionId, selection) },
-        }),
+        inject: () => ({ hooks: { catalog }, actions }),
     }, EnginePanelBody));
     ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
         name: 'sidebar.panellist',
@@ -126,15 +118,19 @@ export function apply(ctx) {
         locale: NS,
         label: panelLabel,
     }, EnginePanelIcon));
-    const scope = {
-        visibleProviders: (sessionId, selection, groups) => visibleProviderIds(engineChoices(ctx.sessions.binding(sessionId)?.session.projections.faceOf('harnessEngines').getSnapshot()), selection?.provider, groups),
+    const roster = (id) => catalog.getSnapshot()?.engines
+        ?? engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot());
+    registerCatalogScope(ctx, roster, {
+        visibleProviders: (sessionId, selection, groups) => visibleProviderIds(roster(sessionId), selection?.provider, groups),
         watch: (sessionId, onChange) => {
             const face = ctx.sessions.binding(sessionId)?.session.projections.faceOf('harnessEngines');
-            return face === undefined ? () => { } : face.subscribe(onChange);
+            const offRoster = face?.subscribe(onChange);
+            const offCatalog = catalog.subscribe(onChange);
+            return () => {
+                offCatalog();
+                offRoster?.();
+            };
         },
-    };
-    ctx.inject(['modelDirectories'], (child) => {
-        child.effect(() => child.modelDirectories.registerCatalogScope(scope), 'harness: catalog providers');
     });
 }
 //# sourceMappingURL=index.js.map

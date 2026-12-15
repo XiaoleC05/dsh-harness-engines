@@ -5,7 +5,7 @@
  */
 /** Engine id of the native DeepSeek Agent loop. */
 export const NATIVE_ENGINE_ID = 'deepseek-harness';
-export { formatContextWindow } from "../context-window.js";
+export { formatContextWindow, formatTokenCount } from "../context-window.js";
 /** Pane key of the engine list inside the composer model menu. */
 export const ENGINE_PANE_KEY = 'harness-engine';
 /** Older model catalog responses carry the route's context limit only in its selector badge. */

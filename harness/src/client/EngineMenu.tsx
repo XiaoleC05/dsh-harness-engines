@@ -21,7 +21,8 @@ export interface EnginePaneInjected {
 }
 
 /** Full props of the engine summary row. */
-export type EngineRowProps = PropsRuntime<'conversation.input.model.leading'> & PropsLocale<typeof NS>
+export type EngineRowProps = PropsRuntime<'conversation.input.model.options'> & PropsLocale<typeof NS>
+  & InjectFace<Pick<EnginePaneInjected, 'hooks'>>
 
 /** Full props of the engine list pane. */
 export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'>
@@ -33,11 +34,11 @@ export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'>
  * @param props - roster, pane navigation, and locale.
  * @returns the row when the host published an engine roster.
  */
-export function EngineRow({ useProjection, locked, openPane, t }: EngineRowProps): ReactNode {
+export function EngineRow({ useProjection, useCatalog, locked, openPane, t }: EngineRowProps): ReactNode {
   const roster = useProjection('harnessEngines')
   const selection = useProjection('modelSelection')
   const lock = useProjection('modelSelectionLock')
-  const engines = roster?.engines ?? []
+  const engines = useCatalog(catalog => catalog?.engines) ?? roster?.engines ?? []
   const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider)
   if (engines.length === 0 || active === undefined) return null
   return (
@@ -46,13 +47,15 @@ export function EngineRow({ useProjection, locked, openPane, t }: EngineRowProps
       role="menuitem"
       className={css.summary}
       data-model-menu-pane={ENGINE_PANE_KEY}
-      disabled={locked}
+      disabled={locked || !!lock?.selection}
+      title={lock?.selection ? t('panel.locked') : undefined}
       aria-label={t('engine.aria', { engine: active.name })}
       onClick={() => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }) }}
     >
       <span className={css.label}>{t('engine.menu')}</span>
       <span className={css.value}>{active.name}</span>
-      <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />
+      {lock?.selection ? <span className={css.value}>{t('engine.locked')}</span>
+        : <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />}
     </button>
   )
 }
@@ -76,7 +79,7 @@ export function EnginePane({
   if (engines.length === 0) return null
   const choose = (id: string): void => {
     const engine = engines.find(entry => entry.id === id)
-    if (engine === undefined || pending) return
+    if (engine === undefined || pending || locked || lock?.selection) return
     const pick = pickEngine(engine, engines, selection, catalog?.groups ?? [])
     if (pick.action === 'close') {
       dismiss()
@@ -102,7 +105,8 @@ export function EnginePane({
             role="menuitemradio"
             aria-checked={selected}
             className={css.option}
-            disabled={locked || pending}
+            disabled={locked || !!lock?.selection || pending}
+            title={lock?.selection ? t('panel.locked') : undefined}
             autoFocus={selected}
             onClick={() => { choose(engine.id) }}
           >

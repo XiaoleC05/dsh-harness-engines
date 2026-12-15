@@ -13,7 +13,7 @@ export interface EnginePaneInjected {
     selectEngine: (selection: RouteSelection) => Promise<string | null>;
 }
 /** Full props of the engine summary row. */
-export type EngineRowProps = PropsRuntime<'conversation.input.model.leading'> & PropsLocale<typeof NS>;
+export type EngineRowProps = PropsRuntime<'conversation.input.model.options'> & PropsLocale<typeof NS> & InjectFace<Pick<EnginePaneInjected, 'hooks'>>;
 /** Full props of the engine list pane. */
 export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'> & PropsLocale<typeof NS> & InjectFace<EnginePaneInjected>;
 /**
@@ -21,7 +21,7 @@ export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'> & Pr
  * @param props - roster, pane navigation, and locale.
  * @returns the row when the host published an engine roster.
  */
-export declare function EngineRow({ useProjection, locked, openPane, t }: EngineRowProps): ReactNode;
+export declare function EngineRow({ useProjection, useCatalog, locked, openPane, t }: EngineRowProps): ReactNode;
 /**
  * List engines and record the chosen engine's model.
  * @param props - roster, catalog, selection, and locale.

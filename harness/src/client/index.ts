@@ -1,6 +1,6 @@
 /**
- * Browser half of the harness plugin: the composer engine row and the session header chip.
- * The host plugin publishes `harnessEngines`; this entry renders it.
+ * Browser half of the harness plugin: composer engine row, session header chip,
+ * and the root-scoped global engine console.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
@@ -8,9 +8,10 @@ import { SETTINGS_CHANNEL, type EngineActions, type EngineDocument } from '../pr
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import type { ModelCatalogScope } from '@deepseek-ai/dsh-client-ui-model-selection/client'
+import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
@@ -19,10 +20,12 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneInjected } from './EngineMenu.tsx'
 import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID, type EnginePanelInjected } from './EnginePanel.tsx'
-import { ComposerContext, SessionRouteLabel, type SessionStatusInjected } from './SessionRouteLabel.tsx'
-import { SubagentBar } from './SubagentBar.tsx'
-import { observeProcesses } from './processes.ts'
-import { de, en, es, fr, ja, NS, pt, ru, zh } from './locales.ts'
+import { SessionRouteLabel, type SessionStatusInjected } from './SessionRouteLabel.tsx'
+import { registerActivities } from './processes.ts'
+import { registerContextReadings } from './context.ts'
+import { makeOperationsRequest } from './operation-request.ts'
+import { registerCatalogScope } from './catalog-scope.ts'
+import { en, NS, zh } from './locales.ts'
 import type {} from './panel-slots.ts'
 import { engineChoices, visibleProviderIds, type ModelCatalogSnapshot, type RouteSelection } from './route.ts'
 
@@ -43,11 +46,11 @@ export const inject = [
  * @param ctx - client root context.
  */
 export function apply(ctx: Context): void {
-  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'harness: dictionaries')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'harness: dictionaries')
   const catalog = createSnapshotStore<ModelCatalogSnapshot | null>(null)
   const connection = ctx.get('connection') as ConnectionHandle
-  const request = async (method: string, data: unknown = null) => {
-    const result = await connection.rpc.call(SETTINGS_CHANNEL, method, data)
+  const request = async (method: string, data: unknown = null, signal?: AbortSignal) => {
+    const result = await connection.rpc.call(SETTINGS_CHANNEL, method, data, signal)
     if (!result.ok) throw new Error(result.error.code)
     return result.value
   }
@@ -64,6 +67,11 @@ export function apply(ctx: Context): void {
     })
   }
   const actions: EngineActions = {
+    request: makeOperationsRequest(ctx, async (method, data, signal) => {
+      const result = await request(method, data, signal)
+      if (method === 'add-engine' || method === 'remove-engine' || method === 'provider') refresh()
+      return result
+    }),
     load: async () => await request('load') as EngineDocument,
     save: async (preferences, revision) => {
       const result = await request('save', { preferences, revision }) as EngineDocument
@@ -85,10 +93,11 @@ export function apply(ctx: Context): void {
     return response.ok ? null : `${response.error.code}: ${response.error.message}`
   }
 
-  ctx.slots.inject('conversation.input.model.leading', () => ctx.slots.register({
-    name: 'conversation.input.model.leading',
+  ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+    name: 'conversation.input.model.options',
     id: 'harness-engine',
     locale: NS,
+    inject: () => ({ hooks: { catalog } }),
   }, EngineRow))
   ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
     name: 'conversation.input.model.pane',
@@ -99,9 +108,7 @@ export function apply(ctx: Context): void {
       selectEngine: selection => selectEngine(sessionId, selection),
     }),
   }, EnginePane))
-  const sessionStatus = (sessionId: SessionId): SessionStatusInjected => ({
-    hooks: { catalog, processes: observeProcesses(ctx, sessionId) },
-  })
+  const sessionStatus = (): SessionStatusInjected => ({ hooks: { catalog } })
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
     id: 'harness-route',
@@ -109,36 +116,21 @@ export function apply(ctx: Context): void {
     locale: NS,
     inject: sessionStatus,
   }, SessionRouteLabel))
-  ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-    name: 'conversation.session.header.utilities',
-    id: 'harness-subagents',
-    order: -20,
-    locale: NS,
-    inject: (sessionId) => ({ hooks: { processes: observeProcesses(ctx, sessionId) } }),
-  }, SubagentBar))
-  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-    name: 'conversation.composer.dock',
-    id: 'harness-context',
-    order: 100,
-    locale: NS,
-    inject: sessionStatus,
-  }, ComposerContext))
+  registerContextReadings(ctx)
+  registerActivities(ctx)
 
-  // Resident sidebar entry: the engine roster of the Session the main column shows.
+  // Sidebar entry opens a root-scoped global console; it never injects a session.
   const panelLabel = (): string => ctx.locale.bind(NS)('panel.title')
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
     key: PANEL_ID,
     locale: NS,
-    children: { 'harness.panel': { kind: 'single', scope: 'session-maybe' } },
+    children: { 'harness.panel': { kind: 'single', scope: 'root' } },
   }, EnginePanelFrame))
   ctx.slots.inject('harness.panel', () => ctx.slots.register({
     name: 'harness.panel',
     locale: NS,
-    inject: (sessionId): EnginePanelInjected => ({
-      hooks: { catalog }, actions,
-      ...sessionId === undefined ? {} : { selectModel: selection => selectEngine(sessionId, selection) },
-    }),
+    inject: (): EnginePanelInjected => ({ hooks: { catalog }, actions }),
   }, EnginePanelBody))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
@@ -148,18 +140,18 @@ export function apply(ctx: Context): void {
     label: panelLabel,
   }, EnginePanelIcon))
 
-  const scope: ModelCatalogScope = {
-    visibleProviders: (sessionId, selection, groups) => visibleProviderIds(
-      engineChoices(ctx.sessions.binding(sessionId)?.session.projections.faceOf('harnessEngines').getSnapshot()),
-      selection?.provider,
-      groups,
-    ),
+  const roster = (id: SessionId) => catalog.getSnapshot()?.engines
+    ?? engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot())
+  registerCatalogScope(ctx, roster, {
+    visibleProviders: (sessionId, selection, groups) => visibleProviderIds(roster(sessionId), selection?.provider, groups),
     watch: (sessionId, onChange) => {
       const face = ctx.sessions.binding(sessionId)?.session.projections.faceOf('harnessEngines')
-      return face === undefined ? () => {} : face.subscribe(onChange)
+      const offRoster = face?.subscribe(onChange)
+      const offCatalog = catalog.subscribe(onChange)
+      return () => {
+        offCatalog()
+        offRoster?.()
+      }
     },
-  }
-  ctx.inject(['modelDirectories'], (child) => {
-    child.effect(() => child.modelDirectories.registerCatalogScope(scope), 'harness: catalog providers')
   })
 }

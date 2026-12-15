@@ -36,7 +36,7 @@ kind: "package-reference"
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `nativeDefault` | 无 | 引擎按钮切回 DeepSeek Harness 时记录的模型；省略时按钮改选目录中不属于任何引擎的模型 |
+| `nativeDefault` | 无 | 引擎按钮切回 DeepSeek Harness 时的默认模型；在未配置显式 `auxiliaryRoute` 的引擎上，它是已保存原生偏好之后的首个辅助候选。省略时，菜单与辅助调用选择目录中不属于任何引擎的原生模型 |
 | `mcp` | `{ enabled: true }` | 提供给引擎会话的工具端点。`tools` 替换默认名单；`enabled: false` 时不提供端点 |
 
 ### 选择 Harness 与模型
@@ -51,7 +51,7 @@ kind: "package-reference"
 - `api-session/model-selecting` 拒绝不同的选择，因此 `session.selectModel` 在记录任何内容之前以 `session/model-locked` 拒绝。不发出该事件的 Host 仍会在下一步以 `HARNESS_MODEL_LOCKED` 失败。
 - `modelSelectionLock` 投影携带已绑定的选择；Web 模型选择器把该会话的模型显示为只读，并撤下 `/model`。
 
-首轮之前可以在侧栏「引擎」页应用模型。面板还可将引擎默认模型、空闲释放时间和外部模型设置保存到当前 profile。恢复会话时会从日志中还原绑定，编辑默认值不会改变已有绑定。面板显示本机 CC Switch 供应商，可打开桌面应用切换。
+首轮之前请在输入框旁的模型菜单选择本会话的模型。侧栏「引擎」打开独立的全局控制台，可查看全部会话的活跃任务、引擎健康与最近调用，并保存全局引擎默认模型、空闲释放时间和外部模型设置到当前 profile；它不会改动任何当前会话。「诊断与运维」必须先显式选择目标会话。恢复会话时会从日志中还原绑定，编辑默认值不会改变已有绑定。控制台显示本机 CC Switch 供应商，可打开桌面应用切换。
 
 对话输入框右下角会在数据可用时显示上下文用量和上限，悬停数字可查看剩余量，宿主提供明细时可点击占用环展开。
 
@@ -65,9 +65,10 @@ kind: "package-reference"
 
 - 每个会话一个对话：在第一个步骤打开，并一直复用，直到会话的 Agent 离开、空闲超时释放它或其进程结束。之后的步骤用 `request.resume` 重新打开已记录的对话。
 - 同一会话中的轮次依次执行。每轮按消息顺序接收上次送达后的用户文本、文件句柄和受支持的图片。运行时快照与通知留在宿主中。
-- 引擎的正文与推理流入助手消息；引擎的每次工具调用会在推理块中加入一行开始与一行结果。
+- 引擎的正文与推理以原生块流入助手消息。引擎自己执行的工具实时记录为 `tool/call` 与 `tool/result`，由 DSH 原生工具卡渲染，状态为「工具调用」而不是回答文本或推理行；它们不进入模型工具列表，因此宿主不会重复执行。经回环 MCP 桥执行的 `dsh.*` 工具保留原名和原生卡片，不重复记录。
+- 上下文占用取最近一次模型请求的输入侧（未缓存输入 + 缓存读取 + 缓存写入），不含尚未进入下一次请求的输出；单轮累计计费另计。若引擎只给出多调用轮次的累计值，该值只记入计费，不冒充最近一次占用，由宿主按会话估算补位。容量优先取引擎上报的有效窗口，否则取路由配置。
 - 引擎路由从不重试失败的请求，因为重试会重新发送引擎可能已经执行过的输入。
-- 辅助请求（如会话标题）发往引擎的 `auxiliaryRoute`，否则以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。
+- 辅助请求（如会话标题、压缩、时间线或插件的 `pro-prompt`）与没有存活会话的一次性模型调用不启动引擎对话。显式 `auxiliaryRoute` 优先；否则依次使用 `enginePreferences` 中 `deepseek-harness` 的已保存原生 `preferred` 模型、`nativeDefault`、宿主 `agentDefaultModel` 当前默认模型、目录中第一个不属于外部引擎的原生模型，并核对候选的提供方与模型仍在目录中。请求保留系统提示、消息、采样参数、工具、取消信号、`sessionId` 与 `purpose`，只移除外部引擎的 `reasoningEffort`。没有任何可用原生路由时以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。显式辅助路由不得指向自己或经其他引擎成环。
 - 权限请求使用为会话当前权限预设配置的模式：`allow`、`reject` 或 `ask`；`ask` 通过 `ctx.approval` 询问用户，没有组合应答方时拒绝。
 
 ### 引擎会话里的插件工具
@@ -93,7 +94,7 @@ kind: "package-reference"
 | 文件 | 职责 |
 |---|---|
 | [`src/index.ts`](src/index.ts) | `HarnessService`：引擎注册表、绑定守卫、模型选择拒绝、引擎名册 |
-| [`src/client/index.ts`](src/client/index.ts) | 客户端插件：引擎行、引擎面板和会话标题 |
+| [`src/client/index.ts`](src/client/index.ts) | 客户端插件：引擎行、全局引擎控制台和会话标题 |
 | [`src/engine.ts`](src/engine.ts) | 引擎路由适配器、按会话的对话池、轮次输入、chunk 组装、权限桥接 |
 | [`src/records.ts`](src/records.ts) | 插件记录以及 `modelSelectionLock` 与 `harnessEngineSessions` 投影 |
 | [`src/error.ts`](src/error.ts) | 失败代码 |
@@ -165,7 +166,7 @@ kind: "package-reference"
 - **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会在轮次中收到会话的图片；其余模型收到替代文本。其他内容以 `HARNESS_ENGINE_UNSUPPORTED_CONTENT` 失败。
 - **名单之外的插件工具仍留给宿主** —— 文件、shell、子代理、目标与展示类工具只在原生步骤中运行，引擎使用自己的对应工具。`mcp.tools` 可扩展或替换挂载的名字。
 - **引擎运行中的输入需要等待** —— 引导消息会在当前轮结束后作为下一轮发给引擎。
-- **引擎工具调用显示为推理行** —— 引擎调用没有结构化的工具卡片。
+- **外部工具卡片不还原完整参数** —— 引擎自有的工具调用以原生卡片显示状态和标题（`harness_external`），`dsh.*` 桥接工具保留自己的结构化卡片；各引擎未上报的参数与输出不会补写。工具卡锚定在记录时的事件位置，与原生 step 内逐个工具调用完全相同的交错排版需宿主提供分段投影。
 - **Harness 压缩不作用于引擎会话** —— 引擎自己管理上下文；引擎 preset 不挂载压缩。
 - **在空白引擎会话中选择的模型会成为全局默认** —— `session.selectModel` 会保存它；对齐会把之后新建的会话切换到匹配的 Harness 或 `nativeDefault`。
 - **对话属于单个进程** —— 对话池属于一个 Host 进程；跨重启时由引擎自己的存储保存对话。

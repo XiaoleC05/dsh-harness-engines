@@ -1,1 +1,1 @@
-{"version":3,"file":"panel-slots.d.ts","sourceRoot":"","sources":["../../../src/client/panel-slots.ts"],"names":[],"mappings":"AAOA,OAAO,QAAQ,yCAAyC,CAAC;IACvD,UAAU,OAAO;QACf;;;;WAIG;QACH,eAAe,EAAE;YAAE,IAAI,EAAE,QAAQ,CAAC;YAAC,KAAK,EAAE,eAAe,CAAA;SAAE,CAAA;KAC5D;CACF"}
+{"version":3,"file":"panel-slots.d.ts","sourceRoot":"","sources":["../../../src/client/panel-slots.ts"],"names":[],"mappings":"AAMA,OAAO,QAAQ,yCAAyC,CAAC;IACvD,UAAU,OAAO;QACf;;;WAGG;QACH,eAAe,EAAE;YAAE,IAAI,EAAE,QAAQ,CAAC;YAAC,KAAK,EAAE,MAAM,CAAA;SAAE,CAAA;KACnD;CACF"}

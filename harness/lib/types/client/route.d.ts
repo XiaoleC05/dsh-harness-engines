@@ -5,7 +5,7 @@
  */
 /** Engine id of the native DeepSeek Agent loop. */
 export declare const NATIVE_ENGINE_ID = "deepseek-harness";
-export { formatContextWindow } from '../context-window.ts';
+export { formatContextWindow, formatTokenCount } from '../context-window.ts';
 /** Pane key of the engine list inside the composer model menu. */
 export declare const ENGINE_PANE_KEY = "harness-engine";
 /** One engine the composer row can apply by selecting its model. */

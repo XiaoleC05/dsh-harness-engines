@@ -1,6 +1,6 @@
 /**
- * Browser half of the harness plugin: the composer engine row and the session header chip.
- * The host plugin publishes `harnessEngines`; this entry renders it.
+ * Browser half of the harness plugin: composer engine row, session header chip,
+ * and the root-scoped global engine console.
  */
 import type { Context } from '@deepseek-ai/cordis';
 /** Client services required to mount the engine row and header. */

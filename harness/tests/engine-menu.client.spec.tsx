@@ -6,7 +6,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneProps, type EngineRowProps } from '../src/client/EngineMenu.tsx'
-import { ComposerContext, SessionRouteLabel, type SessionRouteLabelProps } from '../src/client/SessionRouteLabel.tsx'
+import { SessionRouteLabel, type SessionRouteLabelProps } from '../src/client/SessionRouteLabel.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import type { ModelCatalogSnapshot } from '../src/client/route.ts'
 
@@ -28,6 +28,7 @@ function rowProps(provider = 'deepseek-official'): EngineRowProps {
   return {
     sessionId: brandString<SessionId>('root'),
     locked: false,
+    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(catalog),
     openPane: vi.fn(),
     dismiss: vi.fn(),
     reportFailure: vi.fn(),
@@ -75,7 +76,7 @@ it('records the chosen engine model and reports a refusal', async () => {
   expect(props.dismiss).not.toHaveBeenCalled()
 })
 
-it('keeps the route and processes in the header and the context reading in the composer', () => {
+it('only renders a route in the header, leaving context and activities to DSH', () => {
   const store = createSnapshotStore<ModelCatalogSnapshot | null>(catalog)
   const props = {
     ...rowProps('claude-code'),
@@ -83,23 +84,37 @@ it('keeps the route and processes in the header and the context reading in the c
       ? { engines }
       : { lastUsed: null, next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } },
     useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(store.getSnapshot()),
-    useProcesses: (select: (value: object) => unknown) => select({
-      engine: { engine: 'Claude Code', busy: true, children: 2, contextWindow: 200_000, contextUsed: 75000 }, jobs: 1,
-    }),
     useSession: (select: (value: { subagent: null }) => unknown) => select({ subagent: null }),
     useSessions: (select: (value: { byId: object }) => unknown) => select({ byId: {} }),
     t: makeTranslate(en),
   } as SessionRouteLabelProps
   render(<SessionRouteLabel {...props} />)
   expect(screen.getByText('Claude Code · MiniMax-M4 · High').getAttribute('aria-label')).toBe('Current Claude Code · MiniMax-M4 · High')
-  expect(screen.getByLabelText('Background 2')).toBeTruthy()
-  expect(screen.getByLabelText('Children 2')).toBeTruthy()
-  expect(screen.getByTitle('Claude Code running · Session jobs 1 · Active commands reported by the engine 2')).toBeTruthy()
+  expect(screen.queryByLabelText('Background 2')).toBeNull()
   expect(screen.queryByRole('meter')).toBeNull()
-  expect(screen.queryByText('~75K / 200K')).toBeNull()
+})
 
-  render(<ComposerContext {...props} />)
-  expect(screen.getByRole('meter').textContent).toContain('37.5%')
-  expect(screen.getByText('~75K / 200K')).toBeTruthy()
-  expect(screen.getByLabelText('Background 2')).toBeTruthy()
+it('respects the session lock even when the host menu allows selection', () => {
+  const props = paneProps()
+  const project = props.useProjection
+  const locked = ((key: string) => key === 'modelSelectionLock'
+    ? { selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
+    : project(key as 'harnessEngines')) as EnginePaneProps['useProjection']
+  render(<EngineRow {...rowProps()} useProjection={locked} />)
+  render(<EnginePane {...props} useProjection={locked} />)
+  const row = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code' })
+  expect(row.hasAttribute('disabled')).toBe(true)
+  expect(row.title).toBe(zh['panel.locked'])
+  expect(row.textContent).toContain('已锁定')
+  const target = screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' })
+  expect(target.hasAttribute('disabled')).toBe(true)
+  fireEvent.click(target)
+  expect(props.selectEngine).not.toHaveBeenCalled()
+})
+
+it('uses a refreshed custom engine roster without reopening the session', () => {
+  const props = rowProps('acp-demo')
+  const updated = { ...catalog, engines: [...engines, { id: 'acp-demo', provider: 'acp-demo', model: 'm', name: 'Demo' }] }
+  render(<EngineRow {...props} useCatalog={select => select(updated)} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Demo' })).toBeTruthy()
 })

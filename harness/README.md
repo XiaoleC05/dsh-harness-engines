@@ -36,7 +36,7 @@ Mount the service on the Host beside the Agent loop, the Session projection regi
 
 | Field | Default | Meaning |
 |---|---|---|
-| `nativeDefault` | none | Model selected when switching to the native engine. Without it, the menu chooses a catalog model owned by no external engine. |
+| `nativeDefault` | none | Default model when switching to the native engine, and the first auxiliary candidate after any saved native preference for engines without an explicit `auxiliaryRoute`. Without it, the menu and auxiliary calls choose a native catalog model owned by no external engine. |
 | `mcp` | `{ enabled: true }` | Tool endpoint offered to engine conversations. `tools` replaces the default name list; `enabled: false` hands out no endpoint. |
 
 ### Choosing a harness and a model
@@ -51,7 +51,7 @@ The first model step of every Session appends a `plugin:harness/bound` record wi
 - `api-session/model-selecting` refuses a different selection, so `session.selectModel` rejects with `session/model-locked` before it records anything. A host that does not emit that event still fails the next model step with `HARNESS_MODEL_LOCKED`.
 - The `modelSelectionLock` projection carries the bound selection; the Web model selector shows the Session's model read-only and withdraws `/model`.
 
-The sidebar Engines panel can apply a model before the first turn. It also saves engine defaults, idle timeouts and external model overrides in the active profile. A resumed Session restores its binding from the log. Editing defaults leaves that binding intact. The panel shows local CC Switch providers and opens the desktop app for switching.
+Choose a model for the Session from the model menu beside the composer before the first turn. The sidebar Engines entry opens a global console independent of the open Session: it shows active tasks, engine health and recent calls across Sessions, and saves engine defaults, idle timeouts and external model overrides in the active profile without changing any current Session. Tools under Operations require an explicitly selected target Session. A resumed Session restores its binding from the log. Editing defaults leaves that binding intact. The console shows local CC Switch providers and opens the desktop app for switching.
 
 The lower-right corner of the composer shows the estimated context usage and limit when available. Hover over the reading to see how many tokens remain. Click the ring to open the host's breakdown when available.
 
@@ -65,9 +65,10 @@ An engine plugin calls `ctx.harness.registerEngine(engine)` for its lifetime wit
 
 - One conversation per Session, opened on the first step and reused until the Session's Agent leaves, the idle timeout releases it, or its process ends. A later step reopens the recorded conversation with `request.resume`.
 - Turns run sequentially within each Session. Each turn receives new user text, file handles and supported images in message order. Runtime snapshots and notices stay in the host.
-- Engine text and reasoning stream into the assistant message; each engine tool call adds a start line and a result line to a reasoning block.
+- Engine text and reasoning stream as native assistant blocks. Tools the engine runs itself are recorded live as `tool/call` and `tool/result` and rendered by the native DSH tool card; they never enter the model's tool list, so the Host cannot execute them twice. `dsh.*` tools executed through the loopback MCP bridge keep their own names and cards and are not recorded again.
+- Context occupancy is the latest model request's prompt side: uncached input plus cache reads and writes, excluding output that is not in the next prompt yet. Cumulative turn charges are counted separately. When an engine only reports a multi-call turn aggregate, it contributes to charges only and never poses as the latest occupancy; the Host estimate fills that gap. Capacity uses the engine-reported effective window first, then the route configuration.
 - Engine routes never retry a failed request, because a retry would resend input the engine may already have acted on.
-- An auxiliary request, such as a Session title, goes to the engine's `auxiliaryRoute`, or fails with `HARNESS_AUXILIARY_UNAVAILABLE`.
+- Auxiliary requests (such as a Session title, compaction, timeline report, or a plugin's `pro-prompt`) and session-less one-shot model calls never start an engine conversation. An explicit `auxiliaryRoute` wins; otherwise the route is resolved from the saved native `preferred` model of `deepseek-harness` in `enginePreferences`, then `nativeDefault`, the host's `agentDefaultModel` current default, and finally the first catalog model of a registered provider owned by no external engine. Each candidate's provider and model must still appear in the provider catalog. The request keeps its system prompt, messages, sampling options, tools, abort signal, `sessionId`, and `purpose`; only the external engine's `reasoningEffort` is removed. With no usable native route the request fails with `HARNESS_AUXILIARY_UNAVAILABLE`. Explicit auxiliary routes must not point to their own engine or form a cycle through other engines.
 - A permission request uses the mode configured for the Session's permission preset: `allow`, `reject`, or `ask`, which asks the user through `ctx.approval` and denies when no answerer is composed.
 
 ### Plugin tools inside engine Sessions
@@ -165,7 +166,7 @@ The engine conversation persists across turns, so each turn extends the engine's
 - **Images need a declared model** — a model that lists `image` in `inputModalities` receives the Session's images in its turn; every other model receives text in their place. Other content fails with `HARNESS_ENGINE_UNSUPPORTED_CONTENT`.
 - **Tools outside the mounted list stay with the Host** — file, shell, subagent, goal, and presentation tools run only in native steps; the engine uses its own equivalents. `mcp.tools` extends or replaces the mounted names.
 - **Input during an engine turn waits** — steering reaches the engine as the next turn after the running turn ends.
-- **Engine tool calls appear as reasoning lines** — there is no structured tool card for engine calls.
+- **External cards do not reconstruct full arguments** — engine-owned calls render as native cards with status and title (`harness_external`); bridged `dsh.*` calls keep their own structured cards. Arguments and output an engine does not report are not invented. Cards anchor at the event position when recorded; exact native step interleaving for every tool requires a segmented projection from the Host.
 - **Harness compaction does not apply to engine Sessions** — the engine manages its own context; engine presets mount no compaction.
 - **A model chosen in a blank engine Session becomes the global default** — `session.selectModel` saves it; alignment moves later new Sessions to the matching harness or to `nativeDefault`.
 - **Conversations are process-local** — the pool belongs to one Host process; the engine's own store holds the conversation across restarts.

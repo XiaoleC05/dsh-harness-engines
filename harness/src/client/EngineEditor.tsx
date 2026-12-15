@@ -2,26 +2,24 @@ import { useState, type FormEvent } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { NS, HarnessKey } from './locales.ts'
 import type { EnginePreferences, EngineView, ModelRow } from '../preferences.ts'
-import { formatContextWindow, NATIVE_ENGINE_ID, type RouteSelection } from './route.ts'
+import { formatTokenCount, NATIVE_ENGINE_ID } from './route.ts'
 import css from './EnginePanel.module.css'
 
 type EditorProps = PropsLocale<typeof NS> & {
   engine: EngineView
   models: readonly ModelRow[]
-  selection: RouteSelection | null
   writable: boolean
   pending: boolean
   onEdit(dirty: boolean): void
   onSave(value: EnginePreferences): Promise<boolean>
-  onSelect?(model: ModelRow): Promise<void>
 }
 
 function key(row: ModelRow) { return JSON.stringify([row.provider, row.id]) }
-function matches(row: ModelRow, route: RouteSelection | null | undefined) {
+function matches(row: ModelRow, route: { provider: string; model: string } | null | undefined) {
   return row.provider === route?.provider && row.id === route.model
 }
 
-export function EngineEditor({ engine, models, selection, writable, pending, onEdit, onSave, onSelect, t }: EditorProps) {
+export function EngineEditor({ engine, models, writable, pending, onEdit, onSave, t }: EditorProps) {
   const native = engine.id === NATIVE_ENGINE_ID
   const settings = engine.preferences
   const rows = new Map(models.map(row => [key(row), row]))
@@ -50,6 +48,8 @@ export function EngineEditor({ engine, models, selection, writable, pending, onE
     const chosen = rows.get(preferred)
     void onSave({
       id: engine.id, models: settings.models,
+      ...settings.fallback && { fallback: settings.fallback },
+      ...settings.switchName && { switchName: settings.switchName },
       ...chosen && { preferred: { provider: chosen.provider, model: chosen.id } },
       ...idle && { idleTimeoutMs: Math.round(Number(idle) * 60_000) },
     })
@@ -122,16 +122,16 @@ export function EngineEditor({ engine, models, selection, writable, pending, onE
         {invalid && <p role="alert" className={css.error}>{t(invalid)}</p>}
         <div className={css.actions}>
           {override && <button type="button" className={css.remove}
-            disabled={pending || (!original && matches(row, selection))}
+            disabled={pending || !writable}
             onClick={() => remove(row, !!original)}>{t(original ? 'settings.reset' : 'settings.remove')}</button>}
           <button type="button" disabled={pending} onClick={() => editRow()}>{t('settings.cancel')}</button>
-          <button className={css.primary} disabled={pending}>{t('settings.save')}</button>
+          <button className={css.primary} disabled={pending || !writable}>{t('settings.save')}</button>
         </div>
       </form>
     )
   }
   return (
-    <>
+    <div className={css.editorRoot}>
       <form className={css.defaults} onSubmit={saveEngine}>
         <h3>{engine.name} · {t('settings.engine')}</h3>
         <fieldset className={css.fields} disabled={!writable || pending || !!edit}>
@@ -172,12 +172,10 @@ export function EngineEditor({ engine, models, selection, writable, pending, onE
                 <span className={css.detail}>{row.provider}/{row.id}</span>
               </div>
               <span className={css.limit} title={row.contextWindow ? t('context.limit', { limit: row.contextWindow.toLocaleString() }) : undefined}>
-                {row.contextWindow ? formatContextWindow(row.contextWindow) : '—'}
+                {row.contextWindow ? formatTokenCount(row.contextWindow) : '—'}
                 {row.defaultEffort && <span className={css.detail}>{row.defaultEffort}</span>}
               </span>
-              {matches(row, selection) ? <span className={css.check}>{t('settings.current')}</span> :
-                onSelect && <button type="button" className={css.quiet} disabled={pending || dirty || !!edit}
-                  onClick={() => { void onSelect(row) }}>{t('settings.use')}</button>}
+              {matches(row, settings.preferred) && <span className={css.check}>{t('settings.defaultBadge')}</span>}
               {writable && !native && <button type="button" className={css.quiet} disabled={pending || dirty || !!edit}
                 onClick={() => editRow(row)}>{t('settings.edit')}</button>}
             </div>
@@ -185,6 +183,6 @@ export function EngineEditor({ engine, models, selection, writable, pending, onE
           </div>
         ))}
       </section>
-    </>
+    </div>
   )
 }

@@ -1,31 +1,24 @@
-/** Session activity. Command lines, process environments and task output stay out of the header. */
+/** 外部引擎只报告自己的活动，原生任务由 DSH 管理。 */
+import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
+import { IconAgentsOutlineRegular, IconTerminalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { SessionPanelActivity, SessionPanelActivityItem } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { SETTINGS_CHANNEL, type EngineProcessStatus, type HarnessSubagent } from '../preferences.ts'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionModelSelectionLock } from '@deepseek-ai/dsh-api-remotes/client'
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from './route.ts'
 import type {} from './projections.ts'
 
 export interface ProcessSnapshot {
   readonly engine: EngineProcessStatus | null
-  readonly jobs: number
 }
 
-/** Optional host service. Older installations may not include the jobs controller. */
-interface Jobs {
-  watchRows(sessionId: SessionId): () => void
-  state: ObservableSnapshot<{
-    rows: Record<string, readonly { owner?: string; status: string }[]>
-  }>
-}
-
-const empty: ProcessSnapshot = { engine: null, jobs: 0 }
+const empty: ProcessSnapshot = { engine: null }
 type Monitors = Map<SessionId, ReturnType<typeof monitor>>
 const active = new WeakMap<Context, Monitors>()
 
-/** The header and composer share one job stream and polling loop while either is mounted. */
+/** 一个会话只需要一个轮询。 */
 export function observeProcesses(ctx: Context, sessionId: SessionId): ObservableSnapshot<ProcessSnapshot> {
   const sessions: Monitors = active.get(ctx) ?? new Map()
   active.set(ctx, sessions)
@@ -50,53 +43,35 @@ export function observeProcesses(ctx: Context, sessionId: SessionId): Observable
   }
 }
 
-export function activeSubagent({ status }: { status: HarnessSubagent['status'] | 'idle' }): boolean {
+function activeSubagent({ status }: HarnessSubagent): boolean {
   return status === 'starting' || status === 'running' || status === 'waiting'
-}
-
-function sameAgents(a: readonly HarnessSubagent[] = [], b: readonly HarnessSubagent[] = []): boolean {
-  return a.length === b.length && a.every(({ id, name, status }, i) =>
-    id === b[i]?.id && name === b[i]?.name && status === b[i]?.status)
 }
 
 function monitor(ctx: Context, sessionId: SessionId) {
   const state = createSnapshotStore<ProcessSnapshot>(empty)
   const connection = ctx.get('connection') as ConnectionHandle
-  const jobs: Jobs | undefined = ctx.get('jobs')
-  const updateJobs = (): void => {
-    const rows = jobs?.state.getSnapshot().rows[sessionId] ?? []
-    const count = rows.filter(row => row.owner === sessionId && (row.status === 'running' || row.status === 'stopping')).length
-    if (state.getSnapshot().jobs !== count) state.set({ ...state.getSnapshot(), jobs: count })
-  }
-  const unwatch = jobs?.watchRows(sessionId)
-  const off = jobs?.state.subscribe(updateJobs)
-  updateJobs()
-  const session = ctx.sessions.binding(sessionId)?.session
-  const lock = session?.projections.faceOf('modelSelectionLock')
-  const roster = session?.projections.faceOf('harnessEngines')
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   let pending = false
   let requested = false
-  let running = session?.getSnapshot().running
+  let running = false
+  let bound = false
   const poll = async (): Promise<void> => {
     if (controller.signal.aborted) return
+    clearTimeout(timer)
+    if (!bound && state.getSnapshot().engine) state.set(empty)
     if (pending) {
       requested = true
       return
     }
-    clearTimeout(timer)
-    if (document.hidden || session === undefined) return
-    const engines = engineChoices(roster?.getSnapshot())
-    const provider = (lock?.getSnapshot() as SessionModelSelectionLock | null | undefined)?.selection.provider
-    if (engines === undefined || provider === undefined || activeEngine(engines, provider)?.id === NATIVE_ENGINE_ID) return
+    if (document.hidden || !bound) return
     pending = true
     let engine: EngineProcessStatus | null = null
     try {
       const result = await connection.rpc.call(SETTINGS_CHANNEL, 'processes', sessionId, controller.signal)
       if (result.ok) engine = result.value as EngineProcessStatus | null
     } catch {
-      // A disconnected host must not leave stale child counts in the header.
+      // 断线后清除旧状态。
     }
     pending = false
     if (controller.signal.aborted) return
@@ -105,40 +80,128 @@ function monitor(ctx: Context, sessionId: SessionId) {
       refresh()
       return
     }
-    const previous = state.getSnapshot().engine
-    if (previous?.engine !== engine?.engine || previous?.busy !== engine?.busy
-      || previous?.children !== engine?.children || previous?.contextWindow !== engine?.contextWindow
-      || previous?.contextUsed !== engine?.contextUsed || !sameAgents(previous?.subagents, engine?.subagents)) {
-      state.set({ ...state.getSnapshot(), engine })
-    }
-    // A released engine cannot acquire new children before another turn starts.
-    if (running || engine !== null) {
-      const active = running || engine?.children || engine?.subagents?.some(activeSubagent)
-      timer = setTimeout(refresh, active ? 1000 : 5000)
+    if (JSON.stringify(state.getSnapshot().engine) !== JSON.stringify(engine)) state.set({ engine })
+    if (engine || running) {
+      const busy = running || engine?.busy || engine?.children || engine?.subagents?.some(activeSubagent)
+      timer = setTimeout(refresh, busy ? 1000 : 5000)
     }
   }
   const refresh = (): void => { void poll() }
-  const onLock = lock?.subscribe(refresh)
-  const onRoster = roster?.subscribe(refresh)
-  const onReconnect = ctx.on('connection/reset', refresh)
-  const onRunning = session?.subscribe(() => {
-    const next = session.getSnapshot().running
-    if (next === running) return
-    running = next
+  let offSession: (() => void) | undefined
+  let offLock: (() => void) | undefined
+  let offRoster: (() => void) | undefined
+  const bind = (): void => {
+    offSession?.()
+    offLock?.()
+    offRoster?.()
+    const session = ctx.sessions.binding(sessionId)?.session
+    const lock = session?.projections.faceOf('modelSelectionLock')
+    const roster = session?.projections.faceOf('harnessEngines')
+    const observesExternal = (): boolean => {
+      const value = lock?.getSnapshot() as { selection?: { provider: string } } | null | undefined
+      const provider = value?.selection?.provider
+      if (!provider) return false
+      // 旧会话的引擎名单可能尚未包含新增的 ACP。
+      const selected = activeEngine(engineChoices(roster?.getSnapshot()) ?? [], provider)
+      return selected === undefined || selected.id !== NATIVE_ENGINE_ID
+    }
+    const update = (): void => {
+      const nextRunning = !!session?.getSnapshot().running
+      const nextBound = observesExternal()
+      if (running === nextRunning && bound === nextBound) return
+      running = nextRunning
+      bound = nextBound
+      refresh()
+    }
+    offSession = session?.subscribe(update)
+    offLock = lock?.subscribe(update)
+    offRoster = roster?.subscribe(update)
+    running = !!session?.getSnapshot().running
+    bound = observesExternal()
     refresh()
-  })
+  }
+  // 面板可能先于会话数据挂载。
+  const offRetention = ctx.sessions.retainInfo?.(sessionId).subscribe(bind)
+  const offReconnect = ctx.on('connection/reset', bind)
   document.addEventListener('visibilitychange', refresh)
-  refresh()
+  bind()
   const stop = (): void => {
     controller.abort()
     document.removeEventListener('visibilitychange', refresh)
-    onRunning?.()
-    onLock?.()
-    onRoster?.()
-    onReconnect()
+    offSession?.()
+    offLock?.()
+    offRoster?.()
+    offRetention?.()
+    offReconnect()
     clearTimeout(timer)
-    off?.()
-    unwatch?.()
   }
   return { state, stop, users: 0 }
+}
+
+const agentStatus = {
+  starting: 'running', running: 'running', waiting: 'waiting', completed: 'done', failed: 'failed', stopped: 'canceled',
+} as const
+
+type ActivityRows = (engine: EngineProcessStatus, stop: () => Promise<boolean>) => readonly SessionPanelActivityItem[]
+
+function observeActivity(ctx: Context, rows: ActivityRows): SessionPanelActivity['observe'] {
+  return sessionId => {
+    const source = observeProcesses(ctx, sessionId)
+    const stop = async () => {
+      const connection = ctx.get('connection') as ConnectionHandle
+      return (await connection.rpc.call(SETTINGS_CHANNEL, 'stop', sessionId)).ok
+    }
+    let previous: EngineProcessStatus | null = null
+    let items: readonly SessionPanelActivityItem[] = []
+    return {
+      subscribe: source.subscribe,
+      getSnapshot() {
+        const { engine } = source.getSnapshot()
+        if (engine !== previous) {
+          previous = engine
+          items = engine ? rows(engine, stop) : []
+        }
+        return items
+      },
+    }
+  }
+}
+
+export function registerActivities(ctx: Context): void {
+  const activities: SessionPanelActivity[] = [
+    {
+      // Mirror the native 子智能体 and 后台任务 sections; raw tool calls stay in the transcript.
+      id: 'harness-agents', title: () => '子智能体', order: 205,
+      observe: observeActivity(ctx, engine => (engine.subagents ?? []).map(agent => ({
+        id: agent.id, text: agent.name || agent.id, status: agentStatus[agent.status],
+        details: { description: [engine.engine] },
+      }))),
+    },
+    {
+      id: 'harness-process', title: () => '后台任务', order: 305, uncounted: true,
+      observe: observeActivity(ctx, (engine, stop) => [{
+        id: 'process', text: engine.engine + (engine.children ? ' · 子进程 ' + engine.children : ''),
+        status: engine.busy || engine.children ? 'running' : 'inactive',
+        details: {
+          description: [
+            ...(engine.mode ? ['模式 · ' + engine.mode] : []),
+            ...(engine.plan ?? []),
+          ],
+        },
+        onStop: stop,
+      }]),
+    },
+  ]
+  ctx.inject(['sessionPanelActivities'], child => {
+    for (const activity of activities) {
+      child.effect(() => child.sessionPanelActivities.register(activity), activity.id)
+    }
+  })
+  for (const activity of activities) {
+    const icon = activity.id === 'harness-agents' ? IconAgentsOutlineRegular : IconTerminalOutlineRegular
+    ctx.slots.inject('conversation.session.panel.activity.icon', () => ctx.slots.register({
+      name: 'conversation.session.panel.activity.icon',
+      key: activity.id,
+    }, () => createElement(icon, { size: 16 })))
+  }
 }

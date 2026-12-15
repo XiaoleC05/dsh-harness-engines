@@ -1,0 +1,74 @@
+.root, .form, .item {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.root {
+  margin: 10px 0 16px;
+  overflow-wrap: anywhere;
+}
+.line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.root details {
+  padding: 8px 0;
+  border-top: 1px solid var(--dsw-alias-border-l3);
+}
+.root summary {
+  font-weight: 550;
+  cursor: pointer;
+}
+.root details[open] > * + * {
+  margin-top: 8px;
+}
+.root label:not(.line) {
+  display: grid;
+  gap: 4px;
+}
+.root select, .root textarea, .root input {
+  max-width: 100%;
+}
+.root textarea {
+  font: inherit;
+  color: inherit;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l3);
+  background: transparent;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  resize: vertical;
+}
+.root select option {
+  background: var(--dsw-alias-bg-base);
+}
+.root pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+.item {
+  padding: 8px 10px;
+  gap: 3px;
+  margin: 6px 0;
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-radius: 8px;
+}
+.scroll {
+  max-height: 260px;
+  overflow: auto;
+}
+.root p {
+  color: var(--dsw-alias-label-secondary);
+}
+.note {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.root [role=alert] {
+  color: var(--dsw-alias-danger, #bc4339);
+}
