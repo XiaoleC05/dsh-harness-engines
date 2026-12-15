@@ -16,10 +16,14 @@ import {
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
+  type SessionModeState,
   type SessionUpdate,
   type StopReason,
+  type Usage,
 } from '@agentclientprotocol/sdk'
 import { HarnessError } from '@deepseek-ai/dsh-error'
+import { z } from 'zod'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
   HarnessEngineConversation,
   HarnessEngineOpenRequest,
@@ -66,6 +70,7 @@ export interface AcpConversationSpec {
   }
   /** ACP session configuration options that receive the model and the effort. */
   readonly configOptions?: { readonly model?: string; readonly effort?: string }
+  readonly discoverModel?: boolean
   /** Authentication method used when the agent answers `auth_required`. */
   readonly authenticate?: { readonly methodId: string }
   /** Resumption methods tried in order for a recorded conversation. */
@@ -87,6 +92,125 @@ export interface AcpConversationSpec {
 /** The active turn that receives session updates and permission requests. */
 interface ActiveTurn {
   readonly request: HarnessEngineTurnRequest
+  costUsd?: number
+}
+
+const formSchema = z.object({
+  type: z.literal('object').optional(),
+  required: z.array(z.string()).nullish(),
+  properties: z.record(z.string().min(1), z.object({
+    type: z.enum(['string', 'integer', 'number', 'boolean']),
+    title: z.string().nullish(), description: z.string().nullish(),
+    enum: z.array(z.string().min(1)).nullish(),
+    minimum: z.number().nullish(), maximum: z.number().nullish(),
+    minLength: z.number().nullish(), maxLength: z.number().nullish(),
+    format: z.null().optional(), pattern: z.null().optional(), oneOf: z.null().optional(),
+  })),
+})
+
+async function askForm(turn: ActiveTurn, message: string, schema: unknown) {
+  const result = formSchema.safeParse(schema)
+  if (!result.success || !turn.request.ask) return
+  const fields = Object.entries(result.data.properties)
+  const required = new Set(result.data.required)
+  if (!fields.length || fields.length > 32 || [...required].some(id => !Object.hasOwn(result.data.properties, id))) return
+  const questions = fields.map(([id, field]) => {
+    const options = field.type === 'boolean' ? ['是', '否'] : field.enum
+    const question = [message, field.title ?? id, field.description].filter(Boolean).join(' · ')
+    return { id, question, ...options?.length ? { options } : {} }
+  })
+  const answers = await turn.request.ask(questions)
+  const content = new Map<string, string | number | boolean>()
+  for (const [id, field] of fields) {
+    const values = Object.hasOwn(answers, id) ? answers[id] : undefined
+    if (!values?.length && !required.has(id)) continue
+    if (!values || values.length !== 1 || typeof values[0] !== 'string') return
+    const value = values[0]
+    if (field.type === 'string') {
+      if (field.enum && !field.enum.includes(value) || [...value].length < (field.minLength ?? 0)
+        || [...value].length > (field.maxLength ?? Infinity)) return
+      content.set(id, value)
+    } else if (field.type === 'boolean') {
+      if (!['是', '否', 'true', 'false'].includes(value)) return
+      content.set(id, value === '是' || value === 'true')
+    } else {
+      const number = Number(value)
+      if (!value.trim() || !Number.isFinite(number) || field.type === 'integer' && !Number.isSafeInteger(number)
+        || number < (field.minimum ?? -Infinity) || number > (field.maximum ?? Infinity)) return
+      content.set(id, number)
+    }
+  }
+  if (content.size) return Object.fromEntries(content)
+}
+
+export function turnUsage(usage: Usage | null | undefined): TokenUsage | undefined {
+  if (!usage) return
+  const { inputTokens, outputTokens, totalTokens } = usage
+  const read = usage.cachedReadTokens ?? 0
+  const write = usage.cachedWriteTokens ?? 0
+  const thought = usage.thoughtTokens ?? 0
+  if (![inputTokens, outputTokens, totalTokens, read, write, thought].every(n => Number.isSafeInteger(n) && n >= 0)) return
+  // Some agents split cache and reasoning counts out of the totals.
+  const extra = totalTokens - inputTokens - outputTokens
+  const cache = read + write
+  const separateCache = cache > 0 && (extra === cache || extra === cache + thought)
+  const separateThought = extra - (separateCache ? cache : 0)
+  if (separateThought !== 0 && separateThought !== thought) return
+  const input = inputTokens - (separateCache ? 0 : cache)
+  const output = outputTokens + separateThought
+  if (input < 0 || thought > output) return
+  return {
+    inputTokens: input, outputTokens: output, totalTokens,
+    cacheReadTokens: read, cacheWriteTokens: write,
+    ...usage.thoughtTokens == null ? {} : { reasoningTokens: thought },
+  }
+}
+
+/**
+ * Read token usage from a prompt response. Standard ACP carries `usage`; Grok 2.x puts the same reading under
+ * `_meta.usage` (or flat in `_meta`) with `cacheCreationTokens` and `reasoningTokens` names.
+ * @param response - settled `session/prompt` response.
+ * @returns the provider reading in standard ACP field names, before normalization.
+ */
+export function promptUsage(response: { readonly usage?: Usage | null; readonly _meta?: unknown }): Usage | undefined {
+  return promptUsageReading(response)?.usage
+}
+
+/**
+ * Distinguish one model call from Grok's multi-call turn aggregate. The aggregate sums every call's prompt and
+ * must never be published as the latest context reading.
+ * @param response - settled `session/prompt` response.
+ * @returns the provider reading and whether it aggregates several model calls.
+ */
+export function promptUsageReading(response: { readonly usage?: Usage | null; readonly _meta?: unknown }): { readonly usage: Usage; readonly aggregated: boolean } | undefined {
+  if (response.usage != null) return { usage: response.usage, aggregated: false }
+  const meta = response._meta
+  if (typeof meta !== 'object' || meta === null || Array.isArray(meta)) return undefined
+  const nested: unknown = Reflect.get(meta, 'usage')
+  const fromNested = typeof nested === 'object' && nested !== null && !Array.isArray(nested)
+  const raw: unknown = fromNested ? nested : meta
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const number = (key: string): number | undefined => {
+    const value: unknown = Reflect.get(raw, key)
+    return typeof value === 'number' ? value : undefined
+  }
+  const inputTokens = number('inputTokens')
+  const outputTokens = number('outputTokens')
+  const totalTokens = number('totalTokens')
+  if (inputTokens === undefined || outputTokens === undefined || totalTokens === undefined) return undefined
+  const read = number('cachedReadTokens') ?? number('cached_read_tokens')
+  const write = number('cachedWriteTokens') ?? number('cacheCreationTokens') ?? number('cached_write_tokens')
+  const thought = number('thoughtTokens') ?? number('reasoningTokens')
+  const modelCalls = number('modelCalls')
+  return {
+    aggregated: modelCalls !== undefined && Number.isSafeInteger(modelCalls) && modelCalls > 1,
+    usage: {
+      inputTokens, outputTokens, totalTokens,
+      ...read === undefined ? {} : { cachedReadTokens: read },
+      ...write === undefined ? {} : { cachedWriteTokens: write },
+      ...thought === undefined ? {} : { thoughtTokens: thought },
+    },
+  }
 }
 
 /** Some agents expose effort as a model variant instead of a separate configuration option. */
@@ -243,12 +367,34 @@ export async function openAcpConversation(
   let loading = false
   let active: ActiveTurn | undefined
   const executions = new Set<string>()
+  let plan: string[] | undefined
+  let planId: string | undefined
+  let supportsCompact = false
+  let controlling = false
+  let modes: string[] = []
+  let mode: string | undefined
+  let modeConfig: string | undefined
+  let sessionCost: number | undefined = request.resume ? undefined : 0
+  const receiveModes = (options?: SessionConfigOption[] | null, legacy?: SessionModeState | null): void => {
+    const selector = options?.find(option => option.category === 'mode' && option.type === 'select')
+    if (selector?.type === 'select') {
+      mode = selector.currentValue
+      modes = selector.options.flatMap(item => 'options' in item ? item.options.map(entry => entry.value) : [item.value])
+      modeConfig = selector.id
+    } else if (legacy) {
+      mode = legacy.currentModeId
+      modes = legacy.availableModes.map(item => item.id)
+      modeConfig = undefined
+    }
+  }
   let occupancy: { used: number; size: number } | undefined
+  // Agents that never send usage_update still report the prompt side with the settled response.
+  let lastPromptUsed: number | undefined
   /** Whether the agent advertised image content in `session/prompt`. */
   let acceptsImages = false
   const answer = async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
     const turn = active
-    if (turn === undefined || params.sessionId !== sessionId) return { outcome: { outcome: 'cancelled' } }
+    if (turn === undefined || turn.request.signal.aborted || params.sessionId !== sessionId) return { outcome: { outcome: 'cancelled' } }
     const call = params.toolCall
     const decision = await turn.request.decide({
       toolName: call.name ?? call.kind ?? 'tool',
@@ -266,11 +412,32 @@ export async function openAcpConversation(
       const turn = active
       if (loading || params.sessionId !== sessionId) return Promise.resolve()
       const update = params.update
+      if (update.sessionUpdate === 'available_commands_update') {
+        supportsCompact = update.availableCommands.some(command => command.name === 'compact' || command.name === '/compact')
+      }
+      if (update.sessionUpdate === 'plan_removed' && update.planId === planId) plan = undefined
+      if (update.sessionUpdate === 'plan' || update.sessionUpdate === 'plan_update') {
+        const value = update.sessionUpdate === 'plan' ? update : update.plan
+        planId = 'planId' in value ? value.planId : undefined
+        plan = 'entries' in value ? value.entries.map(entry => {
+          const status = entry.status === 'completed' ? '已完成' : entry.status === 'in_progress' ? '进行中' : '待处理'
+          return status + ' · ' + entry.content
+        }) : value.type === 'markdown' ? [value.content] : undefined
+      }
+      if (update.sessionUpdate === 'current_mode_update') mode = update.currentModeId
+      if (update.sessionUpdate === 'config_option_update') receiveModes(update.configOptions)
       if (update.sessionUpdate === 'usage_update') {
         // ACP reports an absolute reading. A compaction can reduce it between turns.
         if (Number.isSafeInteger(update.used) && update.used >= 0
           && Number.isSafeInteger(update.size) && update.size > 0) {
           occupancy = { used: update.used, size: update.size }
+        }
+        const cost = update.cost
+        if (cost?.currency === 'USD' && Number.isFinite(cost.amount) && cost.amount >= 0) {
+          if (turn && sessionCost !== undefined && cost.amount >= sessionCost) {
+            turn.costUsd = (turn.costUsd ?? 0) + (cost.amount - sessionCost)
+          }
+          sessionCost = cost.amount
         }
         return Promise.resolve()
       }
@@ -282,6 +449,13 @@ export async function openAcpConversation(
       return Promise.resolve()
     })
     .onRequest(methods.client.session.requestPermission, ({ params }) => answer(params))
+    .onRequest(methods.client.elicitation.create, async ({ params }) => {
+      const turn = active
+      if (!turn || turn.request.signal.aborted || params.mode !== 'form' || !('sessionId' in params)
+        || sessionId !== params.sessionId || !('requestedSchema' in params)) return { action: 'decline' }
+      const content = await askForm(turn, params.message, params.requestedSchema).catch(() => undefined)
+      return content && turn === active && !turn.request.signal.aborted ? { action: 'accept', content } : { action: 'decline' }
+    })
     .connect(ndJsonStream(
       Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
       Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
@@ -361,11 +535,13 @@ export async function openAcpConversation(
       try {
         if (method === 'resume') {
           const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers }), 'session resume')
+          receiveModes(result.configOptions, result.modes)
           return result.configOptions
         } else {
           loading = true
           try {
             const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers }), 'session load')
+            receiveModes(result?.configOptions, result?.modes)
             return result?.configOptions
           } finally {
             loading = false
@@ -386,18 +562,16 @@ export async function openAcpConversation(
     )
   }
 
-  // Endpoints the Host offers ride the session, where ACP mounts its MCP servers. The URL already
-  // carries the endpoint token, so the header list stays empty.
-  const mcpServers: McpServer[] = (request.mcpServers ?? []).map(server => ({
-    type: 'http' as const,
-    name: server.name,
-    url: server.url,
-    headers: [],
-  }))
+  const mcpServers: McpServer[] = (request.mcpServers ?? []).map(server => {
+    const url = new URL(server.url)
+    const headers = Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value }))
+    if (headers.some(h => h.name.toLowerCase() === 'authorization')) url.searchParams.delete('token')
+    return { type: 'http' as const, name: server.name, url: url.href, headers }
+  })
   try {
     const initialized = await during(agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
+      clientCapabilities: { elicitation: { form: {} } },
     }), 'initialization')
     acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true
     let advertised: SessionConfigOption[] | null | undefined
@@ -409,22 +583,26 @@ export async function openAcpConversation(
       }
       sessionId = id
       advertised = created.configOptions
+      receiveModes(created.configOptions, created.modes)
     } else {
       advertised = await resumeSession(initialized, request.resume.externalSessionId)
       sessionId = request.resume.externalSessionId
     }
-    const options = spec.configOptions
+    const selector = spec.discoverModel ? advertised?.find(o => o.category === 'model' || o.id === 'model') : undefined
+    const options = spec.configOptions ?? (selector ? { model: selector.id, effort: undefined } : undefined)
     const current = sessionId
     const variant = options?.model === undefined ? undefined : variantFor(advertised, options.model, options.effort, request)
     if (options?.model !== undefined) {
       const configId = options.model
       const value = variant ?? request.model
-      await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `model selection (${value})`)
+      const result = await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `model selection (${value})`)
+      receiveModes(result.configOptions)
     }
     if (variant === undefined && options?.effort !== undefined && request.reasoningEffort !== undefined) {
       const configId = options.effort
       const value = request.reasoningEffort
-      await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `effort selection (${value})`)
+      const result = await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `effort selection (${value})`)
+      receiveModes(result.configOptions)
     }
   } catch (error: unknown) {
     try {
@@ -438,14 +616,46 @@ export async function openAcpConversation(
   // A resumed ACP session already holds the brief in its own history; only a new one needs it.
   let pendingInstructions = request.resume === undefined ? request.instructions : undefined
   const externalSessionId = sessionId
-  return {
+  const control = async (action: () => Promise<void>): Promise<void> => {
+    if (active || disposal || controlling) throw new Error('会话正在处理其他请求')
+    controlling = true
+    const timer = setTimeout(() => { void close() }, spec.startTimeoutMs)
+    try {
+      await Promise.race([action(), closed.then(() => { throw new Error('引擎连接已断开') })])
+    } finally {
+      clearTimeout(timer)
+      controlling = false
+    }
+  }
+  const compact = () => control(async () => {
+    const result = await agent.request(methods.agent.session.prompt, {
+      sessionId: externalSessionId, prompt: [{ type: 'text', text: '/compact' }],
+    })
+    if (result.stopReason !== 'end_turn') throw new Error('会话压缩未完成')
+  })
+  const setMode = async (value: string): Promise<void> => {
+    if (active || disposal || !modes.includes(value)) throw new Error('当前无法切换到此模式')
+    if (modeConfig !== undefined) {
+      const result = await agent.request(methods.agent.session.setConfigOption, { sessionId: externalSessionId, configId: modeConfig, value })
+      mode = value
+      receiveModes(result.configOptions)
+    } else {
+      await agent.request(methods.agent.session.setMode, { sessionId: externalSessionId, modeId: value })
+      mode = value
+    }
+  }
+  const conversation: HarnessEngineConversation = {
     externalSessionId,
+    get plan() { return plan },
+    get mode() { return mode },
+    get modes() { return modes },
     get childCount() { return executions.size },
-    get contextUsed() { return occupancy?.used },
+    get contextUsed() { return occupancy?.used ?? lastPromptUsed },
     get contextWindow() { return occupancy?.size },
     closed,
     close,
     turn: async (turn: HarnessEngineTurnRequest): Promise<HarnessEngineTurnOutcome> => {
+      if (active || controlling) return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: '会话正在处理其他请求，请稍后再试' }
       if (disposal !== undefined || connection.signal.aborted) {
         return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${spec.displayName} ${exitText(outcome)} before the turn started.` }
       }
@@ -493,8 +703,27 @@ export async function openAcpConversation(
           cancelled.promise.then(() => ({ kind: 'cancel-timeout' as const })),
         ])
         switch (settled.kind) {
-          case 'response':
+          case 'response': {
+            const reading = promptUsageReading(settled.response)
+            const usage = reading === undefined ? undefined : turnUsage(reading.usage)
+            if (usage && !turn.signal.aborted) {
+              const cost = active.costUsd === undefined ? {} : { costUsd: active.costUsd }
+              if (reading?.aggregated) {
+                // Only charges are known; clear the stale single-call reading so the meter estimates instead.
+                lastPromptUsed = undefined
+                turn.emit({
+                  kind: 'usage', turnTotals: {
+                    input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+                    output: usage.outputTokens,
+                  }, ...cost,
+                })
+              } else {
+                lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+                turn.emit({ kind: 'usage', usage, ...cost })
+              }
+            }
             return turn.signal.aborted ? { kind: 'cancelled' } : stopOutcome(settled.response.stopReason, spec.displayName)
+          }
           case 'error':
             if (turn.signal.aborted) return { kind: 'cancelled' }
             return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${spec.displayName} failed the turn: ${detailOf(settled.error)}` }
@@ -518,4 +747,8 @@ export async function openAcpConversation(
       }
     },
   }
+  return Object.defineProperties(conversation, {
+    setMode: { get: () => modes.length ? (value: string) => control(() => setMode(value)) : undefined },
+    compact: { get: () => supportsCompact ? compact : undefined },
+  })
 }

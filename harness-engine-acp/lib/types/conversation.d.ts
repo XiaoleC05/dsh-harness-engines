@@ -3,7 +3,8 @@
  * conversation opens, and one `session/prompt` per engine turn.
  * @module
  */
-import { type SessionUpdate, type StopReason } from '@agentclientprotocol/sdk';
+import { type SessionUpdate, type StopReason, type Usage } from '@agentclientprotocol/sdk';
+import type { TokenUsage } from '@deepseek-ai/dsh-llm/types';
 import type { HarnessEngineConversation, HarnessEngineOpenRequest, HarnessEngineTurnOutcome, HarnessEngineTurnRequest } from 'dsh-harness';
 import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess';
 /** Resolved process, protocol, and teardown settings of one ACP engine. */
@@ -25,6 +26,7 @@ export interface AcpConversationSpec {
         readonly model?: string;
         readonly effort?: string;
     };
+    readonly discoverModel?: boolean;
     /** Authentication method used when the agent answers `auth_required`. */
     readonly authenticate?: {
         readonly methodId: string;
@@ -44,6 +46,30 @@ export interface AcpConversationSpec {
     /** Host diagnostic sink. */
     readonly warn: (message: string, error: unknown) => void;
 }
+export declare function turnUsage(usage: Usage | null | undefined): TokenUsage | undefined;
+/**
+ * Read token usage from a prompt response. Standard ACP carries `usage`; Grok 2.x puts the same reading under
+ * `_meta.usage` (or flat in `_meta`) with `cacheCreationTokens` and `reasoningTokens` names.
+ * @param response - settled `session/prompt` response.
+ * @returns the provider reading in standard ACP field names, before normalization.
+ */
+export declare function promptUsage(response: {
+    readonly usage?: Usage | null;
+    readonly _meta?: unknown;
+}): Usage | undefined;
+/**
+ * Distinguish one model call from Grok's multi-call turn aggregate. The aggregate sums every call's prompt and
+ * must never be published as the latest context reading.
+ * @param response - settled `session/prompt` response.
+ * @returns the provider reading and whether it aggregates several model calls.
+ */
+export declare function promptUsageReading(response: {
+    readonly usage?: Usage | null;
+    readonly _meta?: unknown;
+}): {
+    readonly usage: Usage;
+    readonly aggregated: boolean;
+} | undefined;
 /**
  * Build the process argv: `args` with the model arguments inserted, placeholders replaced.
  * @param spec - engine process settings.

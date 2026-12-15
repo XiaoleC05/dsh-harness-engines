@@ -125,6 +125,7 @@ export function apply(ctx, config) {
     };
     ctx.harness.registerEngine({
         id: resolved.engine,
+        launch: { command: resolved.command, args: resolved.args },
         displayName: resolved.displayName,
         preset: resolved.preset,
         routes: harnessRoutes(resolved.routes),
@@ -135,5 +136,25 @@ export function apply(ctx, config) {
         ...resolved.approvalTimeoutMs === undefined ? {} : { approvalTimeoutMs: resolved.approvalTimeoutMs },
         open: request => openAcpConversation(spec, request),
     });
+    if (typeof ctx.harness.registerAcpFactory === 'function') {
+        ctx.effect(() => ctx.harness.registerAcpFactory(({ id, name, command, args, model }) => {
+            const custom = {
+                displayName: name, command, args, discoverModel: true, resume: ['resume', 'load'],
+                startTimeoutMs: spec.startTimeoutMs, cancelGraceMs: spec.cancelGraceMs,
+                disposeEofGraceMs: spec.disposeEofGraceMs, disposeGraceMs: spec.disposeGraceMs,
+                spawn: spec.spawn,
+                warn: (message, error) => { ctx.logger.warn(`harness-engine-acp "${id}": ${message}: %o`, error); },
+            };
+            return {
+                id, displayName: name, preset: 'harness-' + id,
+                launch: { command, args },
+                routes: harnessRoutes({ [id]: { displayName: name, models: [{ id: model }] } }),
+                defaultModel: { provider: id, model },
+                permission: { presets: {}, fallback: 'ask' },
+                idleTimeoutMs: resolved.idleTimeoutMs,
+                open: request => openAcpConversation(custom, request),
+            };
+        }), 'harness-engine-acp factory');
+    }
 }
 //# sourceMappingURL=index.js.map

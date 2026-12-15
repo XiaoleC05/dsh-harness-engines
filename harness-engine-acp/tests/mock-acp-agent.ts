@@ -26,10 +26,12 @@ import {
   PROTOCOL_VERSION,
   RequestError,
   type AgentContext,
+  type SessionConfigOption,
   type RequestPermissionResponse,
 } from '@agentclientprotocol/sdk'
 
-const stateDir = process.env.MOCK_STATE_DIR
+const stateArg = process.argv.indexOf('--mock-state')
+const stateDir = stateArg < 0 ? process.env.MOCK_STATE_DIR : process.argv[stateArg + 1]
 if (stateDir === undefined) throw new Error('MOCK_STATE_DIR is required')
 const capabilities = process.env.MOCK_CAPABILITIES ?? 'resume'
 const authMethod = process.env.MOCK_AUTH_METHOD
@@ -42,7 +44,7 @@ const argValue = (flag: string): string | undefined => {
   return at === -1 ? undefined : process.argv[at + 1]
 }
 const options: Record<string, string | undefined> = { model: argValue('-m'), effort: argValue('--reasoning-effort') }
-const configOptions = process.env.MOCK_VARIANTS === '1' ? [{
+const configOptions: SessionConfigOption[] = stateArg >= 0 || process.env.MOCK_VARIANTS === '1' ? [{
   id: 'model', name: 'Model', type: 'select' as const, currentValue: 'm1-low',
   options: [{ value: 'm1-low', name: 'Low' }, { value: 'm1-high', name: 'High' }],
 }] : []
@@ -62,6 +64,32 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
   const history = [...readHistory(sessionId), text]
   writeFileSync(historyFile(sessionId), JSON.stringify(history))
   let suffix = ''
+  if (text === 'ask-user' || text === 'invalid-form') {
+    const result = await client.request(methods.client.elicitation.create, {
+      sessionId, mode: 'form', message: '选择',
+      requestedSchema: { type: 'object', properties: {
+        color: { type: 'string', enum: ['红', '绿'] },
+        count: { type: 'integer', minimum: text === 'ask-user' ? 2 : 4 },
+      }, required: ['color', 'count'] },
+    })
+    suffix = ' ' + JSON.stringify(result)
+  }
+  if (text === 'plan') {
+    await client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: 'plan', entries: [{ content: '整理代码', priority: 'medium', status: 'in_progress' }] },
+    })
+    await client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: '压缩上下文' }] },
+    })
+    await client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: 'usage_update', used: 2000, size: 8000, cost: { amount: 0.25, currency: 'USD' } },
+    })
+  }
+  if (text === '/compact') {
+    await client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: 'usage_update', used: 300, size: 8000 },
+    })
+  }
   if (text.includes('needs-permission')) {
     const decision = await client.request(methods.client.session.requestPermission, {
       sessionId,
@@ -132,7 +160,18 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     writeFileSync(join(stateDir, 'mcp.json'), JSON.stringify(params.mcpServers ?? []))
     const sessionId = randomUUID()
     writeFileSync(historyFile(sessionId), '[]')
-    return Promise.resolve({ sessionId, configOptions })
+    if (process.env.MOCK_MODES === 'config') {
+      configOptions.push({
+        id: 'session-type', name: '模式', category: 'mode', type: 'select' as const, currentValue: 'ask',
+        options: [{ group: 'work', name: '模式', options: [{ value: 'ask', name: '问答' }, { value: 'plan', name: '计划' }] }],
+      })
+    }
+    const modes = { currentModeId: 'ask', availableModes: [{ id: 'ask', name: '问答' }, { id: 'plan', name: '计划' }] }
+    return Promise.resolve({ sessionId, configOptions, ...process.env.MOCK_MODES === '1' ? { modes } : {} })
+  })
+  .onRequest(methods.agent.session.setMode, ({ params }) => {
+    writeFileSync(join(stateDir, 'mode'), params.modeId)
+    return Promise.resolve({})
   })
   .onRequest(methods.agent.session.resume, ({ params }) => {
     requireAuth()
@@ -152,7 +191,8 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
     if ('value' in params && typeof params.value === 'string') options[params.configId] = params.value
-    return Promise.resolve({ configOptions: [] })
+    if (params.configId === 'session-type') writeFileSync(join(stateDir, 'mode'), String(options[params.configId]))
+    return Promise.resolve({ configOptions: configOptions.map(o => o.type === 'select' ? { ...o, currentValue: options[o.id] ?? o.currentValue } : o) })
   })
   .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     const text = params.prompt.flatMap(block => block.type === 'text' ? [block.text] : []).join(' ')
@@ -161,7 +201,22 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     const note = images.length === 0
       ? ''
       : ` images=${images.length}:${images.map(block => `${block.mimeType}/${block.data.length}`).join(',')}`
-    return { stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' }
+    const usage = { inputTokens: 600, outputTokens: 200, cachedReadTokens: 123, cachedWriteTokens: 32, thoughtTokens: 80, totalTokens: 800 }
+    if (text === 'grok-single' || text === 'grok-multi') {
+      const single = text === 'grok-single'
+      return {
+        stopReason: await prompt(params.sessionId, text, client) as 'end_turn',
+        _meta: { usage: {
+          inputTokens: single ? 1200 : 2400, outputTokens: single ? 120 : 300,
+          totalTokens: single ? 1320 : 2700, cachedReadTokens: single ? 200 : 400,
+          cacheCreationTokens: 0, reasoningTokens: single ? 90 : 200, modelCalls: single ? 1 : 2,
+        } },
+      }
+    }
+    return {
+      stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled',
+      ...text === 'plan' ? { usage } : {},
+    }
   })
   .onNotification(methods.agent.session.cancel, () => {
     resolveCancel?.()

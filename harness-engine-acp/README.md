@@ -35,12 +35,13 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
     preset: harness-grok-build
     command: 'D:\02_AI_Tools\grok\bin\grok.exe'
     args: [agent, stdio]
-    modelArgs: { insertAt: 1, model: ['-m', '{model}'], effort: ['--reasoning-effort', '{effort}'] }
+    modelArgs: { insertAt: 1, model: ['-m', '{model}'] }
+    configOptions: { effort: reasoning_effort }
     authenticate: { methodId: grok.com }
     routes:
       grok-build:
         displayName: Grok Build
-        models: [{ id: grok-4.7, name: Grok 4.7, default: true, contextWindow: 500000 }]
+        models: [{ id: grok-4.7, name: Grok 4.7, default: true, contextWindow: 256000 }]
 ```
 
 | Field | Default | Meaning |
@@ -50,11 +51,11 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 | `preset` | required | Agent preset whose Sessions this engine serves |
 | `command`, `args` | required, `[]` | Agent executable and its arguments |
 | `modelArgs` | none | Arguments inserted into `args` at `insertAt`; `{model}` and `{effort}` take the Session's model and effort, and effort arguments are omitted without an effort |
-| `configOptions` | none | ACP session configuration options that receive the model id (`model`) and the effort (`effort`) |
+| `configOptions` | none | ACP session configuration options that receive the model id (`model`) and the effort (`effort`). Grok 2.x ignores the startup `--reasoning-effort` flag, so map effort to its runtime `reasoning_effort` option |
 | `authenticate` | none | Authentication method used once when the agent answers `auth_required` |
 | `resume` | `[resume, load]` | Methods tried in order to reopen a recorded ACP session |
 | `routes` | required | Provider routes, each with a display name, `env`, `credentialEnv` (credential references by variable name), and models with optional `default`, `contextWindow`, `efforts`, `defaultEffort`, and `inputModalities` |
-| `auxiliaryRoute` | none | Route answering auxiliary requests such as Session titles |
+| `auxiliaryRoute` | none | Explicit `{ provider, model }` native route for Session titles, compaction, and plugin auxiliary requests; when omitted the host selects its native default without using the ACP Session or starting an extra engine turn |
 | `permission` | `workspace-write: ask`, `danger-full-access: allow`, fallback `reject` | Answer to permission requests by the Session's permission preset |
 | `idleTimeoutMs` | `1800000` | Idle time after which a Session's agent process is released |
 | `approvalTimeoutMs` | none | Time after which an unanswered permission request is denied |
@@ -66,7 +67,7 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 ### What a Session gets
 
-The first step of a Session starts the agent, initializes ACP without client file or terminal capabilities, creates an ACP session in the Session's directory, and applies the model and effort. Each step preserves the order of text and supported image blocks. Agent message chunks become answer text, thought chunks become reasoning, and tool calls become reasoning lines. A permission request is answered by the harness policy; `allow` and `reject` select the agent's one-time option, and cancel if that option is unavailable.
+The first step of a Session starts the agent, initializes ACP without client file or terminal capabilities, creates an ACP session in the Session's directory, and applies the model and effort. Each step preserves the order of text and supported image blocks. Agent message chunks become answer text, thought chunks become reasoning, and tool calls are recorded live as native tool-card events (`harness_external`; bridged `dsh.*` tools keep their own names). Context occupancy uses the agent's `usage_update`; without that notification it uses the latest single-call response usage (uncached input + cache reads + cache writes, excluding output). Grok 2.x places usage in the private `_meta.usage` of the `session/prompt` response: a single-call reading is normalized for both occupancy and charges, while a `modelCalls > 1` turn aggregate is used only for charges and never as the latest call or occupancy. Occupancy stays absent there so the Host estimate applies. A permission request is answered by the harness policy; `allow` and `reject` select the agent's one-time option, and cancel if that option is unavailable.
 
 If the model selector offers an exact `<model>-<effort>` variant and there is no separate configured effort selector, the engine selects the variant when opening or resuming the Session.
 
@@ -134,7 +135,7 @@ The agent process and its ACP session persist between turns, so the agent can re
 
 - **No client capabilities** — the agent uses its own file, terminal, and tool implementations; Harness MCP servers are not forwarded.
 - **Images need a declared model and an agent that accepts them** — a model that lists `image` in `inputModalities` sends image blocks in `session/prompt`; an agent that does not advertise `promptCapabilities.image` receives text in their place.
-- **No token usage** — ACP reports context size, not request tokens, so engine turns record no usage.
+- **No exact latest-call occupancy for multi-call turns** — standard ACP usage is a whole-turn total, including Grok multi-step tool turns; those turns record charges only and the Host estimates the next prompt occupancy until a new single-call reading or `usage_update` arrives. Configure each model's declared window (Grok 2.0.21 reports Composer 2.5 as 200000 and Auto/Grok 4.7 as 256000); overstating it makes compaction too late.
 - **Plans and mode changes are not shown** — only message text, thoughts, and tool calls reach the Session.
 - **One process per Session** — concurrent engine Sessions each run their own agent process.
 - **Sign-in stays with the CLI** — the engine never creates an account or stores the agent's credentials.

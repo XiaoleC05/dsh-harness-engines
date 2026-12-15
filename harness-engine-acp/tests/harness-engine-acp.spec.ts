@@ -19,7 +19,7 @@ import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-j
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import UserApproval from '@deepseek-ai/dsh-user-approval'
 import * as acp from '../src/index.ts'
-import { conversationArgv, stopOutcome, type AcpConversationSpec } from '../src/conversation.ts'
+import { conversationArgv, promptUsageReading, stopOutcome, turnUsage, type AcpConversationSpec } from '../src/conversation.ts'
 
 const mockAgent = fileURLToPath(new URL('./mock-acp-agent.ts', import.meta.url))
 const TIMEOUT = 60_000
@@ -46,7 +46,7 @@ function directory(prefix: string): string {
   return path
 }
 
-async function rig(options: { env?: Record<string, string>; engine?: Partial<acp.Config>; approval?: boolean; brief?: string } = {}): Promise<Rig> {
+async function rig(options: { env?: Record<string, string>; engine?: Partial<acp.Config>; approval?: boolean; brief?: string; custom?: boolean } = {}): Promise<Rig> {
   const state = directory('dsh-acp-state-')
   const sessions = directory('dsh-acp-sessions-')
   const workspace = directory('dsh-acp-workspace-')
@@ -70,7 +70,9 @@ async function rig(options: { env?: Record<string, string>; engine?: Partial<acp
     ctx.on('approval/request', () => Promise.resolve('allowed-once' as const))
   }
   await ctx.plugin(LocalSubprocessRuntime)
-  await ctx.plugin(HarnessService, {})
+  await ctx.plugin(HarnessService, options.custom ? { customEngines: [{
+    id: 'acp-demo', name: '本机示例', command: process.execPath, args: [mockAgent, '--mock-state', state], model: 'm1-high',
+  }] } : {})
   const engine = ctx.plugin(acp, {
     engine: 'mock',
     displayName: 'Mock ACP',
@@ -82,7 +84,7 @@ async function rig(options: { env?: Record<string, string>; engine?: Partial<acp
       mock: {
         displayName: 'Mock ACP',
         env: { MOCK_STATE_DIR: state, ...options.env },
-        models: [{ id: 'm1', name: 'Mock 1', efforts: ['low', 'high'] }],
+        models: [{ id: 'm1', name: 'Mock 1', contextWindow: 500_000, efforts: ['low', 'high'] }],
       },
     },
     ...options.engine,
@@ -117,6 +119,8 @@ async function send(agent: Agent, text: string): Promise<void> {
 function assistants(agent: Agent): Extract<Message, { role: 'assistant' }>[] {
   return agent.session.deriveMessages()
     .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
+    // Synthetic call ads for engine tool cards carry no prose; they are not assistant replies.
+    .filter(message => message.content.some(block => block.type !== 'tool-call'))
 }
 
 function textOf(message: Extract<Message, { role: 'assistant' }> | undefined, type: 'text' | 'reasoning' = 'text'): string {
@@ -128,12 +132,100 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
 }
 
 describe('harness ACP engine', () => {
+  it('registers a custom engine, selects an advertised model and releases its process and routes', async () => {
+    const { ctx, state, starts, engine } = await rig({ custom: true })
+    expect((await ctx.llm.listModels('acp-demo')).map(row => row.id)).toEqual(['m1-high'])
+    const { agent } = await ctx.agents.create({
+      sessionId: brandString<SessionId>('custom-acp'),
+      agentOptions: { provider: 'acp-demo', model: 'm1-high' }, meta: { cwd: state },
+    })
+    await send(agent, 'custom')
+    expect(textOf(assistants(agent)[0])).toContain('custom model=m1-high')
+    expect(ctx.harness.bindingOf(agent.session)?.engine).toBe('acp-demo')
+    await send(agent, 'again')
+    expect(textOf(assistants(agent)[1])).toContain('custom | again')
+    expect(starts()).toHaveLength(1)
+    await engine.dispose()
+    expect(ctx.harness.processStatus(agent.id)).toBeNull()
+    expect(ctx.llm.listProviders().some(row => row.id === 'acp-demo')).toBe(false)
+  })
+
+  it.each(['1', 'config'])('uses modes and slash commands announced by the agent, keeping usage separate from occupancy (%s)', async (modes) => {
+    const { ctx, create, state } = await rig({ env: { MOCK_MODES: modes } })
+    const { agent } = await create('acp-plan')
+    const control = (method: string, value = '') => Reflect.get(ctx.harness, 'operate').call(
+      ctx.harness, method, { sessionId: agent.id, value }, new AbortController().signal)
+    await send(agent, 'plan')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({
+      mode: 'ask', modes: ['ask', 'plan'], plan: ['进行中 · 整理代码'], contextUsed: 2000, contextWindow: 8000,
+    })
+    const event = (await agent.session.readEvents()).filter(event => event.type === 'assistant/message').at(-1)
+    expect(event?.data.usage).toMatchObject({
+      inputTokens: 445, outputTokens: 200, cacheReadTokens: 123, cacheWriteTokens: 32, reasoningTokens: 80, totalTokens: 800,
+    })
+    expect((await control('overview')).metrics[0].costUsd).toBe(0.25)
+    await expect(control('mode', 'unknown')).rejects.toThrow('unsupported')
+    await control('mode', 'plan')
+    expect(readFileSync(join(state, 'mode'), 'utf8')).toBe('plan')
+    expect(ctx.harness.processStatus(agent.id)?.mode).toBe('plan')
+    await control('compact')
+    expect(ctx.harness.processStatus(agent.id)?.contextUsed).toBe(300)
+  })
+
+  it('uses host questions for a session-bound ACP form and rejects invalid answers', async () => {
+    const { ctx, create } = await rig()
+    ctx.provide('userQuestions' as never, { ask: async () => ({ answers: [
+      { id: 'color', selected: ['绿'] }, { id: 'count', selected: [], custom: '3' },
+    ] }) } as never)
+    const { agent } = await create('acp-questions')
+    await send(agent, 'ask-user')
+    expect(textOf(assistants(agent).at(-1))).toContain('"color":"绿","count":3')
+    await send(agent, 'invalid-form')
+    expect(textOf(assistants(agent).at(-1))).toContain('"action":"decline"')
+  })
+
+  it('ignores inconsistent counts and accepts separate cache buckets', () => {
+    expect(turnUsage({ inputTokens: -10, outputTokens: 12, totalTokens: 2 })).toBeUndefined()
+    expect(turnUsage({ inputTokens: 20, outputTokens: 10, cachedReadTokens: 15, totalTokens: 45 }))
+      .toMatchObject({ inputTokens: 20, cacheReadTokens: 15, outputTokens: 10, totalTokens: 45 })
+  })
+
+  it('maps Grok private metadata usage and flags multi-call aggregates', () => {
+    const single = promptUsageReading({ usage: undefined, _meta: { usage: {
+      inputTokens: 17952, outputTokens: 34, totalTokens: 17986, cachedReadTokens: 2560,
+      cacheCreationTokens: 0, reasoningTokens: 33, modelCalls: 1,
+    } } })
+    expect(single?.aggregated).toBe(false)
+    expect(turnUsage(single?.usage)).toEqual({
+      inputTokens: 15392, outputTokens: 34, totalTokens: 17986, cacheReadTokens: 2560, cacheWriteTokens: 0, reasoningTokens: 33,
+    })
+    const aggregate = promptUsageReading({ usage: undefined, _meta: { usage: {
+      inputTokens: 26158, outputTokens: 643, totalTokens: 26801, cachedReadTokens: 13056,
+      cacheCreationTokens: 0, reasoningTokens: 588, modelCalls: 2,
+    } } })
+    expect(aggregate?.aggregated).toBe(true)
+    const usage = turnUsage(aggregate?.usage)
+    expect((usage?.inputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0)).toBe(26158)
+    expect(usage?.outputTokens).toBe(643)
+    // Standard ACP usage wins; absent or inconsistent readings stay unknown.
+    expect(promptUsageReading({ usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } })).toEqual({
+      usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 }, aggregated: false,
+    })
+    expect(promptUsageReading({ _meta: { usage: { inputTokens: 1 } } })).toBeUndefined()
+    const flat = promptUsageReading({ _meta: {
+      inputTokens: 26158, outputTokens: 643, totalTokens: 26801, cachedReadTokens: 13056,
+      cacheCreationTokens: 0, reasoningTokens: 588, modelCalls: 2,
+    } })
+    expect(flat?.aggregated).toBe(true)
+    expect(turnUsage(flat?.usage)?.outputTokens).toBe(643)
+  })
   it('mounts the Host tool endpoint on the session it creates', async () => {
     const { state, create } = await rig()
     const { agent } = await create('acp-mcp')
     await send(agent, 'hello')
     expect(JSON.parse(readFileSync(join(state, 'mcp.json'), 'utf8'))).toEqual([
-      { type: 'http', name: 'dsh', url: expect.stringContaining('/mcp?token='), headers: [] },
+      { type: 'http', name: 'dsh', url: expect.stringMatching(/\/mcp$/u),
+        headers: [{ name: 'authorization', value: expect.stringMatching(/^Bearer [0-9a-f]+$/u) }] },
     ])
   })
 
@@ -144,7 +236,30 @@ describe('harness ACP engine', () => {
     expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 48000, contextWindow: 96000 })
     await send(agent, 'compacted')
     expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 8000, contextWindow: 96000 })
-    expect(assistants(agent).at(-1)?.usage).toBeUndefined()
+    const messages = (await agent.session.readEvents()).filter(event => event.type === 'assistant/message')
+    expect(messages.at(-1)?.data.usage).toBeUndefined()
+  })
+
+  it('publishes Grok metadata usage for one call but only bills a multi-call aggregate', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('acp-grok-usage')
+    await send(agent, 'grok-single')
+    let messages = (await agent.session.readEvents()).filter(event => event.type === 'assistant/message')
+    expect(messages.at(-1)?.data.usage).toEqual({
+      inputTokens: 1000, outputTokens: 120, totalTokens: 1320, cacheReadTokens: 200, cacheWriteTokens: 0, reasoningTokens: 90,
+    })
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 1200, contextWindow: 500_000 })
+    let rows = (await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/turn')
+    expect(rows.at(-1)?.data).toMatchObject({ input: 1200, output: 120 })
+
+    await send(agent, 'grok-multi')
+    messages = (await agent.session.readEvents()).filter(event => event.type === 'assistant/message')
+    expect(messages.at(-1)?.data.usage).toBeUndefined()
+    // The aggregate 2400 is two prompts, never the latest occupancy; fall back to estimation until a real reading.
+    expect(ctx.harness.processStatus(agent.id)?.contextUsed).toBeUndefined()
+    expect(ctx.harness.processStatus(agent.id)?.contextWindow).toBe(500_000)
+    rows = (await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/turn')
+    expect(rows.at(-1)?.data).toMatchObject({ input: 2400, output: 300 })
   })
 
   it('keeps one agent process and ACP session across turns', { timeout: TIMEOUT }, async () => {
@@ -157,7 +272,13 @@ describe('harness ACP engine', () => {
       'turn 1: first model=m1 effort=-',
       'turn 2: first | second model=m1 effort=-',
     ])
-    expect(textOf(assistants(agent)[0], 'reasoning')).toBe('▶ [read] Read README.md\n✓ [read] Read README.md\nthinking')
+    expect(textOf(assistants(agent)[0], 'reasoning')).toBe('thinking')
+    const allEvents = await agent.session.readEvents()
+    const calls = allEvents.filter(event => event.type === 'tool/call')
+    // Two turns, one engine-owned tool each, recorded beside native assistant blocks instead of inside reasoning.
+    expect(calls).toHaveLength(2)
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read README.md', engine: 'mock', kind: 'read' }) })
+    expect(allEvents.filter(event => event.type === 'tool/result')).toHaveLength(2)
     expect(starts()).toHaveLength(1)
   })
 
@@ -195,7 +316,7 @@ describe('harness ACP engine', () => {
     expect(starts()).toHaveLength(2)
   })
 
-  it('fails the turn loudly when the agent cannot resume the recorded session', { timeout: TIMEOUT }, async () => {
+  it('recovers a lost ACP session using local history and the new message', { timeout: TIMEOUT }, async () => {
     const { ctx, create } = await rig({ env: { MOCK_CAPABILITIES: 'none' } })
     const handle = await create('acp-lost')
     await send(handle.agent, 'first')
@@ -205,7 +326,10 @@ describe('harness ACP engine', () => {
       setup: async (agentCtx: Context) => { await ctx.agentPresets.mount(agentCtx, 'harness-mock') },
     })
     await send(resumed.agent, 'second')
-    expect(await lastTurnEnd(resumed.agent)).toMatchObject({ reason: { kind: 'error', error: { code: 'HARNESS_ENGINE_SESSION_LOST' } } })
+    expect(await lastTurnEnd(resumed.agent)).toMatchObject({ reason: { kind: 'completed' } })
+    const reply = textOf(assistants(resumed.agent).at(-1))
+    expect(reply).toContain('"role":"user","text":"first"')
+    expect(reply).toContain('历史结束。 second')
   })
 
   it('uses an advertised model variant when the agent encodes effort in its model id', { timeout: TIMEOUT }, async () => {
@@ -242,7 +366,9 @@ describe('harness ACP engine', () => {
     const { create } = await rig({ engine: { permission: { presets: {}, ...permission } }, approval })
     const { agent } = await create('acp-permission')
     await send(agent, 'needs-permission')
-    expect(textOf(assistants(agent)[0])).toBe(`turn 1: needs-permission model=m1 effort=- ${expected}`)
+    const response = textOf(assistants(agent)[0])
+    if (approval) expect(response).toMatch(/<system-reminder>[\s\S]+Approval prompts are enabled[\s\S]+<\/system-reminder>/u)
+    expect(response.replace(/ <system-reminder>[\s\S]*?<\/system-reminder>/gu, '')).toBe(`turn 1: needs-permission model=m1 effort=- ${expected}`)
     if (approval) {
       const decided = (await agent.session.readEvents()).filter(event => event.type === 'approval/decided')
       expect(decided).toHaveLength(1)
