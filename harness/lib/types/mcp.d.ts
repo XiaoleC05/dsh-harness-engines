@@ -8,12 +8,10 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-/** Tool names the bridge offers when a profile configures none. */
-export declare const DEFAULT_MCP_TOOLS: readonly string[];
 /** Settings one bridge instance runs with. */
 export interface HarnessMcpOptions {
     /** Candidate tool names; a name no tool registers for the Agent is skipped at listing time. */
-    readonly tools: readonly string[];
+    readonly tools: readonly string[] | undefined;
     /** Host diagnostic sink. */
     readonly warn: (message: string, error: unknown) => void;
 }

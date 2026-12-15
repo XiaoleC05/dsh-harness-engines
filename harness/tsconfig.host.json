@@ -15,6 +15,7 @@
     { "path": "../../client/connection/tsconfig.host.json" },
     { "path": "../../../vendor/schemastery" },
     { "path": "../../core/agent" },
+    { "path": "../../core/tools" },
     { "path": "../../core/session" },
     { "path": "../../core/session-store" },
     { "path": "../../session/session-projection" },

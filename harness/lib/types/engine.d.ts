@@ -9,12 +9,14 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { HarnessMcpBridge } from './mcp.ts';
-import type { EngineProcessStatus } from './preferences.ts';
+import type { EngineProcessStatus, TurnMetrics } from './preferences.ts';
 import type { HarnessBinding, HarnessDeliveredRecord, HarnessEngine, HarnessEngineRoute, HarnessEngineSessionRecord, HarnessEngineSessionState } from './types.ts';
 /** Binding and conversation records the harness service owns, passed to each engine route. */
 export interface EngineRecords {
     bindingOf(session: Session): HarnessBinding | null;
     conversationOf(session: Session, engine: string): HarnessEngineSessionState | undefined;
+    report?(row: TurnMetrics): void;
+    providerEnv?(): Promise<Record<string, string>>;
     recordConversation(session: Session, record: HarnessEngineSessionRecord): void;
     recordDelivered(session: Session, record: HarnessDeliveredRecord): void;
 }
@@ -24,6 +26,7 @@ export declare class EngineRoute {
     readonly engine: HarnessEngine;
     private readonly records;
     private readonly bridge;
+    private readonly auxiliaryFallback;
     /** The adapter registered on `ctx.llm` for every route of the engine. */
     readonly adapter: LlmAdapter;
     private readonly entries;
@@ -35,10 +38,15 @@ export declare class EngineRoute {
      * @param engine - validated engine registration.
      * @param records - binding and conversation records owned by the harness service.
      * @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
+     * @param auxiliaryFallback - resolves the host's native route for auxiliary requests without an explicit route.
      */
-    constructor(ctx: Context, engine: HarnessEngine, records: EngineRecords, bridge?: HarnessMcpBridge | undefined);
+    constructor(ctx: Context, engine: HarnessEngine, records: EngineRecords, bridge?: HarnessMcpBridge | undefined, auxiliaryFallback?: (() => Promise<{
+        readonly provider: string;
+        readonly model: string;
+    } | undefined>) | undefined);
     /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
     processStatus(sessionId: string): EngineProcessStatus | null;
+    control(agent: Agent, action: string, value: string): Promise<void>;
     /**
      * Resolve one route of this engine.
      * @param provider - route name.
@@ -77,8 +85,9 @@ export declare class EngineRoute {
     private conversationFor;
     /** Record an engine conversation id once the process has reported one. */
     private rememberConversation;
+    private reflectContext;
     private directoryOf;
-    private environment;
+    environment(route: HarnessEngineRoute): Promise<Record<string, string>>;
     private newInput;
     /**
      * Append one Session message's content to the turn input. An image the route's model does not
@@ -101,6 +110,7 @@ export declare class EngineRoute {
      * @returns the bytes and metadata the engine turn carries.
      */
     private imageOf;
+    private ask;
     private decide;
     private auxiliary;
 }

@@ -65,3 +65,42 @@ export async function openSwitch(): Promise<void> {
     child.once('spawn', () => { child.unref(); resolve() })
   })
 }
+
+/** 只向选定引擎子进程传入必要配置。 */
+export async function switchEnvironment(engine: string, name: string, directory = join(homedir(), '.cc-switch')): Promise<Record<string, string>> {
+  const app = [...applications].find(([, [id]]) => id === engine)?.[0]
+  if (!app || !['codex', 'claude'].includes(app)) throw new Error('unsupported-provider')
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(directory, 'cc-switch.db'), { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT settings_config FROM providers WHERE app_type = ? AND name = ? LIMIT 2').all(app, name)
+    if (rows.length !== 1 || typeof rows[0]?.settings_config !== 'string') throw new Error('unsupported-provider')
+    const config = JSON.parse(rows[0].settings_config)
+    const https = (value: unknown) => {
+      if (typeof value !== 'string') return false
+      try {
+        const url = new URL(value)
+        return !url.username && !url.password && (url.protocol === 'https:'
+          || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))
+      } catch { return false }
+    }
+    if (app === 'claude') {
+      const env = config?.env
+      const base = env?.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com'
+      const token = env?.ANTHROPIC_AUTH_TOKEN ?? env?.ANTHROPIC_API_KEY
+      if (https(base) && typeof token === 'string' && token.trim()) {
+        return { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: env.ANTHROPIC_AUTH_TOKEN ?? '', ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY ?? '' }
+      }
+    } else {
+      const key = config?.auth?.OPENAI_API_KEY
+      const toml = typeof config?.config === 'string' ? config.config : ''
+      const active = /^\s*model_provider\s*=\s*["']([^"']+)/mu.exec(toml)?.[1]
+      const section = toml.split(/^\s*\[/mu).find((s: string) => s.startsWith('model_providers.' + active + ']'))
+      const base = section ? /^\s*base_url\s*=\s*["']([^"']+)/mu.exec(section)?.[1] : undefined
+      if (typeof key === 'string' && key.trim() && base && https(base)) return { OPENAI_API_KEY: key, DSH_CODEX_BASE_URL: base }
+    }
+    throw new Error('unsupported-provider')
+  } finally {
+    db.close()
+  }
+}

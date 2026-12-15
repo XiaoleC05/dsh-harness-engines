@@ -96,44 +96,43 @@ const lockSchema: z.ZodType<SelectionLock> = z.object({
   }).strict(),
 }).strict()
 
-/** Fold state of the binding: the record and the client view built from it once. */
+/** Each fork may select its own route before its first local step. */
 export interface BindingState {
-  readonly binding: HarnessBinding
-  readonly lock: SelectionLock
+  readonly inheritedEventCount: number
+  readonly binding: HarnessBinding | null
+  readonly lock: SelectionLock | null
 }
 
-const bindingStateSchema: z.ZodType<BindingState | null> = z.object({
-  binding: bindingSchema,
-  lock: lockSchema,
-}).strict().nullable()
+const bindingStateSchema: z.ZodType<BindingState> = z.object({
+  inheritedEventCount: z.number().int().nonnegative(),
+  binding: bindingSchema.nullable(),
+  lock: lockSchema.nullable(),
+}).strict()
 
-/**
- * Fold the first valid `plugin:harness/bound` record. A binding is written once per Session, and a
- * fork inherits its source's binding with the copied prefix. The client view is the bound selection.
- */
 export const bindingProjection = {
   key: 'modelSelectionLock',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: bindingStateSchema,
-  init: () => null,
+  init: (_header, inheritedEventCount) => ({ inheritedEventCount, binding: null, lock: null }),
   apply: (state, event) => {
-    if (state !== null) return state
+    if (state.binding !== null) return state
     const record = readHostRecord(event)
-    if (record?.type !== BOUND_RECORD) return state
+    if (record?.type !== BOUND_RECORD || record.seq < state.inheritedEventCount) return state
     const parsed = bindingSchema.safeParse(record.data)
     if (!parsed.success) return state
     const { provider, model, reasoningEffort } = parsed.data
     return {
+      ...state,
       binding: parsed.data,
       lock: { selection: { provider, model, ...reasoningEffort === undefined ? {} : { reasoningEffort } } },
     }
   },
   wire: {
     viewSchema: lockSchema.nullable(),
-    view: state => state?.lock ?? null,
+    view: state => state.lock,
     summary: false,
   },
-} satisfies ProjectionDefinition<'modelSelectionLock', BindingState | null>
+} satisfies ProjectionDefinition<'modelSelectionLock', BindingState>
 
 /** Fold state of the external engine conversations of one Session. */
 export interface EngineSessionsState {

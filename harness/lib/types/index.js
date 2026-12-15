@@ -5,15 +5,22 @@
  * model step.
  * @module dsh-harness
  */
+import { z as validate } from 'zod';
+import { diagnose, network, probeModel } from "./diagnostics.js";
+import { switchEnvironment } from "./switch.js";
+import { collaborate } from "./collaborate.js";
+import { NativeMetrics } from "./metrics.js";
+import { trackStep } from "./native-tools.js";
+import { brandString } from '@deepseek-ai/dsh-brand';
 import { Service } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { appendHostRecord, prepareHostRuntime } from "./host.js";
 import { EngineRoute } from "./engine.js";
-import { configuredEngine, modelRows, mountEngineSettings, preferenceSchema, validPreferences } from "./engine-settings.js";
+import { configuredEngine, customEngineSchema, modelRows, mountEngineSettings, preferenceSchema, validPreferences } from "./engine-settings.js";
 import { HarnessEngineError, stepFailure } from "./error.js";
 import { BOUND_RECORD, bindingProjection, DELIVERED_RECORD, enginesProjection, ENGINE_SESSION_RECORD, engineSessionsProjection, } from "./records.js";
-import { DEFAULT_MCP_TOOLS, HarnessMcpBridge } from "./mcp.js";
+import { HarnessMcpBridge } from "./mcp.js";
 export { HarnessEngineError } from "./error.js";
 /** Engine identity recorded for Sessions whose model steps run on the native Agent loop. */
 const NATIVE_ENGINE_ID = 'deepseek-harness';
@@ -37,9 +44,10 @@ function routeText(route) {
  */
 export class HarnessService extends Service {
     config;
-    static inject = ['agents', 'llm', 'sessionProjections'];
+    static inject = ['agents', 'llm', 'sessionProjections', 'tools'];
     static Config = z.object({
         enginePreferences: preferenceSchema,
+        customEngines: customEngineSchema,
         nativeDefault: z.union([z.object({
                 provider: z.string().min(1).required(),
                 model: z.string().min(1).required(),
@@ -47,7 +55,7 @@ export class HarnessService extends Service {
             }), z.const(undefined)]).description('Model the engine button records when DeepSeek Harness is chosen.'),
         mcp: z.object({
             enabled: z.boolean(),
-            tools: z.array(z.string().min(1)),
+            tools: z.array(z.string().min(1)).default(undefined),
         }).description('Offer Host tools to engine conversations over a loopback MCP endpoint.'),
     });
     bindingHandle;
@@ -55,6 +63,12 @@ export class HarnessService extends Service {
     owner;
     engines = new Map();
     bridge;
+    metrics = [];
+    nativeMetrics = new NativeMetrics();
+    recoveries = new WeakMap();
+    lastTurn = new WeakMap();
+    factories = new Set();
+    custom = new Map();
     /**
      * @param ctx - Host context carrying Agents, LLM, and Session projections.
      * @param config - validated harness settings.
@@ -65,7 +79,7 @@ export class HarnessService extends Service {
         this.owner = ctx;
         this.bridge = (config.mcp?.enabled ?? true)
             ? new HarnessMcpBridge(ctx, {
-                tools: config.mcp?.tools ?? DEFAULT_MCP_TOOLS,
+                tools: config.mcp?.tools,
                 warn: (message, error) => { ctx.logger.warn(`${message}: %o`, error); },
             })
             : undefined;
@@ -79,6 +93,9 @@ export class HarnessService extends Service {
         await ctx.sessionProjections.register(enginesProjection(() => this.roster()));
         mountEngineSettings(ctx, {
             roster: () => this.roster(),
+            custom: () => this.config.customEngines.get().map(row => ({ ...row, args: [...row.args] })),
+            canAdd: id => this.factories.size > 0 && !this.engines.has(id) && !ctx.llm.listProviders().some(p => p.id === id),
+            operate: (method, payload, signal) => this.operate(method, payload, signal),
             processStatus: sessionId => this.processStatus(sessionId),
             preferences: () => this.config.enginePreferences.get(),
             read: () => ({ engines: this.roster().engines.map(choice => {
@@ -101,6 +118,7 @@ export class HarnessService extends Service {
             },
         });
         ctx.on('loader/volatile-update', () => {
+            this.syncCustom();
             for (const { engine } of this.engines.values()) {
                 for (const provider of Object.keys(engine.routes))
                     ctx.emit('llm/models-updated', provider);
@@ -108,10 +126,74 @@ export class HarnessService extends Service {
         });
         ctx.on('agent/pre-step', async (payload, next) => this.guardStep(payload, next), { prepend: true });
         ctx.on('api-session/model-selecting', (agent, selection) => this.refusal(agent, selection));
+        // 新版宿主直接调用 select，旧版仍走事件。
+        const releases = new Map();
+        const guard = (agent) => {
+            if (releases.has(agent))
+                return;
+            const model = agent.model;
+            const original = model.select;
+            const descriptor = Object.getOwnPropertyDescriptor(model, 'select');
+            const guarded = selection => {
+                const refusal = this.refusal(agent, selection);
+                if (refusal)
+                    throw new HarnessEngineError(refusal.reason, 'HARNESS_MODEL_LOCKED');
+                original.call(model, selection);
+            };
+            model.select = guarded;
+            releases.set(agent, () => {
+                if (model.select !== guarded)
+                    return;
+                if (descriptor)
+                    Object.defineProperty(model, 'select', descriptor);
+                else
+                    Reflect.deleteProperty(model, 'select');
+            });
+            const binding = this.bindingOf(agent.session);
+            const current = model.current();
+            if (binding && (!current || !sameSelection(binding, current))) {
+                original.call(model, {
+                    provider: binding.provider, model: binding.model,
+                    ...binding.reasoningEffort ? { reasoningEffort: binding.reasoningEffort } : {},
+                });
+            }
+        };
+        ctx.on('agent/created', ({ agent }) => { guard(agent); });
+        for (const agent of ctx.agents.list())
+            guard(agent);
+        ctx.effect(() => () => {
+            for (const release of releases.values())
+                release();
+            releases.clear();
+        });
         ctx.on('agent/disposed', ({ agent }) => {
+            releases.get(agent)?.();
+            releases.delete(agent);
             for (const { engine, route } of this.engines.values()) {
                 route.release(agent).catch((error) => {
                     ctx.logger.warn(`harness ${engine.id}: releasing session "${agent.id}" failed: %o`, error);
+                });
+            }
+        });
+        ctx.on('session/event', (session, event) => {
+            trackStep(session, event);
+            if (event.type !== 'turn/start' && event.type !== 'turn/end' && event.type !== 'assistant/message' && event.type !== 'assistant/attempt')
+                return;
+            const agent = ctx.agents.get(session.id);
+            if (agent?.session !== session)
+                return;
+            const binding = this.bindingOf(session);
+            const row = this.nativeMetrics.record(agent, event, binding);
+            if (row)
+                this.report(row);
+            if (event.type === 'turn/start') {
+                this.lastTurn.set(agent, event.data.turn);
+                this.recoveries.delete(agent);
+            }
+            if (event.type === 'turn/end' && event.data.reason.kind === 'error' && binding
+                && !['HARNESS_MODEL_LOCKED', 'HARNESS_ENGINE_NO_INPUT', 'ABORTED'].includes(event.data.reason.error.code)) {
+                void this.prepareRecovery(agent, binding, event.data.turn, event.seq).catch(error => {
+                    ctx.logger.warn('harness: 无法建立备用会话 %o', error);
                 });
             }
         });
@@ -137,6 +219,8 @@ export class HarnessService extends Service {
         this.assertRegistrable(source);
         const engine = configuredEngine(source, () => this.preference(source.id));
         const records = {
+            report: row => this.report(row),
+            providerEnv: () => this.providerEnv(engine.id),
             bindingOf: session => this.bindingOf(session),
             conversationOf: (session, id) => {
                 const entries = this.conversationHandle.stateOf(session).engines;
@@ -147,7 +231,7 @@ export class HarnessService extends Service {
         };
         return this.ctx.effect(() => {
             this.assertRegistrable(engine);
-            const route = new EngineRoute(this.owner, engine, records, this.bridge);
+            const route = new EngineRoute(this.owner, engine, records, this.bridge, () => this.nativeAuxiliaryRoute());
             const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter);
             this.engines.set(engine.id, { engine, route, source });
             return async () => {
@@ -157,6 +241,153 @@ export class HarnessService extends Service {
                 await route.close();
             };
         }, 'harness.registerEngine()');
+    }
+    registerAcpFactory(factory) {
+        this.factories.add(factory);
+        this.syncCustom();
+        return () => {
+            if (!this.factories.delete(factory))
+                return;
+            for (const release of this.custom.values())
+                void release();
+            this.custom.clear();
+            this.syncCustom();
+        };
+    }
+    syncCustom() {
+        const create = this.factories.values().next().value;
+        if (!create)
+            return;
+        const configs = this.config.customEngines.get();
+        for (const [id, release] of this.custom) {
+            if (configs.some(row => row.id === id))
+                continue;
+            this.custom.delete(id);
+            void release();
+        }
+        for (const row of configs) {
+            if (this.engines.has(row.id))
+                continue;
+            try {
+                this.custom.set(row.id, this.registerEngine(create({ ...row, args: [...row.args] })));
+            }
+            catch (error) {
+                this.owner.logger.warn('harness: 自定义引擎注册失败 %o', error);
+            }
+        }
+    }
+    async providerEnv(id) {
+        const selected = this.preference(id)?.switchName;
+        if (!selected)
+            return {};
+        try {
+            return await switchEnvironment(id, selected);
+        }
+        catch {
+            throw stepFailure('HARNESS_ENGINE_AUTH_REQUIRED', '无法读取指定的 CC Switch 供应商，请重新选择或恢复跟随。');
+        }
+    }
+    report(row) {
+        this.metrics.push(row);
+        if (this.metrics.length > 200)
+            this.metrics.shift();
+    }
+    async prepareRecovery(agent, binding, turn, atSeq) {
+        const target = this.preference(binding.engine)?.fallback;
+        if (!target?.automatic || agent.session.header.origin === 'subagent'
+            || (binding.provider === target.provider && binding.model === target.model))
+            return;
+        const ctx = this.owner;
+        const sessions = ctx.get('sessionController');
+        if (!sessions?.fork)
+            return;
+        const { provider, model } = target;
+        await agent.whenIdle();
+        if (!(await ctx.llm.listModels(provider)).some(entry => entry.id === model))
+            return;
+        await ctx.llm.resolveCallConfig({ provider, model });
+        if (this.lastTurn.get(agent) !== turn || ctx.agents.get(agent.id) !== agent)
+            return;
+        const { sessionId } = await sessions.fork({ sessionId: agent.id, atSeq });
+        const branch = ctx.agents.get(sessionId);
+        if (!branch || this.bindingOf(branch.session))
+            return;
+        // 不更改全局默认，不自动重跑可能有副作用的指令。
+        branch.model.select({ provider, model });
+        if (this.lastTurn.get(agent) === turn)
+            this.recoveries.set(agent, { sessionId, model });
+    }
+    async operate(method, payload, signal) {
+        const ctx = this.owner;
+        if (method === 'check') {
+            const rows = await Promise.all([...this.engines.values()].map(async ({ engine, route }) => {
+                try {
+                    const env = await route.environment(route.route(engine.defaultModel.provider));
+                    return await diagnose(engine, signal, env);
+                }
+                catch {
+                    signal.throwIfAborted();
+                    return { name: engine.displayName, installed: '检测失败', auth: '请检查供应商设置', network: '未知', models: '未知' };
+                }
+            }));
+            const native = ctx.llm.listProviders().filter(p => !this.engineForProvider(p.id));
+            const counts = await Promise.all(native.map(async (p) => (await ctx.llm.listModels(p.id).catch(() => [])).length));
+            rows.unshift({
+                name: NATIVE_ENGINE_NAME, installed: '已加载', auth: '由 DSH 管理',
+                network: await network('https://api.deepseek.com', signal), models: '目录中有 ' + counts.reduce((a, b) => a + b, 0) + ' 个模型',
+            });
+            return rows;
+        }
+        const data = validate.object({
+            sessionId: validate.string().min(1).max(512).optional(),
+            id: validate.string().min(1).max(256).optional(),
+            value: validate.string().trim().max(16000).optional(),
+        }).parse(typeof payload === 'string' ? { sessionId: payload } : payload);
+        if (method === 'overview') {
+            const tasks = ctx.agents.list().flatMap(agent => {
+                const state = this.processStatus(agent.id);
+                const binding = this.bindingOf(agent.session);
+                if (!binding || (!state && agent.status !== 'running'))
+                    return [];
+                return [{ sessionId: agent.id, engine: state?.engine ?? this.engineName(binding.engine),
+                        busy: state?.busy ?? agent.status === 'running', model: binding.model }];
+            });
+            const pref = this.preference(data.id ?? '');
+            const active = data.sessionId && ctx.agents.get(brandString(data.sessionId));
+            return {
+                tasks, metrics: [...this.metrics].reverse(), isCustom: this.custom.has(data.id ?? ''),
+                recovery: active ? this.recoveries.get(active) : undefined,
+                selected: pref?.switchName ?? '', fallback: pref?.fallback, current: data.sessionId ? this.processStatus(data.sessionId) : null,
+            };
+        }
+        if (!data.sessionId)
+            throw new Error('invalid');
+        const agent = ctx.agents.get(brandString(data.sessionId));
+        if (!agent)
+            throw new Error('no-process');
+        if (method === 'probe') {
+            const label = validate.string().trim().min(1).max(256);
+            const target = validate.object({ provider: label, model: label }).parse(payload);
+            if (!(await ctx.llm.listModels(target.provider)).some(row => row.id === target.model))
+                throw new Error('invalid');
+            const engine = this.engineForProvider(target.provider);
+            const route = engine && this.engines.get(engine.id)?.route;
+            return probeModel(ctx, agent, target, signal, route && engine
+                ? { engine, env: await route.environment(route.route(target.provider)) } : undefined);
+        }
+        if (method === 'collaborate')
+            return collaborate(ctx, agent, payload, signal, this.metrics);
+        const binding = this.bindingOf(agent.session);
+        const route = binding && this.engines.get(binding.engine)?.route;
+        if (!route) {
+            if (method === 'stop' && agent.status === 'running') {
+                agent.cancel({ kind: 'user' }, { keepInbox: true });
+                return null;
+            }
+            throw new Error('no-process');
+        }
+        await route.control(agent, method, data.value ?? '');
+        return null;
     }
     /** Query the live pool without loading a session or replaying its projections. */
     processStatus(sessionId) {
@@ -181,6 +412,50 @@ export class HarnessService extends Service {
         for (const { engine } of this.engines.values()) {
             if (engine.preset === preset)
                 return engine;
+        }
+        return undefined;
+    }
+    /** Prefer the user's native selections, then the first non-engine provider as the last resort. */
+    async nativeAuxiliaryRoute() {
+        const candidates = [];
+        const preferred = this.preference(NATIVE_ENGINE_ID)?.preferred;
+        if (preferred !== undefined)
+            candidates.push(preferred);
+        if (this.config.nativeDefault !== undefined)
+            candidates.push(this.config.nativeDefault);
+        try {
+            const defaults = this.ctx.get('agentDefaultModel');
+            candidates.push(defaults?.currentSelection?.());
+        }
+        catch {
+            // Older hosts have no global default-model service; the catalog fallback still applies.
+        }
+        const native = this.ctx.llm.listProviders().filter(provider => this.engineForProvider(provider.id) === undefined);
+        for (const candidate of candidates) {
+            if (typeof candidate?.provider !== 'string' || typeof candidate?.model !== 'string')
+                continue;
+            const provider = candidate.provider.trim();
+            const model = candidate.model.trim();
+            if (!native.some(row => row.id === provider))
+                continue;
+            try {
+                if ((await this.ctx.llm.listModels(provider)).some(row => row.id === model))
+                    return { provider, model };
+            }
+            catch {
+                // A stale selection does not block the remaining native routes.
+            }
+        }
+        for (const provider of native) {
+            try {
+                const models = await this.ctx.llm.listModels(provider.id);
+                const model = models[0]?.id;
+                if (typeof model === 'string' && model !== '')
+                    return { provider: provider.id, model };
+            }
+            catch {
+                // A provider with no readable catalog cannot answer an auxiliary request.
+            }
         }
         return undefined;
     }
@@ -220,12 +495,18 @@ export class HarnessService extends Service {
         if (!Object.hasOwn(engine.routes, provider) || !engine.routes[provider]?.models.some(entry => entry.id === model)) {
             invalid(`default model ${provider}/${model} is not listed by the engine`);
         }
-        // A newly registered route may close a cycle through an existing engine.
-        let auxiliary = engine.auxiliaryRoute;
-        while (auxiliary !== undefined) {
-            if (Object.hasOwn(engine.routes, auxiliary.provider))
+        // A newly registered route may close a cycle through an existing engine, including back to this candidate.
+        let current = engine;
+        const visited = new Set([engine.id]);
+        while (current?.auxiliaryRoute !== undefined) {
+            const provider = current.auxiliaryRoute.provider;
+            if (Object.hasOwn(engine.routes, provider))
                 invalid('the auxiliary route must not lead back to this engine');
-            auxiliary = this.engineForProvider(auxiliary.provider)?.auxiliaryRoute;
+            current = this.engineForProvider(provider);
+            if (current !== undefined && visited.has(current.id))
+                invalid('the auxiliary routes must not form a cycle');
+            if (current !== undefined)
+                visited.add(current.id);
         }
         for (const [label, value] of [['idleTimeoutMs', engine.idleTimeoutMs], ['approvalTimeoutMs', engine.approvalTimeoutMs]]) {
             if (value !== undefined && (!Number.isFinite(value) || value <= 0 || value > MAX_TIMER_DELAY_MS)) {
@@ -274,10 +555,14 @@ export class HarnessService extends Service {
         const binding = this.bindingOf(agent.session);
         if (binding === null) {
             this.bind(agent, modelSelection);
+            // 首个请求可能在模型菜单更新期间完成准备。
+            const current = agent.model.current();
+            if (!current || !sameSelection(modelSelection, current))
+                agent.model.select(modelSelection);
             return decision;
         }
         if (!sameSelection(binding, modelSelection)) {
-            throw stepFailure('HARNESS_MODEL_LOCKED', `This session is locked to ${this.engineName(binding.engine)} · ${routeText(binding)}; it cannot continue with ${routeText(modelSelection)}. Start a new session to use another harness or model.`);
+            throw stepFailure('HARNESS_MODEL_LOCKED', `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法改为 ${routeText(modelSelection)}。请带历史新建会话。`);
         }
         return decision;
     }
@@ -299,7 +584,7 @@ export class HarnessService extends Service {
         if (binding === null || sameSelection(binding, selection))
             return undefined;
         return {
-            reason: `This session is locked to ${this.engineName(binding.engine)} · ${routeText(binding)}. Start a new session to use another harness or model.`,
+            reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。`,
         };
     }
 }

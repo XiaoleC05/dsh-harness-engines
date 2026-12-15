@@ -50,24 +50,25 @@ export interface SelectionLock {
         readonly reasoningEffort?: string;
     };
 }
-/** Fold state of the binding: the record and the client view built from it once. */
+/** Each fork may select its own route before its first local step. */
 export interface BindingState {
-    readonly binding: HarnessBinding;
-    readonly lock: SelectionLock;
+    readonly inheritedEventCount: number;
+    readonly binding: HarnessBinding | null;
+    readonly lock: SelectionLock | null;
 }
-/**
- * Fold the first valid `plugin:harness/bound` record. A binding is written once per Session, and a
- * fork inherits its source's binding with the copied prefix. The client view is the bound selection.
- */
 export declare const bindingProjection: {
     key: "modelSelectionLock";
     stateVersion: number;
-    stateSchema: z.ZodType<BindingState | null, unknown, z.core.$ZodTypeInternals<BindingState | null, unknown>>;
-    init: () => null;
-    apply: (state: NoInfer<BindingState | null>, event: import("@deepseek-ai/dsh-session").SessionEvent) => BindingState | null;
+    stateSchema: z.ZodType<BindingState, unknown, z.core.$ZodTypeInternals<BindingState, unknown>>;
+    init: (_header: import("@deepseek-ai/dsh-session").SessionHeader, inheritedEventCount: import("@deepseek-ai/dsh-session").SessionLogOffset) => {
+        inheritedEventCount: import("@deepseek-ai/dsh-session").SessionLogOffset;
+        binding: null;
+        lock: null;
+    };
+    apply: (state: NoInfer<BindingState>, event: import("@deepseek-ai/dsh-session").SessionEvent) => BindingState;
     wire: {
         viewSchema: z.ZodNullable<z.ZodType<SelectionLock, unknown, z.core.$ZodTypeInternals<SelectionLock, unknown>>>;
-        view: (state: NoInfer<BindingState | null>) => SelectionLock | null;
+        view: (state: NoInfer<BindingState>) => SelectionLock | null;
         summary: false;
     };
 };

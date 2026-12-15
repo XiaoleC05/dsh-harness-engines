@@ -6,23 +6,14 @@
  * calls run for: a tool call lands in the Session the engine is answering, not in a helper Agent.
  * @module
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { brandString } from '@deepseek-ai/dsh-brand';
+import { beginTool, toolCall } from "./native-tools.js";
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
 import { Server as McpServer } from '@modelcontextprotocol/server';
-/** Tool names the bridge offers when a profile configures none. */
-export const DEFAULT_MCP_TOOLS = [
-    'memory_search', 'memory_save', 'memory_list', 'memory_read',
-    'confluence_board', 'confluence_context', 'confluence_inbox', 'confluence_memory',
-    'confluence_profile', 'confluence_recall', 'confluence_send', 'confluence_style',
-    'skill', 'web_search', 'web_fetch', 'github_workflow', 'todo_write',
-];
 const MCP_PATH = '/mcp';
 const SERVER_NAME = 'dsh_harness';
-const INSTRUCTIONS = 'DeepSeek Harness tools for this Session: memory, confluence, skill, web, github_workflow and '
-    + 'todo_write run inside the Session the conversation answers. Call them like any other tool; a call that needs a '
-    + 'decision from the user waits for one.';
+const INSTRUCTIONS = 'Use tools/list to discover tools available to this DSH session. Session permissions and approvals apply.';
 /** The bearer token of a request, from the Authorization header or the `token` query parameter. */
 function tokenOf(request, url) {
     const header = request.headers.authorization;
@@ -34,10 +25,26 @@ function tokenOf(request, url) {
     return url.searchParams.get('token') ?? '';
 }
 /** Present one canonical tool result as MCP content; blocks MCP cannot carry are sent as JSON text. */
-function callResult(content, isError) {
-    const blocks = content.map(block => block.type === 'text'
-        ? { type: 'text', text: block.text }
-        : { type: 'text', text: JSON.stringify(block) });
+async function callResult(ctx, agent, content, isError, signal) {
+    const blocks = await Promise.all(content.map(async (block) => {
+        if (block.type === 'text')
+            return { type: 'text', text: block.text };
+        if (block.type === 'image' && !block.offloaded) {
+            const attachments = ctx.get('attachments');
+            const selection = agent.model.current();
+            if (attachments?.readImageRequest && selection) {
+                try {
+                    const target = ctx.llm.imageRequestTarget(selection.provider, selection.model, block.attachment);
+                    const image = await attachments.readImageRequest(block.attachment, target, signal);
+                    return { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
+                }
+                catch {
+                    signal.throwIfAborted();
+                }
+            }
+        }
+        return { type: 'text', text: JSON.stringify(block) };
+    }));
     return {
         content: blocks.length === 0 ? [{ type: 'text', text: isError ? 'The tool failed without output.' : 'Done.' }] : blocks,
         ...isError ? { isError: true } : {},
@@ -83,7 +90,7 @@ export class HarnessMcpBridge {
             headers: { authorization: `Bearer ${token}` },
             close: async () => { await this.closeRecord(record); },
         };
-        const record = { token, agent, tools: this.options.tools, servers: new Set(), endpoint, closed: false };
+        const record = { token, agent, tools: this.options.tools, servers: new Set(), endpoint, abort: new AbortController(), closed: false };
         this.records.set(token, record);
         this.byAgent.set(agent.id, endpoint);
         return endpoint;
@@ -104,6 +111,7 @@ export class HarnessMcpBridge {
         if (record.closed)
             return;
         record.closed = true;
+        record.abort.abort();
         this.records.delete(record.token);
         if (this.byAgent.get(record.agent.id) === record.endpoint)
             this.byAgent.delete(record.agent.id);
@@ -179,15 +187,9 @@ export class HarnessMcpBridge {
         const tools = this.ctx.get('tools');
         if (tools === undefined)
             return [];
-        const listed = [];
-        for (const name of record.tools) {
-            const definition = this.definition(tools, name, record.agent);
-            if (definition === undefined)
-                continue;
-            // The registration's JSON Schema is the tool's own contract; MCP carries it unchanged.
-            listed.push({ name: definition.name, description: definition.description, inputSchema: definition.parameters });
-        }
-        return listed;
+        return tools.getAll(record.agent)
+            .filter(({ name }) => record.tools === undefined || record.tools.includes(name))
+            .map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters }));
     }
     definition(tools, name, agent) {
         try {
@@ -203,25 +205,27 @@ export class HarnessMcpBridge {
         const tools = this.ctx.get('tools');
         if (tools === undefined)
             return { content: [{ type: 'text', text: 'The Host has no tool registry.' }], isError: true };
-        if (!record.tools.includes(name))
+        if (record.closed || (record.tools !== undefined && !record.tools.includes(name))
+            || this.definition(tools, name, record.agent) === undefined) {
             return { content: [{ type: 'text', text: `unknown tool ${JSON.stringify(name)}` }], isError: true };
-        if (this.definition(tools, name, record.agent) === undefined)
-            return { content: [{ type: 'text', text: `unknown tool ${JSON.stringify(name)}` }], isError: true };
+        }
         try {
-            const batch = await tools.execute({
-                calls: [{
-                        type: 'tool-call',
-                        id: brandString(`mcp-${randomUUID()}`),
-                        name,
-                        arguments: JSON.stringify(args),
-                    }],
-                agent: record.agent,
-                signal,
-            });
+            const combined = AbortSignal.any([signal, record.abort.signal]);
+            combined.throwIfAborted();
+            const call = toolCall(name, args);
+            const finish = beginTool(record.agent.session, call);
+            let batch;
+            try {
+                batch = await tools.execute({ calls: [call], agent: record.agent, signal: combined });
+            }
+            finally {
+                finish?.(batch?.results[0]?.result);
+            }
             const outcome = batch.results[0];
             if (outcome === undefined)
                 return { content: [{ type: 'text', text: 'The tool registry settled without a result.' }], isError: true };
-            return callResult(outcome.result.content, outcome.result.isError);
+            const content = [...outcome.result.content, ...batch.additionalContexts.flatMap(message => message.content)];
+            return await callResult(this.ctx, record.agent, content, outcome.result.isError, combined);
         }
         catch (error) {
             const message = error instanceof Error ? error.message : String(error);

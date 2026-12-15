@@ -1,10 +1,29 @@
 /** Live, per-profile overrides. Engine credentials and executable arguments stay on the host. */
 import type { Context } from '@deepseek-ai/cordis';
 import schema from '@deepseek-ai/schemastery';
-import { type EngineDocument, type EnginePreferences, type EngineProcessStatus, type ModelRow } from './preferences.ts';
+import { type EngineDocument, type EnginePreferences, type EngineProcessStatus, type CustomEngine, type ModelRow } from './preferences.ts';
 import type { HarnessEngine } from './types.ts';
+export declare const customEngineSchema: schema<NoInfer<({
+    id?: string | null;
+    name?: string | null;
+    command?: string | null;
+    args?: string[] | null;
+    model?: string | null;
+} & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+    id: schema<string, string, "defined">;
+    name: schema<string, string, "defined">;
+    command: schema<string, string, "defined">;
+    args: schema<string[], string[], "defined">;
+    model: schema<string, string, "defined">;
+}>>[]>, "volatile-defined">;
 export declare const preferenceSchema: schema<NoInfer<({
     id?: string | null;
+    switchName?: string | null;
+    fallback?: ({
+        provider?: string | null;
+        model?: string | null;
+        automatic?: boolean | null;
+    } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
     preferred?: ({
         provider?: string | null;
         model?: string | null;
@@ -21,6 +40,16 @@ export declare const preferenceSchema: schema<NoInfer<({
     } & import("@deepseek-ai/cosmokit").Dict)[] | null;
 } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
     id: schema<string, string, "defined">;
+    switchName: schema<string, string, "plain">;
+    fallback: schema<({
+        provider?: string | null;
+        model?: string | null;
+        automatic?: boolean | null;
+    } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+        provider: schema<string, string, "defined">;
+        model: schema<string, string, "defined">;
+        automatic: schema<boolean, boolean, "plain">;
+    }>> | undefined, "plain">;
     preferred: schema<({
         provider?: string | null;
         model?: string | null;
@@ -58,6 +87,9 @@ interface SettingsSource {
     read(): Pick<EngineDocument, 'engines'>;
     validate(value: EnginePreferences): Promise<boolean>;
     preferences(): readonly EnginePreferences[];
+    custom(): readonly CustomEngine[];
+    canAdd(id: string): boolean;
+    operate(method: string, payload: unknown, signal: AbortSignal): Promise<unknown>;
 }
 export declare function mountEngineSettings(ctx: Context, source: SettingsSource): void;
 export {};

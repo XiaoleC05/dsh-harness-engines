@@ -5,16 +5,20 @@ import { setImmediate as tick } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo, Message, ReasoningEffortId, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import * as Sessions from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as Spawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
+import Subagents from '@deepseek-ai/dsh-subagent'
+import { collaborate } from '../src/collaborate.ts'
 import HarnessService from '../src/index.ts'
 import type { Config } from '../src/index.ts'
 import type { HarnessEngine, HarnessEngineConversation, HarnessEngineImage, HarnessEngineOpenRequest } from '../src/types.ts'
@@ -27,6 +31,8 @@ declare module '@deepseek-ai/dsh-llm/types' {
 
 /** Native routes `alpha` and `beta`, answering with their route and the latest user text. */
 class EchoAdapter extends LlmAdapter {
+  readonly requests: GenerateOptions[] = []
+
   override providerInfo(provider: string): LlmProviderInfo {
     return { id: provider, name: provider }
   }
@@ -37,6 +43,7 @@ class EchoAdapter extends LlmAdapter {
 
   // oxlint-disable-next-line typescript/require-await -- the adapter contract is an AsyncIterable; the echo needs no await
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.requests.push(options)
     const last = options.messages.findLast(message => message.role === 'user' && message.source?.kind === 'user')
     const text = `${options.provider}/${options.model}: ${last === undefined ? '' : textOf(last.content)}`
     yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -52,6 +59,10 @@ function textOf(content: readonly { readonly type: string; readonly text?: strin
 
 /** What the fake engine observed. */
 interface EngineLog {
+  invoke?: (url: string) => Promise<void>
+  failTurn?: boolean
+  loseSession?: boolean
+  leaveToolOpen?: boolean
   readonly opens: HarnessEngineOpenRequest[]
   readonly turns: string[][]
   readonly images: HarnessEngineImage[][]
@@ -60,8 +71,9 @@ interface EngineLog {
 }
 
 /** An engine whose conversations echo each turn's input and report one tool call. */
-function fakeEngine(log: EngineLog, options: { hang?: boolean } = {}): HarnessEngine {
+function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boolean } = {}): HarnessEngine {
   return {
+    ...options.auxiliary === false ? {} : { auxiliaryRoute: { provider: 'alpha', model: 'a' } },
     id: 'fake',
     displayName: 'Fake Engine',
     preset: 'harness-fake',
@@ -69,7 +81,7 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean } = {}): HarnessEn
       fake: {
         displayName: 'Fake',
         models: [
-          { id: 'm1', name: 'M1' },
+          { id: 'm1', name: 'M1', efforts: ['max'], defaultEffort: 'max' },
           { id: 'm2', name: 'M2', contextWindow: 256_000 },
           { id: 'm3', name: 'M3', inputModalities: ['text', 'image'] },
         ],
@@ -78,11 +90,11 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean } = {}): HarnessEn
       },
     },
     defaultModel: { provider: 'fake', model: 'm1' },
-    auxiliaryRoute: { provider: 'alpha', model: 'a' },
     permission: { presets: {}, fallback: 'reject' },
     idleTimeoutMs: 60_000,
     open: (request) => {
       log.opens.push(request)
+      if (log.loseSession && request.resume) throw Object.assign(new Error('lost'), { code: 'HARNESS_ENGINE_SESSION_LOST' })
       const ended = Promise.withResolvers<void>()
       const conversation: HarnessEngineConversation = {
         externalSessionId: request.resume?.externalSessionId ?? `conversation-${log.opens.length}`,
@@ -95,6 +107,18 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean } = {}): HarnessEn
           log.turns.push([...turn.text])
           log.images.push([...turn.images])
           turn.delivered()
+          if (log.invoke) {
+            return log.invoke(request.mcpServers![0]!.url).then(() => {
+              turn.emit({ kind: 'text', text: 'done' })
+              return { kind: 'completed' as const }
+            })
+          }
+          if (log.failTurn) return Promise.resolve({ kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: 'failed' })
+          if (log.leaveToolOpen) {
+            turn.emit({ kind: 'tool', callId: 'open-1', title: 'Long command', toolKind: 'execute', status: 'in_progress' })
+            turn.emit({ kind: 'tool', callId: 'open-1', title: 'Long command', toolKind: 'execute', status: 'in_progress' })
+            return Promise.resolve({ kind: 'cancelled' })
+          }
           turn.emit({ kind: 'tool', callId: 'call-1', title: 'Read file', toolKind: 'read', status: 'pending' })
           turn.emit({ kind: 'tool', callId: 'call-1', title: '', toolKind: 'read', status: 'completed' })
           turn.emit({ kind: 'text', text: `engine:${request.model}:${turn.text.join('|')}` })
@@ -145,6 +169,7 @@ interface Harness {
   readonly ctx: Context
   readonly log: EngineLog
   readonly engine: { dispose(): Promise<void> }
+  readonly nativeRequests: GenerateOptions[]
 }
 
 const contexts: Context[] = []
@@ -155,13 +180,20 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
-async function harness(options: { config?: Config; presets?: readonly string[]; attachments?: boolean; hang?: boolean } = {}): Promise<Harness> {
+async function harness(options: { config?: Config; presets?: readonly string[]; attachments?: boolean; hang?: boolean; children?: boolean; auxiliary?: boolean; native?: boolean } = {}): Promise<Harness> {
   const ctx = new Context()
   contexts.push(ctx)
   ctx.baseUrl = new URL('./', import.meta.url).href
   await ctx.plugin(Loader)
   ctx.loader.builtins.group = Group
-  await mountAgentLoopTestDependencies(ctx)
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: !!options.children })
+  if (options.children) {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-harness-children-'))
+    directories.push(root)
+    await ctx.plugin(Sessions, { root, compression: 'none' })
+    await ctx.plugin(Subagents)
+    await ctx.plugin(Spawn, { providerName: 'spawn' })
+  }
   await ctx.plugin(AgentLoop, {})
   await ctx.plugin(AgentPresets, { default: 'standard' })
   for (const id of options.presets ?? ['standard', 'harness-fake']) {
@@ -172,14 +204,15 @@ async function harness(options: { config?: Config; presets?: readonly string[]; 
   }
   if (options.attachments === true) ctx.provide('attachments', fakeAttachments())
   await ctx.plugin(HarnessService, options.config ?? {})
-  ctx.llm.registerAdapter(['alpha', 'beta'], new EchoAdapter())
+  const nativeAdapter = new EchoAdapter()
+  if (options.native !== false) ctx.llm.registerAdapter(['alpha', 'beta'], nativeAdapter)
   const log: EngineLog = { opens: [], turns: [], images: [], aborted: [], conversations: [] }
   const engine = ctx.plugin({
     inject: ['harness'],
-    apply: (child: Context) => { child.harness.registerEngine(fakeEngine(log, { hang: options.hang })) },
+    apply: (child: Context) => { child.harness.registerEngine(fakeEngine(log, { hang: options.hang, auxiliary: options.auxiliary })) },
   })
   await engine
-  return { ctx, log, engine }
+  return { ctx, log, engine, nativeRequests: nativeAdapter.requests }
 }
 
 async function agentOn(ctx: Context, id: string, preset: string, provider: string, model: string): Promise<Agent> {
@@ -208,15 +241,30 @@ function assistantTexts(agent: Agent): string[] {
   return agent.session.deriveMessages()
     .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
     .map(message => textOf(message.content))
+    .filter(text => text.length > 0)
 }
 
 async function events(agent: Agent, type: string): Promise<SessionEvent[]> {
   return (await agent.session.readEvents()).filter(event => event.type === type)
 }
 
-async function lastTurnEnd(agent: Agent): Promise<unknown> {
-  return (await events(agent, 'turn/end')).at(-1)?.data
-}
+it('runs DSH spawn children through native and external adapters without rebinding the parent', async () => {
+  const { ctx, log } = await harness({ children: true })
+  const parent = await agentOn(ctx, 'main-session', 'standard', 'beta', 'b')
+  await send(parent, 'original')
+  const payload = {
+    sessionId: parent.id, mode: 'compare', prompt: 'child work',
+    routes: [{ provider: 'alpha', model: 'a' }, { provider: 'fake', model: 'm1' }],
+  }
+  const rows = await collaborate(ctx, parent, payload, new AbortController().signal, [])
+  expect(rows).toMatchObject([
+    { model: 'a', status: 'completed', text: expect.stringContaining('alpha/a') },
+    { model: 'm1', status: 'completed', text: expect.stringContaining('child work') },
+  ])
+  expect(log.turns).toHaveLength(1)
+  expect(ctx.harness.bindingOf(parent.session)).toMatchObject({ provider: 'beta', model: 'b' })
+  expect(assistantTexts(parent)).toEqual(['beta/b: original'])
+})
 
 describe('harness binding', () => {
   it('applies saved models and engine defaults to the real adapter, roster and first turn', async () => {
@@ -247,13 +295,12 @@ describe('harness binding', () => {
     expect(ctx.harness.bindingOf(agent.session)).toEqual({ engine: 'deepseek-harness', preset: 'standard', provider: 'alpha', model: 'a' })
     expect(ctx.bail('api-session/model-selecting', agent, { provider: 'alpha', model: 'a' })).toBeUndefined()
     expect(ctx.bail('api-session/model-selecting', agent, { provider: 'beta', model: 'b' }))
-      .toEqual({ reason: expect.stringContaining('locked to DeepSeek Harness · alpha/a') })
+      .toEqual({ reason: expect.stringContaining('已锁定为 DeepSeek Harness · alpha/a') })
 
-    agent.model.select({ provider: 'beta', model: 'b' })
+    expect(() => agent.model.select({ provider: 'beta', model: 'b' })).toThrow('已锁定')
+    expect(agent.model.current()).toMatchObject({ provider: 'alpha', model: 'a' })
     await send(agent, 'again')
-    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'error', error: { code: 'HARNESS_MODEL_LOCKED' } } })
-    expect(assistantTexts(agent)).toEqual(['alpha/a: hello'])
-    expect(agent.inbox.nextTurn.map(message => textOf(message.content))).toEqual(['again'])
+    expect(assistantTexts(agent)).toEqual(['alpha/a: hello', 'alpha/a: again'])
   })
 
   it('leaves selection open before the first step', async () => {
@@ -285,6 +332,7 @@ describe('harness engines', () => {
     })
     expect(ctx.harness.processStatus(agent.id)).toEqual({
       engine: 'Fake Engine', busy: false, children: 2,
+      tools: [{ id: 'call-1', title: 'Read file', status: 'completed' }],
       subagents: [{ id: 'first', name: 'review', status: 'running' }],
     })
     expect(ctx.harness.processStatus('other-session')).toBeNull()
@@ -304,10 +352,32 @@ describe('harness engines', () => {
       .toEqual([{ engine: 'fake', externalSessionId: 'conversation-1', cwd: agent.session.header.cwd }])
     expect(await events(agent, 'plugin:harness/delivered')).toHaveLength(2)
 
-    const reasoning = agent.session.deriveMessages()
-      .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')[0]
-      ?.content.find(block => block.type === 'reasoning')
-    expect(reasoning).toEqual({ type: 'reasoning', text: '▶ [read] Read file\n✓ [read] Read file\n' })
+    // Engine-owned tools use native observation events, never reasoning text or executable model blocks.
+    const calls = await events(agent, 'tool/call')
+    const results = await events(agent, 'tool/result')
+    expect(calls).toHaveLength(2)
+    expect(results).toHaveLength(2)
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read file', engine: 'fake', kind: 'read' }) })
+    expect(results[0]?.data.message).toMatchObject({ role: 'tool', isError: false, content: [{ type: 'text', text: '已完成' }] })
+    const all = agent.session.deriveMessages().filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
+    expect(all.flatMap(message => message.content.flatMap(block => block.type === 'reasoning' ? [block.text] : []))).toEqual([])
+    expect(all.flatMap(message => message.content.flatMap(block => block.type === 'tool-call' ? [block.name] : []))).toEqual(['harness_external', 'harness_external'])
+  })
+
+  it('records repeated in-progress updates once and closes interrupted calls as failed', async () => {
+    const { ctx, log } = await harness()
+    log.leaveToolOpen = true
+    const agent = await agentOn(ctx, 'engine-tools-open', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'first')
+    const calls = await events(agent, 'tool/call')
+    const results = await events(agent, 'tool/result')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Long command', engine: 'fake', kind: 'execute' }) })
+    expect(results).toHaveLength(1)
+    expect(results[0]?.data.message).toMatchObject({ isError: true, content: [{ type: 'text', text: '执行失败' }] })
+    expect((await events(agent, 'plugin:harness/turn')).at(-1)?.data).toMatchObject({
+      status: 'cancelled', tools: [{ id: 'open-1', status: 'failed' }],
+    })
   })
 
   it('resumes the recorded conversation after its process ends and sends only undelivered input', async () => {
@@ -323,6 +393,77 @@ describe('harness engines', () => {
     expect(log.turns).toEqual([['first'], ['second']])
   })
 
+  it('handles an empty continuation without resending the delivered user message', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'engine-continue', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'original')
+    await sendContent(agent, [])
+    await send(agent, 'next')
+    expect(log.turns).toEqual([
+      ['original'], [expect.stringContaining('继续')], ['next'],
+    ])
+    expect(await events(agent, 'plugin:harness/delivered')).toHaveLength(3)
+  })
+
+  it('publishes the external capacity through the native request context', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'engine-capacity', 'harness-fake', 'fake', 'm2')
+    await send(agent, 'first')
+    expect(agent.session.requestContext()?.contextWindow).toBe(256_000)
+    Object.assign(log.conversations[0]!, { contextWindow: 128_000 })
+    await send(agent, 'second')
+    expect(agent.session.requestContext()?.contextWindow).toBe(128_000)
+  })
+
+  it('rebuilds a lost process once, with history and no duplicate delivery', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'engine-lost', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'first')
+    await log.conversations[0]?.close()
+    await tick()
+    log.loseSession = true
+    await send(agent, 'next')
+    await send(agent, 'third')
+    expect(log.opens.map(row => row.resume?.externalSessionId)).toEqual([undefined, 'conversation-1', undefined])
+    expect(log.turns).toEqual([['first'], [expect.stringContaining('engine:m1:first'), 'next'], ['third']])
+    expect((await events(agent, 'plugin:harness/turn')).at(-1)?.data).toMatchObject({
+      model: 'm1', status: 'completed', tools: [{ title: 'Read file', status: 'completed' }],
+    })
+  })
+
+  it('prepares an independent fallback without replaying a failed request', async () => {
+    const { ctx, log } = await harness({ config: { enginePreferences: [{
+      id: 'fake', models: [], fallback: { provider: 'fake', model: 'm2', automatic: true },
+    }] } })
+    const agent = await agentOn(ctx, 'failed', 'harness-fake', 'fake', 'm1')
+    const ready = Promise.withResolvers<Agent>()
+    ctx.provide('sessionController' as never, {
+      async fork({ atSeq }: { atSeq: number }) {
+        const data = await agent.session.data.fork(brandString<SessionId>('backup'), {
+          at: atSeq as SessionEvent['seq'], meta: { cwd: agent.session.header.cwd, agentPreset: 'harness-fake' },
+        })
+        const child = await ctx.agents.createFromData(data, {
+          mode: 'create', agentOptions: { provider: 'fake', model: 'm1' },
+          setup: async scope => { await ctx.agentPresets.mount(scope, 'harness-fake') },
+        })
+        ready.resolve(child.agent)
+        return { sessionId: child.agent.id }
+      },
+    } as never)
+    log.failTurn = true
+    await send(agent, 'prior instruction')
+    const child = await ready.promise
+    await tick()
+    expect(child.model.current()?.model).toBe('m2')
+    expect(ctx.harness.bindingOf(child.session)).toBeNull()
+    expect(ctx.harness.bindingOf(agent.session)?.model).toBe('m1')
+    expect(log.turns).toHaveLength(1)
+    log.failTurn = false
+    await send(child, 'inspect first')
+    expect(log.turns[1]).toEqual([expect.stringContaining('prior instruction'), 'inspect first'])
+    expect(ctx.harness.bindingOf(child.session)?.model).toBe('m2')
+  })
+
   it('publishes a configured context window as the adapter context capacity', async () => {
     const { ctx } = await harness()
     await expect(ctx.llm.resolveModelInfo('fake', 'm2')).resolves.toMatchObject({
@@ -334,18 +475,129 @@ describe('harness engines', () => {
     expect(omitted.context).toBeUndefined()
   })
 
-  it('answers auxiliary requests through the configured auxiliary route', async () => {
-    const { ctx } = await harness()
-    const texts: string[] = []
-    for await (const chunk of ctx.llm.stream({
+  it('forwards auxiliary requests to the explicit route with host sampling options and without engine effort', async () => {
+    const { ctx, nativeRequests, log } = await harness()
+    const options = (overrides: Partial<GenerateOptions> = {}): GenerateOptions => ({
       provider: 'fake',
       model: 'm1',
       purpose: 'harness-test',
+      reasoningEffort: brandString<ReasoningEffortId>('max'),
+      system: 'title system',
+      temperature: 0.2,
+      maxTokens: 64,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'title please' }], source: { kind: 'user' } })],
+      ...overrides,
+    })
+    const texts: string[] = []
+    for await (const chunk of ctx.llm.stream(options())) {
+      if (chunk.type === 'text-delta') texts.push(chunk.text)
+    }
+    expect(texts).toEqual(['alpha/a: title please'])
+    expect(nativeRequests.at(-1)).toMatchObject({
+      provider: 'alpha', model: 'a', purpose: 'harness-test', system: 'title system', temperature: 0.2, maxTokens: 64,
+    })
+    expect(nativeRequests.at(-1)).not.toHaveProperty('reasoningEffort')
+    expect(log.opens).toHaveLength(0)
+  })
+
+  it('uses nativeDefault for auxiliary requests when the engine has no explicit auxiliary route', async () => {
+    const { ctx, nativeRequests, log } = await harness({ auxiliary: false, config: { nativeDefault: { provider: 'beta', model: 'b' } } })
+    const texts: string[] = []
+    for await (const chunk of ctx.llm.stream({
+      provider: 'fake', model: 'm1', purpose: 'harness-test', sessionId: brandString<SessionId>('synthetic-one-shot'),
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'title please' }], source: { kind: 'user' } })],
+    })) {
+      if (chunk.type === 'text-delta') texts.push(chunk.text)
+    }
+    expect(texts).toEqual(['beta/b: title please'])
+    expect(nativeRequests.at(-1)).toMatchObject({ provider: 'beta', model: 'b', sessionId: 'synthetic-one-shot' })
+    expect(log.turns).toHaveLength(0)
+  })
+
+  it('uses the host default model for auxiliary requests when no harness default is configured', async () => {
+    const { ctx } = await harness({ auxiliary: false })
+    ctx.provide('agentDefaultModel' as never, { currentSelection: () => ({ provider: 'beta', model: 'b' }) } as never)
+    const texts: string[] = []
+    for await (const chunk of ctx.llm.stream({
+      provider: 'fake', model: 'm1', purpose: 'harness-test',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'title please' }], source: { kind: 'user' } })],
+    })) {
+      if (chunk.type === 'text-delta') texts.push(chunk.text)
+    }
+    expect(texts).toEqual(['beta/b: title please'])
+  })
+
+  it('skips engine-owned defaults for auxiliary requests', async () => {
+    const { ctx, nativeRequests } = await harness({ auxiliary: false, config: { nativeDefault: { provider: 'fake', model: 'm1' } } })
+    ctx.provide('agentDefaultModel' as never, {
+      currentSelection: () => ({ provider: 'fake', model: 'm1' }),
+    } as never)
+    const texts: string[] = []
+    for await (const chunk of ctx.llm.stream({
+      provider: 'fake', model: 'm1', purpose: 'harness-test',
       messages: [createUserMessage({ content: [{ type: 'text', text: 'title please' }], source: { kind: 'user' } })],
     })) {
       if (chunk.type === 'text-delta') texts.push(chunk.text)
     }
     expect(texts).toEqual(['alpha/a: title please'])
+    expect(nativeRequests.at(-1)).toMatchObject({ provider: 'alpha', model: 'a' })
+  })
+
+  it('answers synthetic or session-less one-shot requests without consuming an engine turn', async () => {
+    const { ctx, nativeRequests, log } = await harness({ auxiliary: false, config: { nativeDefault: { provider: 'alpha', model: 'a' } } })
+    for (const sessionId of [brandString<SessionId>('dshmarket'), undefined]) {
+      const texts: string[] = []
+      for await (const chunk of ctx.llm.stream({
+        provider: 'fake', model: 'm1', ...sessionId === undefined ? {} : { sessionId },
+        messages: [createUserMessage({ content: [{ type: 'text', text: 'rank these plugins' }], source: { kind: 'user' } })],
+      })) {
+        if (chunk.type === 'text-delta') texts.push(chunk.text)
+      }
+      expect(texts).toEqual(['alpha/a: rank these plugins'])
+    }
+    expect(nativeRequests).toHaveLength(2)
+    expect(log.opens).toHaveLength(0)
+    expect(log.turns).toHaveLength(0)
+  })
+
+  it('reports HARNESS_AUXILIARY_UNAVAILABLE when no native route can answer', async () => {
+    const { ctx } = await harness({ auxiliary: false, native: false })
+    const chunks: StreamChunk[] = []
+    for await (const chunk of ctx.llm.stream({
+      provider: 'fake', model: 'm1', purpose: 'harness-test',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'title please' }], source: { kind: 'user' } })],
+    })) {
+      chunks.push(chunk)
+    }
+    expect(chunks.filter(chunk => chunk.type === 'text-delta')).toEqual([])
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'error', failure: { code: 'HARNESS_AUXILIARY_UNAVAILABLE' } } })
+  })
+
+  it('rejects an auxiliary cycle closed when a second engine registers', async () => {
+    const { ctx } = await harness()
+    const log: EngineLog = { opens: [], turns: [], images: [], aborted: [], conversations: [] }
+    const candidate = (id: string, provider: string, auxiliaryProvider: string): HarnessEngine => ({
+      ...fakeEngine(log),
+      id, displayName: id, preset: `preset-${id}`,
+      routes: { [provider]: { displayName: provider, models: [{ id: 'm1', name: 'M1' }], env: {}, credentialEnv: {} } },
+      defaultModel: { provider, model: 'm1' },
+      auxiliaryRoute: { provider: auxiliaryProvider, model: 'm1' },
+    })
+    const first = ctx.harness.registerEngine(candidate('first', 'route-first', 'route-second'))
+    expect(() => ctx.harness.registerEngine(candidate('second', 'route-second', 'route-first')))
+      .toThrow(/auxiliary route.*(cycle|lead back)/u)
+    await first()
+  })
+
+  it('rejects an auxiliary route back to the engine itself', async () => {
+    const { ctx } = await harness()
+    const log: EngineLog = { opens: [], turns: [], images: [], aborted: [], conversations: [] }
+    const self: HarnessEngine = {
+      ...fakeEngine(log, { auxiliary: false }), id: 'self', displayName: 'Self', preset: 'preset-self',
+      routes: { 'route-self': { displayName: 'Self', models: [{ id: 'm1', name: 'M1' }], env: {}, credentialEnv: {} } },
+      defaultModel: { provider: 'route-self', model: 'm1' }, auxiliaryRoute: { provider: 'route-self', model: 'm1' },
+    }
+    expect(() => ctx.harness.registerEngine(self)).toThrow(/must not lead back to this engine/u)
   })
 
   it('withdraws the engine routes and closes conversations when the registration is disposed', async () => {
@@ -517,6 +769,64 @@ async function callTool(url: string, name: string, args: Record<string, unknown>
 }
 
 describe('harness mcp bridge', () => {
+  it('keeps parallel MCP calls paired in the history even when the last one finishes first', async () => {
+    const { ctx, log } = await harness()
+    const slow = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    const order: string[] = []
+    ctx.tools.register({
+      ...memorySearchTool(),
+      execute: async args => {
+        const { query } = args as { query: string }
+        if (query === 'slow') {
+          started.resolve()
+          await slow.promise
+        }
+        order.push(query)
+        return query
+      },
+    })
+    const agent = await agentOn(ctx, 'mcp-parallel', 'harness-fake', 'fake', 'm1')
+    log.invoke = async url => {
+      const first = callTool(url, 'memory_search', { query: 'slow' })
+      await started.promise
+      try { await callTool(url, 'memory_search', { query: 'fast' }) } finally { slow.resolve() }
+      await first
+    }
+    await send(agent, 'parallel')
+    expect(order).toEqual(['fast', 'slow'])
+    const messages = agent.session.deriveMessages()
+    const calls = await events(agent, 'tool/call')
+    const results = await events(agent, 'tool/result')
+    expect(calls).toHaveLength(2)
+    expect(results).toHaveLength(2)
+    const advertised = messages.flatMap(message => message.role === 'assistant'
+      ? message.content.flatMap(block => block.type === 'tool-call' ? [{ ...block, message }] : []) : [])
+    expect(advertised).toHaveLength(2)
+    for (const message of messages) {
+      if (message.role !== 'tool') continue
+      const call = advertised.find(entry => entry.id === message.toolCallId)
+      expect(call).toMatchObject({ arguments: JSON.stringify({ query: textOf(message.content) }) })
+      expect(messages.indexOf(call!.message)).toBeLessThan(messages.indexOf(message))
+    }
+    expect(results.map(event => event.sourceEventSeqs)).toEqual([[calls[1]!.seq], [calls[0]!.seq]])
+  })
+
+  it('forwards skill context, memory, and child results once without filtering pending tasks', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'native-context', 'harness-fake', 'fake', 'm1')
+    const content = [
+      ['skill-catalog', 'catalog'], ['skill-invocation', 'instructions'],
+      ['session-reference', 'recall'], ['subagent-settled', 'notice'],
+    ]
+    for (const [kind, form] of content) {
+      agent.followup(createUserMessage({ source: { kind, form, summary: 'test' } as never, content: [{ type: 'text', text: kind! }] }))
+      await agent.whenIdle()
+    }
+    await send(agent, 'next')
+    expect(log.turns).toEqual([...content.map(([kind]) => [kind]), ['next']])
+  })
+
   it('serves the session tools over the endpoint it hands to the engine', async () => {
     const { ctx, log } = await harness({ config: { mcp: { tools: ['memory_search'] } } })
     ctx.tools.register(memorySearchTool())
@@ -528,8 +838,49 @@ describe('harness mcp bridge', () => {
     const url = endpoint?.url ?? ''
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp\?token=[0-9a-f]{64}$/)
     expect(await toolsOf(url)).toEqual([expect.objectContaining({ name: 'memory_search' })])
-    expect(await callTool(url, 'memory_search', { query: 'roadmap' })).toBe('found:roadmap')
+    const list = vi.spyOn(ctx.tools, 'getAll')
+    try {
+      expect(await callTool(url, 'memory_search', { query: 'roadmap' })).toBe('found:roadmap')
+      expect(list.mock.calls.length).toBe(0)
+    } finally {
+      list.mockRestore()
+    }
     expect(log.opens[0]?.instructions).toContain('mounted as the MCP server `dsh`')
+  })
+
+  it.each([{}, { mcp: { enabled: true } }])('follows native tools being mounted and unmounted with %j', async config => {
+    const { ctx, log } = await harness({ config })
+    const agent = await agentOn(ctx, 'mcp-live', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'start')
+    const url = log.opens[0]?.mcpServers?.[0]?.url ?? ''
+    const remove = ctx.tools.register(memorySearchTool())
+    expect((await toolsOf(url)).map(row => row.name)).toContain('memory_search')
+    expect(await callTool(url, 'memory_search', { query: 'shared' })).toBe('found:shared')
+    remove()
+    expect((await toolsOf(url)).map(row => row.name)).not.toContain('memory_search')
+    expect(await callTool(url, 'memory_search', { query: 'shared' })).toContain('unknown tool')
+  })
+
+  it('passes native image results to the external client', async () => {
+    const { ctx, log } = await harness({ attachments: true })
+    const tool = memorySearchTool()
+    ctx.tools.register({ ...tool, output: { schema: { type: 'string' }, render: () => [imageBlock()] } })
+    await send(await agentOn(ctx, 'tool-image', 'harness-fake', 'fake', 'm3'), 'start')
+    const url = log.opens[0]?.mcpServers?.[0]?.url ?? ''
+    const response = await mcpRequest(url, { jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: { name: 'memory_search', arguments: { query: 'image' } } })
+    expect(response.message?.result).toMatchObject({
+      content: [{ type: 'image', mimeType: 'image/png', data: Buffer.from(IMAGE_BYTES).toString('base64') }],
+    })
+  })
+
+  it('honors an explicitly empty tool allowlist', async () => {
+    const { ctx, log } = await harness({ config: { mcp: { tools: [] } } })
+    ctx.tools.register(memorySearchTool())
+    await send(await agentOn(ctx, 'empty-list', 'harness-fake', 'fake', 'm1'), 'test')
+    const url = log.opens[0]?.mcpServers?.[0]?.url ?? ''
+    expect(await toolsOf(url)).toEqual([])
+    expect(await callTool(url, 'memory_search', { query: 'shared' })).toContain('unknown tool')
   })
 
   it('refuses a token the bridge does not know', async () => {
@@ -552,4 +903,3 @@ describe('harness mcp bridge', () => {
     expect(log.opens[0]?.instructions).toContain('are not mounted in this engine')
   })
 })
-

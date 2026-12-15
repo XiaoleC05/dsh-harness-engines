@@ -2,10 +2,15 @@ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { z } from 'zod';
 import schema from '@deepseek-ai/schemastery';
 import { SETTINGS_CHANNEL } from "./preferences.js";
-import { openSwitch, readSwitch, switchLauncher } from "./switch.js";
+import { openSwitch, readSwitch, switchEnvironment, switchLauncher } from "./switch.js";
 const label = schema.string().min(1).max(256).required();
+export const customEngineSchema = schema.array(schema.object({
+    id: label, name: label, command: schema.string().min(1).max(2048).required(), args: schema.array(schema.string()).default([]), model: label,
+})).default([]).volatile();
 export const preferenceSchema = schema.array(schema.object({
     id: label,
+    switchName: schema.string().min(1).max(256),
+    fallback: schema.union([schema.object({ provider: label, model: label, automatic: schema.boolean() }), schema.const(undefined)]),
     preferred: schema.union([schema.object({ provider: label, model: label }), schema.const(undefined)]),
     idleTimeoutMs: schema.natural().min(1).max(MAX_TIMER_DELAY_MS),
     models: schema.array(schema.object({
@@ -19,10 +24,13 @@ export const preferenceSchema = schema.array(schema.object({
     })).default([]),
 })).default([]).volatile();
 const name = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f]+$/u);
+const fallback = z.object({ provider: name, model: name, automatic: z.boolean().exactOptional() }).strict();
 const request = z.object({
     revision: z.number().int().nonnegative(),
     preferences: z.object({
         id: name,
+        switchName: name.exactOptional(),
+        fallback: fallback.exactOptional(),
         preferred: z.object({ provider: name, model: name }).strict().exactOptional(),
         idleTimeoutMs: z.number().int().positive().max(MAX_TIMER_DELAY_MS).exactOptional(),
         models: z.array(z.object({
@@ -102,6 +110,7 @@ export function mountEngineSettings(ctx, source) {
     });
     const revision = () => forms?.writable
         ? forms.describe({ redactSecrets: true }).find(row => row.ns === ns)?.revision ?? null : null;
+    // RPC 注册要写入 WebServer，二者都就绪再挂载。
     ctx.inject(['connection', 'webServer'], child => {
         child.connection.rpc.handle(SETTINGS_CHANNEL, async (method, payload, signal, peer) => {
             const fail = (code) => ({ ok: false, error: { code, message: code, details: {} } });
@@ -120,6 +129,68 @@ export function mountEngineSettings(ctx, source) {
                     await openSwitch();
                     return { ok: true, value: null };
                 }
+                if (method === 'add-engine' || method === 'remove-engine') {
+                    if (!forms?.writable)
+                        return fail('readonly');
+                    const expected = revision();
+                    if (expected === null)
+                        return fail('readonly');
+                    const parsed = z.object({
+                        id: z.string().regex(/^acp-[a-z][a-z0-9-]{0,42}$/u),
+                        name, command: z.string().trim().min(1).max(2048).regex(/^[^\x00-\x1f]+$/u),
+                        model: name, args: z.array(z.string().max(2048).regex(/^[^\x00-\x1f]*$/u)).max(32),
+                    }).strict();
+                    let custom = [...source.custom()];
+                    if (method === 'add-engine') {
+                        const config = parsed.safeParse(payload);
+                        if (!config.success || !source.canAdd(config.data.id) || custom.some(row => row.id === config.data.id))
+                            return fail('invalid-engine');
+                        custom.push(config.data);
+                    }
+                    else {
+                        if (typeof payload !== 'string' || !custom.some(row => row.id === payload))
+                            return fail('invalid-engine');
+                        custom = custom.filter(row => row.id !== payload);
+                    }
+                    signal.throwIfAborted();
+                    await forms.update(ns, { customEngines: custom }, expected);
+                    return { ok: true, value: null };
+                }
+                if (method === 'provider' || method === 'fallback') {
+                    if (!forms?.writable)
+                        return fail('readonly');
+                    const expected = revision();
+                    const choice = z.object({ id: name, value: z.union([name, fallback, z.null()]) }).strict().parse(payload);
+                    const base = source.read().engines.find(row => row.id === choice.id);
+                    if (expected === null || !base)
+                        return fail('invalid');
+                    const preferences = { ...base.preferences };
+                    if (method === 'provider') {
+                        if (choice.value === null)
+                            delete preferences.switchName;
+                        else if (typeof choice.value === 'string') {
+                            await switchEnvironment(choice.id, choice.value);
+                            preferences.switchName = choice.value;
+                        }
+                        else
+                            return fail('invalid');
+                    }
+                    else {
+                        if (choice.value === null)
+                            delete preferences.fallback;
+                        else if (typeof choice.value === 'object') {
+                            const { provider, model } = choice.value;
+                            if (!(await ctx.llm.listModels(provider)).some(row => row.id === model))
+                                return fail('invalid');
+                            preferences.fallback = choice.value;
+                        }
+                        else
+                            return fail('invalid');
+                    }
+                    signal.throwIfAborted();
+                    await forms.update(ns, { enginePreferences: [...source.preferences().filter(r => r.id !== choice.id), preferences] }, expected);
+                    return { ok: true, value: null };
+                }
                 if (method === 'save') {
                     const parsed = request.safeParse(payload);
                     if (!parsed.success)
@@ -132,13 +203,22 @@ export function mountEngineSettings(ctx, source) {
                     if (!await source.validate(preferences))
                         return fail('invalid');
                     const rows = source.preferences().filter(row => row.id !== preferences.id);
-                    if (preferences.models.length || preferences.preferred || preferences.idleTimeoutMs)
+                    const old = source.preferences().find(row => row.id === preferences.id);
+                    if (old?.switchName)
+                        preferences.switchName = old.switchName;
+                    else
+                        delete preferences.switchName;
+                    if (old?.fallback)
+                        preferences.fallback = { ...old.fallback };
+                    else
+                        delete preferences.fallback;
+                    if (preferences.models.length || preferences.preferred || preferences.idleTimeoutMs || preferences.switchName || preferences.fallback)
                         rows.push(preferences);
                     signal.throwIfAborted();
                     await forms.update(ns, { enginePreferences: rows }, expected);
                 }
                 else if (method !== 'load')
-                    return fail('unknown');
+                    return { ok: true, value: await source.operate(method, payload, signal) };
                 const doc = {
                     ...source.read(), revision: revision(), providers: await readSwitch(), canOpenSwitch: !!switchLauncher(),
                 };
@@ -147,6 +227,10 @@ export function mountEngineSettings(ctx, source) {
             catch (error) {
                 if (signal.aborted)
                     throw error;
+                if (error instanceof z.ZodError)
+                    return fail('invalid');
+                if (error instanceof Error && ['no-process', 'unsupported', 'invalid', 'unsupported-provider', 'subagents-unavailable', 'invalid-engine'].includes(error.message))
+                    return fail(error.message);
                 return fail(error instanceof Error && Reflect.get(error, 'code') === 'SETTINGS_CONFLICT' ? 'conflict' : 'unavailable');
             }
         });

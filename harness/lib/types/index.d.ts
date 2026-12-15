@@ -8,7 +8,7 @@
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { Session } from '@deepseek-ai/dsh-session';
-import type { EnginePreferences } from './preferences.ts';
+import type { EnginePreferences, CustomEngine } from './preferences.ts';
 import type { HarnessBinding, HarnessEngine } from './types.ts';
 export { HarnessEngineError } from './error.ts';
 export type { HarnessErrorCode } from './error.ts';
@@ -36,9 +36,10 @@ export interface Config {
     nativeDefault?: ConfiguredModel | undefined;
     /** Per-engine defaults and model edits in the active desktop profile. */
     enginePreferences?: EnginePreferences[];
+    customEngines?: CustomEngine[];
     /**
      * Loopback MCP endpoint that offers Host tools to engine conversations.
-     * Enabled unless `enabled` is false; `tools` replaces the default name list.
+     * Enabled unless `enabled` is false; `tools` limits the visible session tools.
      */
     mcp?: {
         /** Whether engine conversations receive the endpoint. */
@@ -55,11 +56,18 @@ export interface Config {
 export declare class HarnessService extends Service {
     config: Pick<Config, 'nativeDefault' | 'mcp'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
+        customEngines: Volatile<CustomEngine[]>;
     };
     static inject: string[];
     static Config: z<Schemastery.ObjectS<NoInfer<{
         enginePreferences: z<NoInfer<({
             id?: string | null;
+            switchName?: string | null;
+            fallback?: ({
+                provider?: string | null;
+                model?: string | null;
+                automatic?: boolean | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
             preferred?: ({
                 provider?: string | null;
                 model?: string | null;
@@ -76,6 +84,16 @@ export declare class HarnessService extends Service {
             } & import("@deepseek-ai/cosmokit").Dict)[] | null;
         } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
             id: z<string, string, "defined">;
+            switchName: z<string, string, "plain">;
+            fallback: z<({
+                provider?: string | null;
+                model?: string | null;
+                automatic?: boolean | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+                provider: z<string, string, "defined">;
+                model: z<string, string, "defined">;
+                automatic: z<boolean, boolean, "plain">;
+            }>> | undefined, "plain">;
             preferred: z<({
                 provider?: string | null;
                 model?: string | null;
@@ -102,6 +120,19 @@ export declare class HarnessService extends Service {
                 inputModalities: z<("text" | "image")[], ("text" | "image")[], "defined">;
             }>>[], "defined">;
         }>>[]>, "volatile-defined">;
+        customEngines: z<NoInfer<({
+            id?: string | null;
+            name?: string | null;
+            command?: string | null;
+            args?: string[] | null;
+            model?: string | null;
+        } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+            id: z<string, string, "defined">;
+            name: z<string, string, "defined">;
+            command: z<string, string, "defined">;
+            args: z<string[], string[], "defined">;
+            model: z<string, string, "defined">;
+        }>>[]>, "volatile-defined">;
         nativeDefault: z<({
             provider?: string | null;
             model?: string | null;
@@ -113,14 +144,20 @@ export declare class HarnessService extends Service {
         }>> | undefined, "plain">;
         mcp: z<Schemastery.ObjectS<NoInfer<{
             enabled: z<boolean, boolean, "plain">;
-            tools: z<string[], string[], "plain">;
+            tools: z<string[] | undefined, string[] | undefined, "defined">;
         }>>, Schemastery.ObjectT<NoInfer<{
             enabled: z<boolean, boolean, "plain">;
-            tools: z<string[], string[], "plain">;
+            tools: z<string[] | undefined, string[] | undefined, "defined">;
         }>>, "plain">;
     }>>, Schemastery.ObjectT<NoInfer<{
         enginePreferences: z<NoInfer<({
             id?: string | null;
+            switchName?: string | null;
+            fallback?: ({
+                provider?: string | null;
+                model?: string | null;
+                automatic?: boolean | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | null | undefined;
             preferred?: ({
                 provider?: string | null;
                 model?: string | null;
@@ -137,6 +174,16 @@ export declare class HarnessService extends Service {
             } & import("@deepseek-ai/cosmokit").Dict)[] | null;
         } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
             id: z<string, string, "defined">;
+            switchName: z<string, string, "plain">;
+            fallback: z<({
+                provider?: string | null;
+                model?: string | null;
+                automatic?: boolean | null;
+            } & import("@deepseek-ai/cosmokit").Dict) | undefined, Schemastery.ObjectT<NoInfer<{
+                provider: z<string, string, "defined">;
+                model: z<string, string, "defined">;
+                automatic: z<boolean, boolean, "plain">;
+            }>> | undefined, "plain">;
             preferred: z<({
                 provider?: string | null;
                 model?: string | null;
@@ -163,6 +210,19 @@ export declare class HarnessService extends Service {
                 inputModalities: z<("text" | "image")[], ("text" | "image")[], "defined">;
             }>>[], "defined">;
         }>>[]>, "volatile-defined">;
+        customEngines: z<NoInfer<({
+            id?: string | null;
+            name?: string | null;
+            command?: string | null;
+            args?: string[] | null;
+            model?: string | null;
+        } & import("@deepseek-ai/cosmokit").Dict)[]>, NoInfer<Schemastery.ObjectT<NoInfer<{
+            id: z<string, string, "defined">;
+            name: z<string, string, "defined">;
+            command: z<string, string, "defined">;
+            args: z<string[], string[], "defined">;
+            model: z<string, string, "defined">;
+        }>>[]>, "volatile-defined">;
         nativeDefault: z<({
             provider?: string | null;
             model?: string | null;
@@ -174,10 +234,10 @@ export declare class HarnessService extends Service {
         }>> | undefined, "plain">;
         mcp: z<Schemastery.ObjectS<NoInfer<{
             enabled: z<boolean, boolean, "plain">;
-            tools: z<string[], string[], "plain">;
+            tools: z<string[] | undefined, string[] | undefined, "defined">;
         }>>, Schemastery.ObjectT<NoInfer<{
             enabled: z<boolean, boolean, "plain">;
-            tools: z<string[], string[], "plain">;
+            tools: z<string[] | undefined, string[] | undefined, "defined">;
         }>>, "plain">;
     }>>, "plain">;
     private bindingHandle;
@@ -185,12 +245,19 @@ export declare class HarnessService extends Service {
     private readonly owner;
     private readonly engines;
     private readonly bridge;
+    private readonly metrics;
+    private readonly nativeMetrics;
+    private readonly recoveries;
+    private readonly lastTurn;
+    private readonly factories;
+    private readonly custom;
     /**
      * @param ctx - Host context carrying Agents, LLM, and Session projections.
      * @param config - validated harness settings.
      */
     constructor(ctx: Context, config: Pick<Config, 'nativeDefault' | 'mcp'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
+        customEngines: Volatile<CustomEngine[]>;
     });
     protected [Service.init](): Promise<void>;
     /**
@@ -209,11 +276,19 @@ export declare class HarnessService extends Service {
      *   or names an unlisted model.
      */
     registerEngine(source: HarnessEngine): () => Promise<void>;
+    registerAcpFactory(factory: (options: CustomEngine) => HarnessEngine): () => void;
+    private syncCustom;
+    private providerEnv;
+    private report;
+    private prepareRecovery;
+    private operate;
     /** Query the live pool without loading a session or replaying its projections. */
     processStatus(sessionId: string): import("./preferences.ts").EngineProcessStatus | null;
     private preference;
     private engineForProvider;
     private engineForPreset;
+    /** Prefer the user's native selections, then the first non-engine provider as the last resort. */
+    private nativeAuxiliaryRoute;
     private engineName;
     private assertRegistrable;
     /**

@@ -5,7 +5,8 @@
  */
 import { createHash } from 'node:crypto';
 import { brandString } from '@deepseek-ai/dsh-brand';
-import { resolveCredentialValue } from "./host.js";
+import { appendHostRecord, resolveCredentialValue } from "./host.js";
+import { beginExternalTool, waitForSnapshot } from "./native-tools.js";
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { stepFailure } from "./error.js";
@@ -21,8 +22,8 @@ const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness 
  */
 function engineNotice(displayName, mcpMounted) {
     const tools = mcpMounted
-        ? 'DeepSeek Harness plugin tools are mounted as the MCP server `dsh` (some clients prefix their names, such as `mcp__dsh__memory_search`): memory, confluence, skill, web, github_workflow and todo_write run inside this very Session, so call them like any other tool.'
-        : 'DeepSeek Harness plugin tools such as github_workflow, memory_*, confluence_*, subagent, todo_write, ask_user_question, and schedule_* are not mounted in this engine: when a step needs one, say so and continue instead of pretending to call it.';
+        ? 'DeepSeek Harness tools are mounted as the MCP server `dsh`. Use tools/list for the current session. Availability depends on its plugins, preset and permissions.'
+        : 'DeepSeek Harness plugin tools are not mounted in this engine.';
     return [
         '## Execution environment',
         '',
@@ -76,8 +77,8 @@ class ChunkQueue {
     }
 }
 /**
- * Assemble engine events into the block protocol: consecutive text or reasoning fragments share one block, and each
- * engine tool call contributes a start line and a result line to a reasoning block.
+ * Assemble engine events into native assistant blocks: consecutive text or reasoning fragments share one block.
+ * Tool calls are recorded separately as observation events, never as model tool-call chunks.
  */
 class TurnWriter {
     push;
@@ -85,8 +86,7 @@ class TurnWriter {
     open;
     blocks = 0;
     usage;
-    /** Title and category of each call seen so far; later states may omit either. */
-    tools = new Map();
+    toolOutput = false;
     constructor(push) {
         this.push = push;
     }
@@ -98,22 +98,12 @@ class TurnWriter {
             case 'reasoning':
                 this.append('reasoning', event.text);
                 return;
-            case 'tool': {
-                const known = this.tools.get(event.callId);
-                const title = event.title.length > 0 ? event.title : known?.title ?? event.callId;
-                const kind = event.toolKind ?? known?.kind;
-                const label = kind === undefined ? title : `[${kind}] ${title}`;
-                if (event.status === 'completed' || event.status === 'failed') {
-                    this.line(`${event.status === 'completed' ? '✓' : '✗'} ${label}`);
-                }
-                else if (known === undefined) {
-                    this.line(`▶ ${label}`);
-                }
-                this.tools.set(event.callId, { title, kind });
+            case 'tool':
+                this.toolOutput = true;
                 return;
-            }
             case 'usage':
-                this.usage = event.usage;
+                if (event.usage !== undefined)
+                    this.usage = event.usage;
                 return;
             default: {
                 const unknown = event;
@@ -127,7 +117,7 @@ class TurnWriter {
             this.push({ type: 'usage', usage: this.usage });
         switch (outcome.kind) {
             case 'completed':
-                this.push(this.blocks === 0
+                this.push(this.blocks === 0 && !this.toolOutput
                     ? { type: 'finish', reason: { kind: 'error', failure: { message: `${engineName} ended the turn without output`, code: 'EMPTY_RESPONSE' } } }
                     : { type: 'finish', reason: { kind: 'stop' } });
                 return;
@@ -145,11 +135,6 @@ class TurnWriter {
                 throw new Error(`harness: unknown engine turn outcome ${JSON.stringify(unknown)}`);
             }
         }
-    }
-    line(text) {
-        const open = this.open;
-        const separator = open?.type === 'reasoning' && open.text.length > 0 && !open.text.endsWith('\n') ? '\n' : '';
-        this.append('reasoning', `${separator}${text}\n`);
     }
     append(type, text) {
         if (text.length === 0)
@@ -174,7 +159,10 @@ class TurnWriter {
         this.push({ type: 'block-end', index: this.index, block: { type: open.type, text: open.text } });
     }
 }
-/** Modalities a route's model advertises; an undeclared model accepts text only. */
+function safeTitle(value) {
+    return value.replace(/(bearer\s+|(?:api[_-]?key|token|secret|password)[\s"']*[:=][\s"']*)[^\s&"',}]+/giu, '$1***')
+        .replace(/\bsk-[a-z0-9_-]{12,}/giu, '***').slice(0, 256);
+}
 function modalitiesOf(model) {
     return model.inputModalities ?? ['text'];
 }
@@ -196,6 +184,7 @@ export class EngineRoute {
     engine;
     records;
     bridge;
+    auxiliaryFallback;
     /** The adapter registered on `ctx.llm` for every route of the engine. */
     adapter;
     entries = new Map();
@@ -207,12 +196,14 @@ export class EngineRoute {
      * @param engine - validated engine registration.
      * @param records - binding and conversation records owned by the harness service.
      * @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
+     * @param auxiliaryFallback - resolves the host's native route for auxiliary requests without an explicit route.
      */
-    constructor(ctx, engine, records, bridge = undefined) {
+    constructor(ctx, engine, records, bridge = undefined, auxiliaryFallback = undefined) {
         this.ctx = ctx;
         this.engine = engine;
         this.records = records;
         this.bridge = bridge;
+        this.auxiliaryFallback = auxiliaryFallback;
         this.adapter = new EngineRouteAdapter(this);
     }
     /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
@@ -220,17 +211,49 @@ export class EngineRoute {
         const entry = this.entries.get(brandString(sessionId));
         if (entry === undefined)
             return null;
-        const { childCount, subagents, contextWindow, contextUsed } = entry.conversation;
+        const { childCount, subagents, contextWindow: reportedWindow, contextUsed, mode, modes, plan } = entry.conversation;
+        const binding = this.records.bindingOf(entry.agent.session);
+        const contextWindow = reportedWindow ?? this.engine.routes[binding?.provider ?? '']?.models.find(model => model.id === binding?.model)?.contextWindow;
+        const capabilities = ['steer', 'compact', 'setMode'].filter(key => typeof entry.conversation[key] === 'function');
         return {
             engine: this.engine.displayName,
             busy: this.active.has(entry.agent),
             children: childCount ?? 0,
+            ...capabilities.length ? { capabilities } : {},
+            ...entry.tools.size ? { tools: [...entry.tools.values()] } : {},
+            ...plan?.length ? { plan } : {},
+            ...mode ? { mode } : {},
+            ...modes?.length ? { modes } : {},
             ...subagents === undefined ? {} : {
                 subagents: subagents.map(({ id, name, status }) => ({ id, status, ...name ? { name } : {} })),
             },
             ...contextUsed === undefined ? {} : { contextUsed },
             ...contextWindow === undefined ? {} : { contextWindow },
         };
+    }
+    async control(agent, action, value) {
+        const entry = this.entries.get(agent.id);
+        if (action === 'stop') {
+            if (this.active.has(agent))
+                agent.cancel({ kind: 'user' });
+            await this.release(agent);
+            return;
+        }
+        if (!entry || entry.agent !== agent)
+            throw new Error('no-process');
+        const api = entry.conversation;
+        if (action === 'steer' && api.steer && this.active.has(agent) && value.trim())
+            return api.steer(value);
+        if (action === 'compact' && api.compact && !this.active.has(agent)) {
+            await api.compact();
+            const route = this.records.bindingOf(agent.session);
+            if (route)
+                this.reflectContext(agent.session, route, api.contextWindow);
+            return;
+        }
+        if (action === 'mode' && api.setMode && !this.active.has(agent) && api.modes?.includes(value))
+            return api.setMode(value);
+        throw new Error('unsupported');
     }
     /**
      * Resolve one route of this engine.
@@ -250,14 +273,12 @@ export class EngineRoute {
      * @returns the turn's chunks.
      */
     async *stream(options) {
-        if (options.purpose !== undefined) {
-            yield* this.auxiliary(options);
-            return;
-        }
         const name = this.engine.displayName;
         const agent = options.sessionId === undefined ? undefined : this.ctx.agents.get(options.sessionId);
-        if (agent === undefined) {
-            throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${name} answers the conversation steps of a live Session only.`);
+        // DSH marks auxiliary purposes; older plugins use a synthetic session id or none for their one-shot calls.
+        if (options.purpose !== undefined || agent === undefined) {
+            yield* this.auxiliary(options);
+            return;
         }
         const queue = new ChunkQueue();
         const controller = new AbortController();
@@ -309,19 +330,45 @@ export class EngineRoute {
             || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort))) {
             throw stepFailure('HARNESS_MODEL_LOCKED', `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
         }
-        const previous = this.records.conversationOf(agent.session, this.engine.id);
-        if (previous?.inherited === true) {
-            throw stepFailure('HARNESS_ENGINE_FORK_UNSUPPORTED', `A forked session cannot continue the ${name} conversation of its source; start a new session.`);
-        }
-        const input = await this.newInput(options.messages, previous?.deliveredThrough ?? null, options, signal);
-        if (input === undefined) {
+        const recorded = this.records.conversationOf(agent.session, this.engine.id);
+        const previous = recorded?.inherited || (recorded && recorded.cwd !== this.directoryOf(agent)) ? undefined : recorded;
+        const fresh = await this.newInput(agent.session, options.messages, previous?.deliveredThrough ?? null, options, signal);
+        if (fresh === undefined) {
             throw stepFailure('HARNESS_ENGINE_NO_INPUT', `${name} already received every message of this session; send a new message to continue.`);
         }
         signal.throwIfAborted();
-        const entry = await this.conversationFor(agent, options, previous, signal);
+        const started = Date.now();
+        let firstMs;
+        let totals;
+        let costUsd;
+        let status = 'failed';
+        const native = new Set();
+        const toolRecords = new Map();
+        let opened;
         try {
+            await waitForSnapshot(this.ctx, agent, signal);
+            signal.throwIfAborted();
+            let input = fresh;
+            let entry;
+            try {
+                entry = await this.conversationFor(agent, options, previous, signal);
+            }
+            catch (error) {
+                // 只在首条消息送出前恢复。
+                if (!previous || !(error instanceof Error) || Reflect.get(error, 'code') !== 'HARNESS_ENGINE_SESSION_LOST')
+                    throw error;
+                signal.throwIfAborted();
+                const restored = await this.newInput(agent.session, options.messages, null, options, signal);
+                if (!restored)
+                    throw error;
+                input = restored;
+                entry = await this.conversationFor(agent, options, undefined, signal);
+            }
+            opened = entry;
+            entry.tools.clear();
             signal.throwIfAborted();
             const conversation = entry.conversation;
+            this.reflectContext(agent.session, options, conversation.contextWindow);
             const writer = new TurnWriter((chunk) => { queue.push(chunk); });
             const outcome = await conversation.turn({
                 content: input.content,
@@ -340,12 +387,76 @@ export class EngineRoute {
                         throughMessageId: input.throughMessageId,
                     });
                 },
-                emit: (event) => { writer.write(event); },
+                emit: (event) => {
+                    if ((event.kind === 'text' || event.kind === 'reasoning') && event.text)
+                        firstMs ??= Date.now() - started;
+                    if (event.kind === 'usage') {
+                        const usage = event.usage;
+                        const turnTotals = event.turnTotals ?? (usage === undefined ? undefined : {
+                            input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+                            output: usage.outputTokens,
+                        });
+                        if (turnTotals !== undefined)
+                            totals = turnTotals;
+                        costUsd = event.costUsd;
+                    }
+                    if (event.kind === 'tool') {
+                        const id = event.callId;
+                        const title = safeTitle(event.title || entry.tools.get(id)?.title || event.toolKind || '工具');
+                        if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title))
+                            native.add(id);
+                        entry.tools.set(id, { id, title, status: event.status });
+                        if (entry.tools.size > 64)
+                            entry.tools.delete(entry.tools.keys().next().value);
+                        if (!native.has(id)) {
+                            let record = toolRecords.get(id);
+                            if (record === undefined) {
+                                record = beginExternalTool(agent.session, this.engine.id, {
+                                    callId: id, title, status: event.status,
+                                    ...event.toolKind === undefined ? {} : { toolKind: event.toolKind },
+                                });
+                                if (record !== undefined)
+                                    toolRecords.set(id, record);
+                            }
+                            if (event.status === 'completed' || event.status === 'failed')
+                                record?.finish(event.status);
+                        }
+                    }
+                    writer.write(event);
+                },
+                ask: questions => this.ask(agent, questions, signal),
                 decide: request => this.decide(agent, request, signal),
             });
+            status = outcome.kind;
+            this.reflectContext(agent.session, options, conversation.contextWindow);
             writer.finish(outcome, name);
         }
         finally {
+            const row = {
+                engine: this.engine.id, model: options.model, provider: options.provider, sessionId: agent.id,
+                started, durationMs: Date.now() - started, status: signal.aborted ? 'cancelled' : status,
+                ...firstMs === undefined ? {} : { firstMs },
+                ...totals,
+                ...costUsd !== undefined && Number.isFinite(costUsd) && costUsd >= 0 ? { costUsd } : {},
+            };
+            this.records.report?.(row);
+            if (opened) {
+                // Close interrupted cards so no tool stays running after its turn settles.
+                for (const record of toolRecords.values())
+                    record.finish(status === 'completed' ? 'completed' : 'failed');
+                for (const [id, tool] of opened.tools) {
+                    if (tool.status === 'pending' || tool.status === 'in_progress') {
+                        opened.tools.set(id, { ...tool, status: status === 'completed' ? 'completed' : 'failed' });
+                    }
+                }
+                try {
+                    const tools = [...opened.tools.values()].filter(tool => !native.has(tool.id));
+                    appendHostRecord(agent.session, 'plugin:harness/turn', { ...row, tools });
+                }
+                catch (error) {
+                    this.ctx.logger.warn('harness: 记录统计失败 %o', error);
+                }
+            }
             this.scheduleIdle(agent);
         }
     }
@@ -416,8 +527,9 @@ export class EngineRoute {
     async conversationFor(agent, options, previous, signal) {
         if (this.closing)
             throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${this.engine.displayName} is unloading.`);
+        const cwd = this.directoryOf(agent);
         const existing = this.entries.get(agent.id);
-        if (existing !== undefined && existing.agent === agent) {
+        if (existing !== undefined && existing.agent === agent && existing.cwd === cwd) {
             if (existing.idle !== undefined)
                 clearTimeout(existing.idle);
             existing.idle = undefined;
@@ -426,23 +538,29 @@ export class EngineRoute {
         if (existing !== undefined)
             await this.drop(existing);
         const route = this.route(options.provider);
-        const cwd = previous?.cwd ?? this.directoryOf(agent);
         const env = await this.environment(route);
         const endpoint = await this.bridge?.endpointFor(agent);
-        const instructions = await this.instructionsOf(agent, endpoint !== undefined);
-        signal.throwIfAborted();
-        const conversation = await this.engine.open({
-            agent,
-            provider: options.provider,
-            model: options.model,
-            ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
-            cwd,
-            env,
-            ...instructions === undefined ? {} : { instructions },
-            ...endpoint === undefined ? {} : { mcpServers: [{ name: 'dsh', url: endpoint.url, headers: endpoint.headers }] },
-            ...previous === undefined ? {} : { resume: { externalSessionId: previous.externalSessionId } },
-            signal,
-        });
+        let conversation;
+        try {
+            const instructions = await this.instructionsOf(agent, endpoint !== undefined);
+            signal.throwIfAborted();
+            conversation = await this.engine.open({
+                agent,
+                provider: options.provider,
+                model: options.model,
+                ...options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort },
+                cwd,
+                env,
+                ...instructions === undefined ? {} : { instructions },
+                ...endpoint === undefined ? {} : { mcpServers: [{ name: 'dsh', url: endpoint.url, headers: endpoint.headers }] },
+                ...previous === undefined ? {} : { resume: { externalSessionId: previous.externalSessionId } },
+                signal,
+            });
+        }
+        catch (error) {
+            await endpoint?.close();
+            throw error;
+        }
         if (endpoint !== undefined)
             void conversation.closed.then(() => { void endpoint.close(); });
         try {
@@ -457,7 +575,7 @@ export class EngineRoute {
             await endpoint?.close();
             throw error;
         }
-        const entry = { agent, conversation, cwd, idle: undefined };
+        const entry = { agent, conversation, cwd, idle: undefined, tools: new Map() };
         this.entries.set(agent.id, entry);
         void conversation.closed.then(() => {
             if (this.entries.get(agent.id) !== entry)
@@ -473,7 +591,7 @@ export class EngineRoute {
         if (externalSessionId.length === 0)
             return;
         const current = this.records.conversationOf(agent.session, this.engine.id);
-        if (current?.externalSessionId === externalSessionId)
+        if (current?.externalSessionId === externalSessionId && !current.inherited && current.cwd === cwd)
             return;
         this.records.recordConversation(agent.session, {
             engine: this.engine.id,
@@ -481,8 +599,19 @@ export class EngineRoute {
             cwd,
         });
     }
+    reflectContext(session, route, contextWindow) {
+        if (contextWindow === undefined || !Number.isSafeInteger(contextWindow) || contextWindow < 1)
+            return;
+        const current = session.requestContext();
+        if (current?.provider !== route.provider || current.model !== route.model || current.contextWindow === contextWindow)
+            return;
+        session.append('request/context', { ...current, contextWindow });
+    }
     directoryOf(agent) {
-        const directory = this.ctx.get('workingDirectory')?.get(agent.session) ?? agent.session.header.cwd;
+        const working = this.ctx.get('workingDirectory');
+        if (working?.host?.(agent.session))
+            throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', '本地引擎无法直接使用远程工作目录。');
+        const directory = working?.get(agent.session) ?? agent.session.header.cwd;
         if (directory === undefined) {
             throw stepFailure('HARNESS_ENGINE_START_FAILED', `${this.engine.displayName} needs a session directory; this session records none.`);
         }
@@ -497,25 +626,58 @@ export class EngineRoute {
             }
             env[name] = value;
         }
-        return env;
+        return { ...env, ...await this.records.providerEnv?.() };
     }
-    async newInput(messages, deliveredThrough, options, signal) {
+    async newInput(session, messages, deliveredThrough, options, signal) {
         let start = deliveredThrough === null ? -1 : messages.findIndex(message => message.id === deliveredThrough);
         if (start === -1)
             start = messages.findLastIndex(message => message.role === 'assistant');
+        if (deliveredThrough === null && session.inheritedEventCount > 0) {
+            // 父会话未完成的输入也只能作为背景。
+            const local = await session.readEvents(session.inheritedEventCount);
+            const ids = new Set(local.flatMap(event => event.type === 'user/message' ? [event.data.id] : []));
+            const first = messages.findIndex((message, index) => index > start && message.role === 'user'
+                && message.id !== undefined && ids.has(message.id));
+            if (first > 0)
+                start = first - 1;
+        }
         const content = [];
         let through;
+        let continuation;
         for (const message of messages.slice(start + 1)) {
             if (message.role !== 'user' || message.source === undefined)
                 continue;
-            // Context the harness adds for its own loop (runtime snapshots, notices, catalogs) is not engine input.
-            if ('form' in message.source && message.source.form !== undefined)
+            // 转交任务、技能目录、项目指令和召回内容都由宿主发出。
+            if (String(message.source.kind) === 'model-selection')
                 continue;
+            if (message.source.kind === 'user' && message.content.length === 0) {
+                continuation = message.id;
+                continue;
+            }
             const before = content.length;
             await this.collect(message.content, options, signal, content);
             if (content.length === before)
                 continue;
             through = message.id;
+            continuation = undefined;
+        }
+        if (continuation !== undefined) {
+            if (content.length === 0)
+                content.push('请从上一次中断的位置继续。已完成的操作无需重复。');
+            through = continuation;
+        }
+        if (deliveredThrough === null && start >= 0 && through !== undefined) {
+            const history = messages.slice(0, start + 1).flatMap(message => {
+                if (message.role !== 'assistant' && message.role !== 'user')
+                    return [];
+                if (message.role === 'user' && (!message.source || ('form' in message.source && message.source.form !== 'relay'
+                    && String(message.source.kind) !== 'subagent-settled')))
+                    return [];
+                const text = message.content.flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n');
+                return text ? [JSON.stringify({ role: message.role, text })] : [];
+            }).join('\n');
+            if (history)
+                content.unshift('以下是历史对话，仅作背景。请只执行后面的新请求。\n' + history.slice(-48000) + '\n历史结束。');
         }
         return through === undefined ? undefined : { content, throughMessageId: through };
     }
@@ -601,6 +763,15 @@ export class EngineRoute {
             ...path === undefined ? {} : { path },
         };
     }
+    async ask(agent, questions, signal) {
+        const service = this.ctx.get('userQuestions');
+        if (!service || signal.aborted || !questions.length)
+            return {};
+        const { answers } = await service.ask({ agent, signal, questions: questions.map(({ id, question, options }) => ({
+                id, question, ...options?.length ? { options: options.map(label => ({ label })) } : {},
+            })) });
+        return Object.fromEntries(answers.map(a => [a.id, a.custom ? [...a.selected, a.custom] : a.selected]));
+    }
     async decide(agent, request, signal) {
         const preset = this.ctx.get('permissionPresets')?.current(agent.session);
         const mode = (preset === undefined ? undefined : this.engine.permission.presets[preset]) ?? this.engine.permission.fallback;
@@ -628,14 +799,15 @@ export class EngineRoute {
             return 'deny';
         }
     }
-    auxiliary(options) {
-        const route = this.engine.auxiliaryRoute;
+    async *auxiliary(options) {
+        const route = this.engine.auxiliaryRoute ?? await this.auxiliaryFallback?.();
         if (route === undefined) {
-            throw stepFailure('HARNESS_AUXILIARY_UNAVAILABLE', `${this.engine.displayName} does not answer "${String(options.purpose)}" requests; configure its auxiliaryRoute.`);
+            throw stepFailure('HARNESS_AUXILIARY_UNAVAILABLE', `${this.engine.displayName} has no native route for ${options.purpose === undefined ? 'one-shot' : `"${String(options.purpose)}"`} requests; configure its auxiliaryRoute or a native default model.`);
         }
+        // The external engine's reasoning effort does not name an effort of the host model answering here.
         const request = { ...options, provider: route.provider, model: route.model };
         delete request.reasoningEffort;
-        return this.ctx.llm.stream(request);
+        yield* this.ctx.llm.stream(request);
     }
 }
 /** The `ctx.llm` adapter of one engine: catalog facts from configuration, requests answered by the engine route. */

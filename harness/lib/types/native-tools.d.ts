@@ -1,0 +1,37 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import { type ToolCallBlock } from '@deepseek-ai/dsh-llm';
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
+import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
+import type { EngineTool } from './preferences.ts';
+type Step = {
+    turn: number;
+    step: number;
+};
+export declare function waitForSnapshot(ctx: Context, agent: Agent, signal: AbortSignal): Promise<void>;
+export declare function trackStep(session: Session, event: SessionEvent): void;
+export declare function toolCall(name: string, args: unknown): ToolCallBlock;
+export declare function recordCalls(session: Session, calls: ToolCallBlock[]): Step | undefined;
+/** 先显示活动，完成时把调用和结果一起写入对话。 */
+export declare function beginTool(session: Session, call: ToolCallBlock): ((result?: ToolExecutionResult) => void) | undefined;
+export interface ExternalTool {
+    readonly callId: string;
+    readonly title: string;
+    readonly toolKind?: string | undefined;
+    readonly status: EngineTool['status'];
+}
+export interface ExternalToolRecord {
+    /** Append the result once; later states of the same call are ignored. */
+    finish(status: 'completed' | 'failed'): void;
+}
+/**
+ * Mirror one engine-run tool as native observation events. It never enters the model tool list,
+ * so the host only renders the card and cannot execute the operation a second time.
+ * @param session - active Session with a recorded request step.
+ * @param engine - engine identity shown in the arguments body.
+ * @param tool - engine-reported state; later states reuse the returned record.
+ * @returns the result writer, or undefined outside a model step.
+ */
+export declare function beginExternalTool(session: Session, engine: string, tool: ExternalTool): ExternalToolRecord | undefined;
+export {};
+//# sourceMappingURL=native-tools.d.ts.map

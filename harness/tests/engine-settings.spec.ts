@@ -2,11 +2,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { expect, it } from 'vitest'
-import { configuredEngine, modelRows, validPreferences } from '../src/engine-settings.ts'
+import { expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import { configuredEngine, modelRows, mountEngineSettings, validPreferences } from '../src/engine-settings.ts'
 import type { HarnessEngine } from '../src/types.ts'
 import type { EnginePreferences } from '../src/preferences.ts'
-import { readSwitch } from '../src/switch.ts'
+import { readSwitch, switchEnvironment } from '../src/switch.ts'
 
 it('keeps the live catalog and secret environment separate from profile edits', () => {
   const source = {
@@ -40,6 +41,23 @@ it('keeps the live catalog and secret environment separate from profile edits', 
   expect(modelRows(engine).map(m => m.id)).toEqual(['source', 'new'])
 })
 
+it('waits for both connection and webServer before mounting the settings RPC', () => {
+  const requested: string[][] = []
+  const handle = vi.fn(async () => {})
+  const ctx = {
+    fiber: { entry: { options: { id: 'harness' } } },
+    inject: (names: string[], callback: (scope: unknown) => void) => {
+      requested.push([...names])
+      if (names.includes('connection')) callback({ connection: { rpc: { handle } } })
+    },
+  } as unknown as Context
+  mountEngineSettings(ctx, {} as never)
+  const registration = requested.find(names => names.includes('connection'))
+  expect(registration).toEqual(['connection', 'webServer'])
+  expect(handle).toHaveBeenCalledOnce()
+  expect(handle.mock.calls[0]?.[0]).toBe('/harness-settings')
+})
+
 it('reads only CC Switch names and local selection, with safe fallbacks for unavailable data', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'harness-switch-'))
   try {
@@ -57,5 +75,32 @@ it('reads only CC Switch names and local selection, with safe fallbacks for unav
     ])
     writeFileSync(join(directory, 'settings.json'), '{')
     expect((await readSwitch(directory)).filter(row => row.current).map(row => row.name)).toEqual(['Alpha'])
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+it('selects only unambiguous, secure provider profiles and keeps credentials off the UI', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'harness-switch-env-'))
+  try {
+    const db = new DatabaseSync(join(directory, 'cc-switch.db'))
+    try {
+      db.exec('CREATE TABLE providers(app_type, id, name, is_current, settings_config)')
+      const insert = db.prepare('INSERT INTO providers VALUES (?, ?, ?, 0, ?)')
+      const config = (base: string) => JSON.stringify({ auth: { OPENAI_API_KEY: 'local-test' },
+        config: 'model_provider = "active"\n[model_providers.other]\nbase_url="https://wrong.test"\n[model_providers.active]\nbase_url="' + base + '"' })
+      insert.run('codex', 'a', 'Alpha', config('https://example.test/api'))
+      insert.run('codex', 'b', 'Beta', config('http://example.test'))
+      insert.run('claude', 'c', 'Claude', JSON.stringify({ env: { ANTHROPIC_API_KEY: 'local-test', DEBUG: '1' } }))
+      for (const id of ['1', '2']) insert.run('codex', id, 'Duplicate', config('https://example.test'))
+    } finally { db.close() }
+    expect(JSON.stringify(await readSwitch(directory))).not.toContain('local-test')
+    await expect(switchEnvironment('codex', 'Alpha', directory)).resolves.toEqual({
+      OPENAI_API_KEY: 'local-test', DSH_CODEX_BASE_URL: 'https://example.test/api',
+    })
+    await expect(switchEnvironment('claude-code', 'Claude', directory)).resolves.toEqual({
+      ANTHROPIC_API_KEY: 'local-test', ANTHROPIC_BASE_URL: 'https://api.anthropic.com', ANTHROPIC_AUTH_TOKEN: '',
+    })
+    for (const name of ['Beta', 'Duplicate', 'Unknown']) {
+      await expect(switchEnvironment('codex', name, directory)).rejects.toThrow('unsupported-provider')
+    }
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })

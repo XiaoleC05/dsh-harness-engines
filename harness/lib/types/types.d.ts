@@ -156,9 +156,15 @@ export type HarnessEngineEvent = {
     readonly toolKind?: string;
     readonly status: HarnessEngineToolStatus;
 } | {
-    /** Token accounting of the turn. */
+    /** Latest call for DSH's context meter, absent when only aggregate charges are known. */
     readonly kind: 'usage';
-    readonly usage: TokenUsage;
+    readonly usage?: TokenUsage;
+    /** Cumulative turn charges including cache hits, never the context size. */
+    readonly turnTotals?: {
+        readonly input: number;
+        readonly output: number;
+    };
+    readonly costUsd?: number;
 };
 /** One operation an engine asks permission for. */
 export interface HarnessEnginePermissionRequest {
@@ -217,6 +223,11 @@ export interface HarnessEngineTurnRequest {
      * @param request - operation the engine asks to run.
      * @returns the decision, after a human answered when the policy asks one.
      */
+    ask?(questions: readonly {
+        id: string;
+        question: string;
+        options?: readonly string[];
+    }[]): Promise<Record<string, string[]>>;
     decide(request: HarnessEnginePermissionRequest): Promise<HarnessEnginePermissionDecision>;
 }
 /** How one engine turn ended. */
@@ -235,6 +246,12 @@ export type HarnessEngineTurnOutcome = {
 };
 /** One external engine conversation holding a Session's engine-side context across turns. */
 export interface HarnessEngineConversation {
+    steer?(text: string): Promise<void>;
+    compact?(): Promise<void>;
+    setMode?(mode: string): Promise<void>;
+    readonly plan?: readonly string[] | undefined;
+    readonly mode?: string | undefined;
+    readonly modes?: readonly string[] | undefined;
     /** Engine-issued conversation id; the harness records it for resumption. */
     readonly externalSessionId: string;
     /** Settles when the conversation's process or connection ends; the next turn opens a new conversation. */
@@ -261,6 +278,11 @@ export interface HarnessEngineConversation {
 }
 /** One external agent engine whose provider routes answer every model step of the Sessions bound to it. */
 export interface HarnessEngine {
+    readonly launch?: {
+        command: string;
+        args: readonly string[];
+        configFile?: string | undefined;
+    };
     /** Stable engine identity recorded in bindings and conversation records, such as `antigravity`. */
     readonly id: string;
     /** Display name used in lock and failure messages. */

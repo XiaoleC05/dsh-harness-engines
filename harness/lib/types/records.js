@@ -36,36 +36,34 @@ const lockSchema = z.object({
     }).strict(),
 }).strict();
 const bindingStateSchema = z.object({
-    binding: bindingSchema,
-    lock: lockSchema,
-}).strict().nullable();
-/**
- * Fold the first valid `plugin:harness/bound` record. A binding is written once per Session, and a
- * fork inherits its source's binding with the copied prefix. The client view is the bound selection.
- */
+    inheritedEventCount: z.number().int().nonnegative(),
+    binding: bindingSchema.nullable(),
+    lock: lockSchema.nullable(),
+}).strict();
 export const bindingProjection = {
     key: 'modelSelectionLock',
-    stateVersion: 1,
+    stateVersion: 2,
     stateSchema: bindingStateSchema,
-    init: () => null,
+    init: (_header, inheritedEventCount) => ({ inheritedEventCount, binding: null, lock: null }),
     apply: (state, event) => {
-        if (state !== null)
+        if (state.binding !== null)
             return state;
         const record = readHostRecord(event);
-        if (record?.type !== BOUND_RECORD)
+        if (record?.type !== BOUND_RECORD || record.seq < state.inheritedEventCount)
             return state;
         const parsed = bindingSchema.safeParse(record.data);
         if (!parsed.success)
             return state;
         const { provider, model, reasoningEffort } = parsed.data;
         return {
+            ...state,
             binding: parsed.data,
             lock: { selection: { provider, model, ...reasoningEffort === undefined ? {} : { reasoningEffort } } },
         };
     },
     wire: {
         viewSchema: lockSchema.nullable(),
-        view: state => state?.lock ?? null,
+        view: state => state.lock,
         summary: false,
     },
 };

@@ -14,6 +14,66 @@ export interface EngineProcessStatus {
     readonly subagents?: readonly HarnessSubagent[];
     readonly contextWindow?: number;
     readonly contextUsed?: number;
+    readonly tools?: readonly EngineTool[];
+    readonly plan?: readonly string[];
+    readonly mode?: string;
+    readonly modes?: readonly string[];
+    readonly capabilities?: readonly string[];
+}
+export interface CustomEngine {
+    id: string;
+    name: string;
+    command: string;
+    args: string[];
+    model: string;
+}
+export interface CheckRow {
+    name: string;
+    installed: string;
+    auth: string;
+    network: string;
+    models: string;
+}
+export interface RunRow {
+    sessionId: string;
+    model: string;
+    engine: string;
+    busy: boolean;
+}
+export interface RunSnapshot {
+    tasks: RunRow[];
+    metrics: TurnMetrics[];
+    current: EngineProcessStatus | null;
+    isCustom: boolean;
+    selected: string;
+    fallback?: FallbackRoute | undefined;
+    recovery?: {
+        sessionId: string;
+        model: string;
+    } | undefined;
+}
+export interface FallbackRoute {
+    provider: string;
+    model: string;
+    automatic?: boolean;
+}
+export interface TurnMetrics {
+    engine: string;
+    provider: string;
+    model: string;
+    sessionId: string;
+    started: number;
+    durationMs: number;
+    firstMs?: number;
+    input?: number;
+    output?: number;
+    costUsd?: number;
+    status: string;
+}
+export interface EngineTool {
+    readonly id: string;
+    readonly title: string;
+    readonly status: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 export interface ModelRow {
     readonly provider: string;
@@ -30,6 +90,8 @@ export interface EnginePreferences {
         readonly provider: string;
         readonly model: string;
     };
+    readonly switchName?: string;
+    readonly fallback?: FallbackRoute;
     readonly idleTimeoutMs?: number;
     readonly models: readonly ModelRow[];
 }
@@ -56,6 +118,7 @@ export interface EngineDocument {
     readonly canOpenSwitch: boolean;
 }
 export interface EngineActions {
+    request?: (method: string, data?: unknown, signal?: AbortSignal) => Promise<unknown>;
     load(): Promise<EngineDocument>;
     save(preferences: EnginePreferences, revision: number): Promise<EngineDocument>;
     openSwitch(): Promise<void>;
