@@ -13,7 +13,7 @@
  *
  * Usage: node scripts/build.mjs [package...]
  */
-import { cp, readFile, readdir, writeFile } from 'node:fs/promises'
+import { cp, readFile, readdir, writeFile, unlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { execFile } from 'node:child_process'
@@ -111,7 +111,18 @@ async function build(workspace, selected) {
     }
     // Publish only after all selected packages compile.
     for (const name of targets) {
-      await cp(join(root, name, 'lib'), join(REPO, name, 'lib'), { recursive: true, force: true })
+      const dest = join(REPO, name, 'lib')
+      const src = join(root, name, 'lib')
+      await cp(src, dest, {
+        recursive: true, force: true, filter: file => !file.endsWith('.tsbuildinfo'),
+      })
+      const types = join(dest, 'types')
+      if (existsSync(types)) {
+        for (const file of await readdir(types, { recursive: true })) {
+          if (!/\.(?:js|d\.ts)(?:\.map)?$/u.test(file)) continue
+          if (!existsSync(join(src, 'types', file))) await unlink(join(types, file))
+        }
+      }
       process.stdout.write(`  ✓ ${name}\n`)
     }
   })

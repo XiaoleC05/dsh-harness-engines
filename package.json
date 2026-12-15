@@ -1,10 +1,13 @@
 {
   "name": "dsh-harness-engines",
   "private": true,
-  "description": "按会话绑定的 DSH 引擎插件：harness 与 harness-engine-{acp,claude,codex}",
+  "description": "按会话绑定的 DSH 引擎插件，支持 ACP、Claude Code、Codex 和 Pi",
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node scripts/test.mjs",
-    "verify:images": "node scripts/verify-image-input.mjs"
+    "verify:images": "node scripts/verify-image-input.mjs",
+    "verify:pi": "node scripts/verify-pi.mjs",
+    "verify:client": "node scripts/verify-client.mjs",
+    "desktop": "node scripts/desktop.mjs"
   }
 }

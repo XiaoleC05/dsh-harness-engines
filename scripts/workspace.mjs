@@ -4,7 +4,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 export const REPO = resolve(import.meta.dirname, '..')
-export const ENGINES = ['harness-engine-acp', 'harness-engine-claude', 'harness-engine-codex']
+export const ENGINES = ['harness-engine-acp', 'harness-engine-claude', 'harness-engine-codex', 'harness-engine-pi']
 
 /**
  * Find the Harness workspace that the repository's `node_modules` links point at.

@@ -127,7 +127,7 @@ async function verify(kind, agentImages = true) {
   const name = kind === 'text-only' ? 'claude' : kind
   const pkg = `harness-engine-${name}`
   const mock = join(REPO, pkg, 'tests', name === 'acp' ? 'mock-acp-agent.ts' : `mock-${name}.ts`)
-  const models = kind === 'text-only' ? TEXT_ONLY : MODELS
+  const models = kind === 'text-only' ? TEXT_ONLY : [...MODELS, { ...MODELS[0], id: 'm2', name: 'Second' }]
   const env = name === 'acp' && agentImages ? { MOCK_IMAGES: '1' } : {}
   const { ctx, state, create } = await rig(await engine(pkg), {
     engine: name,
@@ -151,15 +151,42 @@ async function verify(kind, agentImages = true) {
     check('sends a placeholder in place of the image', /before.*image omitted.*after/.test(answer) && !existsSync(file))
   } else {
     const blocks = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : []
-    const image = blocks[1]
+    const input = name === 'acp' && blocks.length === 4 && blocks[0]?.type === 'text'
+      && blocks[0]?.text?.includes('Execution environment') ? blocks.slice(1) : blocks
+    const image = input[1]
     const type = name === 'codex' ? 'localImage' : 'image'
-    check('preserves input order', blocks.length === 3 && blocks[0].text === 'before' && image.type === type && blocks[2].text === 'after')
+    check('preserves input order', input.length === 3 && input[0].text === 'before' && image?.type === type && input[2].text === 'after')
     check('sends the requested image bytes', (image?.source?.data ?? image?.data) === Buffer.from(PNG).toString('base64'))
     if (name === 'codex') {
       check('cleans up staged images and keeps the original', !!image?.path && !existsSync(image.path) && existsSync(join(state, 'original.png')))
     } else {
       check('sends the image media type', (image?.source?.media_type ?? image?.mimeType) === 'image/png')
     }
+  }
+  if (kind === 'codex') {
+    const boundary = (await agent.session.readEvents()).findLast(event => event.type === 'turn/end')
+    const data = await agent.session.data.fork(brandString('codex-fork'), {
+      at: boundary.seq, meta: { cwd: agent.session.header.cwd, agentPreset: 'harness-mock' },
+    })
+    const { agent: child } = await ctx.agents.createFromData(data, {
+      mode: 'create', agentOptions: { provider: 'mock', model: 'm1' },
+      setup: async childCtx => { await ctx.agentPresets.mount(childCtx, 'harness-mock') },
+    })
+    child.model.select({ provider: 'mock', model: 'm2' })
+    await send(child, [{ type: 'text', text: 'continue' }])
+    const first = texts(child).at(-1) ?? ''
+    check('fork transmits text history and one new message', first.includes('before') && first.includes('continue'), first.slice(-400))
+    await send(child, [{ type: 'text', text: 'again' }])
+    const second = texts(child).at(-1) ?? ''
+    check('fork does not resend history', second.includes('again') && !second.includes('before'), second.slice(-400))
+    const locked = (target, model) => {
+      try { target.model.select({ provider: 'mock', model }) }
+      catch (error) { return error.code === 'HARNESS_MODEL_LOCKED' }
+      return false
+    }
+    check('parent and child have independent locks', locked(agent, 'm2') && locked(child, 'm1'))
+    await send(agent, [{ type: 'text', text: 'parent' }])
+    check('parent is still usable', texts(agent).at(-1)?.includes('parent'))
   }
   await ctx.fiber.dispose()
   contexts.delete(ctx)

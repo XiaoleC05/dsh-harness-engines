@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Vinculación de harness",
-    "description": "Fija cada sesión a un harness y un modelo tras su primer mensaje, y ejecuta motores de agentes externos como harness de la sesión."
-  }
-}

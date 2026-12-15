@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Liaison de harness",
-    "description": "Verrouille chaque session sur un harness et un modèle après son premier message, et exécute des moteurs d’agents externes comme harness de session."
-  }
-}
