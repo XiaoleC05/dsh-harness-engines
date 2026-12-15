@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Движок Claude Code",
-    "description": "Запускает Claude Code как обвязку сессии и держит один stream-json разговор на сессию."
-  }
-}

@@ -52,6 +52,8 @@ kind: "package-reference"
 
 如果 CLI 在 `cancelGraceMs` 内仍未响应取消，引擎会关闭进程。下一轮会恢复已记录的对话。
 
+可选的 `auxiliaryRoute: { provider, model }` 指定会话标题、压缩和插件辅助调用使用的原生路由。省略时由 Harness 选择宿主原生模型；这些调用不启动或占用 Claude CLI 进程。
+
 -----
 
 <a id="further-exploration"></a>
@@ -85,7 +87,7 @@ Claude 进程在轮次之间保持运行，因此 Claude 可以复用自己的�
 <a id="known-limitations-and-deferred-work"></a>
 
 - **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会收到 Anthropic 图片块；其余模型收到替代文本。
-- **工具调用显示为推理行** —— 会话不会为 Claude 自己的工具生成结构化工具卡片。
+- **引擎自有工具使用通用原生卡片** —— Claude 自己的工具以 `harness_external` 原生卡片实时显示状态和标题；经桥接的 `dsh.*` 工具保留自己的原生卡片。
 - **登录留在 CLI** —— 引擎不保存 Claude 凭据。
 - **每个会话一个进程** —— 并发会话各自启动自己的 `claude` 进程。
 

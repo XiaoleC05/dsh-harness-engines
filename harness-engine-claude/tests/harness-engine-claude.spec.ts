@@ -143,15 +143,41 @@ describe('harness Claude Code engine', () => {
     await vi.waitFor(() => expect(existsSync(file)).toBe(false), { timeout: 10_000 })
   })
 
+  it('passes an approved question to the native dsh question service', async () => {
+    const { ctx, create } = await rig({ permission: { presets: {}, fallback: 'allow' } })
+    ctx.provide('userQuestions' as never, { ask: async () => ({ answers: [{ id: '0', selected: ['绿'] }] }) } as never)
+    const { agent } = await create('claude-question')
+    await send(agent, 'ask-user')
+    expect(texts(agent)).toEqual(['绿'])
+  })
+
+  it('steers a running session and compacts it without leaking output into the next turn', { timeout: TIMEOUT }, async () => {
+    const { create, ctx, state } = await rig()
+    const { agent } = await create('claude-steer')
+    const control = (method: string, value = '') => Reflect.get(ctx.harness, 'operate').call(
+      ctx.harness, method, { sessionId: agent.id, value }, new AbortController().signal)
+    const pending = send(agent, 'hang')
+    await vi.waitFor(() => expect(existsSync(join(state, 'busy'))).toBe(true), { timeout: 10_000 })
+    await control('steer', '补充')
+    await pending
+    await control('compact')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 23 })
+    await send(agent, 'next')
+    expect(texts(agent)).toEqual(['fresh:补充', 'fresh:next'])
+  })
+
   it('uses the latest parent message with its cache and resolved model window across tool calls and streams', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('claude-usage')
     await send(agent, 'usage')
-    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 680, contextWindow: 200000 })
+    // Output (30) is billed but excluded until the next prompt includes it.
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 650, contextWindow: 200000 })
     const event = (await agent.session.readEvents()).find(event => event.type === 'assistant/message')
     expect(event?.data.usage).toMatchObject({ inputTokens: 50, outputTokens: 30, cacheReadTokens: 400, cacheWriteTokens: 200, totalTokens: 680 })
+    const overview = await Reflect.get(ctx.harness, 'operate').call(ctx.harness, 'overview', { sessionId: agent.id }, new AbortController().signal)
+    expect(overview.metrics[0]).toMatchObject({ input: 9650, output: 60, costUsd: 0.125 })
     await send(agent, 'stream-usage')
-    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 490, contextWindow: 200000 })
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 450, contextWindow: 200000 })
   })
 
   it('tracks a background shell across turns until Claude reports completion', async () => {
@@ -253,11 +279,22 @@ describe('harness Claude Code engine', () => {
     expect(texts(agent)).toEqual(['first second final'])
   })
 
+  it('does not repeat streamed thinking or text when Claude snapshots each block with a local index', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-split-blocks')
+    await send(agent, 'split-blocks')
+    const blocks = agent.session.deriveMessages()
+      .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
+      .flatMap(message => message.content.flatMap(block => block.type === 'text' ? [`text:${block.text}`] : block.type === 'reasoning' ? [`reasoning:${block.text}`] : []))
+    expect(blocks).toEqual(['reasoning:先想', 'text:最终答案'])
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
+  })
+
   it('records delivery even when only the result carries the session id', async () => {
     const { create } = await rig({ initAfterUser: true })
     const { agent } = await create('claude-result-only')
     await send(agent, 'result-only')
-    expect((await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/delivered')).toHaveLength(1)
+    expect((await agent.session.readEvents()).filter(event => String(event.type) === 'plugin:harness/delivered')).toHaveLength(1)
   })
 
   it('answers a tool permission from the harness policy', { timeout: TIMEOUT }, async () => {

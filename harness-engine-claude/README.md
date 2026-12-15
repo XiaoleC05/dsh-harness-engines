@@ -52,6 +52,8 @@ Omitted `args` are `-p`, stream-json input and output, `--verbose`, `--include-p
 
 If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine closes the process. The next turn resumes the recorded conversation.
 
+An optional `auxiliaryRoute: { provider, model }` selects the native route for Session titles, compaction, and plugin auxiliary calls. When omitted, the Harness selects the host's native model; these calls neither start nor occupy the Claude CLI process.
+
 -----
 
 <a id="further-exploration"></a>
@@ -85,7 +87,7 @@ The Claude process stays up between turns, so Claude can reuse its session. Afte
 <a id="known-limitations-and-deferred-work"></a>
 
 - **Images need a declared model** — a model that lists `image` in `inputModalities` receives Anthropic image blocks; every other model receives text in their place.
-- **Tool calls are reasoning lines** — the Session does not grow a structured tool card for Claude's own tools.
+- **Engine-owned tool cards are generic** — Claude's own tools use native `harness_external` cards with live status and title; bridged `dsh.*` tools keep their own native cards.
 - **Sign-in stays with the CLI** — the engine does not store Claude credentials.
 - **One process per Session** — concurrent Sessions each start their own `claude` process.
 

@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Motor Claude Code",
-    "description": "Ejecuta Claude Code como arnés de sesión, con una conversación stream-json por sesión."
-  }
-}

@@ -41,7 +41,7 @@ function nextLine(): Promise<string> {
 function announce(): void {
   if (announced) return
   announced = true
-  send({ type: 'system', subtype: 'init', session_id: sessionId })
+  send({ type: 'system', subtype: 'init', session_id: sessionId, slash_commands: ['compact'] })
 }
 
 if (!initAfterUser) announce()
@@ -87,7 +87,8 @@ async function serve(): Promise<void> {
       } })
       send({ type: 'assistant', parent_tool_use_id: 'other', message: { model: 'small', usage: { input_tokens: 20 } } })
       send({ type: 'assistant', message: { model: 'invalid', usage: { input_tokens: -1 } } })
-      send({ type: 'result', subtype: 'success', session_id: sessionId, usage: { input_tokens: 9050 },
+      send({ type: 'result', subtype: 'success', session_id: sessionId, total_cost_usd: 0.125,
+        usage: { input_tokens: 9050, output_tokens: 60, cache_read_input_tokens: 400, cache_creation_input_tokens: 200 },
         modelUsage: { small: { contextWindow: 8192 }, resolved: { contextWindow: 200000 } } })
       continue
     }
@@ -131,10 +132,42 @@ async function serve(): Promise<void> {
       if (state !== undefined) appendFileSync(join(state, 'busy'), text)
       continue
     }
+    if (text === '/compact') {
+      send({ type: 'assistant', message: { model: 'm1', usage: { input_tokens: 23 }, content: [] } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, result: 'compacted' })
+      continue
+    }
+    if (text === 'ask-user') {
+      send({
+        type: 'control_request', request_id: 'question-1',
+        request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: {
+          questions: [{ question: '颜色？', options: [{ label: '红' }, { label: '绿' }] }],
+        } },
+      })
+      const answer = JSON.parse(await nextLine())
+      finish(answer.response.response.updatedInput?.answers?.['颜色？'] ?? 'missing')
+      continue
+    }
     if (text === 'mixed') {
       send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'first ' } } })
       send({ type: 'assistant', message: { content: [{ type: 'text', text: 'first ' }, { type: 'text', text: 'second ' }] } })
       finish('final')
+      continue
+    }
+    if (text === 'split-blocks') {
+      // Claude Code 2.1.347: one message id, stream indexes stay global, assistant snapshots use local indexes per block.
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-split', model: 'm1', usage: { input_tokens: 20, output_tokens: 0 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '先想' } } })
+      send({ type: 'assistant', message: { id: 'msg-split', model: 'm1', content: [{ type: 'thinking', thinking: '先想' }], usage: { input_tokens: 20, output_tokens: 0 } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'text' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '最终答案' } } })
+      send({ type: 'assistant', message: { id: 'msg-split', model: 'm1', content: [{ type: 'text', text: '最终答案' }], usage: { input_tokens: 20, output_tokens: 2 } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } })
+      send({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, is_error: false, result: '最终答案', usage: { input_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 4 } })
       continue
     }
     const images = content.filter(block => block.type === 'image')

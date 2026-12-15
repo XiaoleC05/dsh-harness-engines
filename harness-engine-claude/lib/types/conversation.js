@@ -279,12 +279,14 @@ export async function openClaudeConversation(spec, request) {
     const session = new ClaudeSession(spec, child, stdin, child.stdout);
     try {
         await session.opened(request);
-        return {
+        const conversation = {
             get externalSessionId() { return session.externalSessionId; },
             get childCount() { return session.childCount; },
             get subagents() { return session.subagents.snapshot(); },
             get contextUsed() { return session.contextUsed; },
             get contextWindow() { return session.contextWindow; },
+            get plan() { return session.plan; },
+            steer: text => session.steer(text),
             closed: session.closed,
             close: async () => {
                 try {
@@ -297,6 +299,7 @@ export async function openClaudeConversation(spec, request) {
             },
             turn: turn => session.turn(turn),
         };
+        return Object.defineProperty(conversation, 'compact', { get: () => session.supportsCompact ? () => session.compact() : undefined });
     }
     catch (error) {
         try {
@@ -319,6 +322,8 @@ class ClaudeSession {
     subagents = new ClaudeSubagents();
     contextUsed;
     contextWindow;
+    supportsCompact = false;
+    plan;
     model;
     sessionId;
     active;
@@ -397,12 +402,33 @@ class ClaudeSession {
                 : `${this.spec.displayName} did not become ready: ${detailOf(error)}`, auth ? 'HARNESS_ENGINE_AUTH_REQUIRED' : 'HARNESS_ENGINE_START_FAILED', { cause: error });
         }
     }
+    async steer(text) {
+        const current = this.active;
+        if (!current || current.request.signal.aborted || this.disposal || !text.trim() || !this.sessionId)
+            throw new Error('没有可追加指令的回合');
+        writeLine(this.stdin, {
+            type: 'user', session_id: this.sessionId, parent_tool_use_id: null,
+            message: { role: 'user', content: [{ type: 'text', text }] },
+        });
+    }
+    async compact() {
+        if (this.active || !this.supportsCompact || this.disposal)
+            throw new Error('当前无法压缩会话');
+        const outcome = await this.turn({
+            signal: AbortSignal.timeout(this.spec.startTimeoutMs),
+            text: ['/compact'], images: [], emit: () => { }, delivered: () => { }, decide: async () => 'deny',
+        });
+        if (outcome.kind !== 'completed')
+            throw new Error(outcome.kind === 'failed' ? outcome.message : '会话压缩已中止');
+    }
     /**
      * Run one turn on the open process.
      * @param request - input, cancellation, and reporting callbacks.
      * @returns the turn's terminal outcome.
      */
     async turn(request) {
+        if (this.active)
+            return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: '会话正在处理其他请求，请稍后再试' };
         if (this.disposal !== undefined || !this.protocolSettled) {
             return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} is not running.` };
         }
@@ -428,7 +454,7 @@ class ClaudeSession {
         };
         try {
             // Every step that can throw runs inside the block that clears the active turn.
-            this.active = { request, done, sawText: false, streamed: new Set() };
+            this.active = { request, done, sawText: false, streamed: new Map(), streamBlocks: new Set(), tools: new Map() };
             const content = (request.content ?? [...request.text, ...request.images]).map(part => typeof part === 'string' ? { type: 'text', text: part } : {
                 type: 'image',
                 source: { type: 'base64', media_type: part.mediaType, data: Buffer.from(part.data).toString('base64') },
@@ -527,6 +553,8 @@ class ClaudeSession {
             return;
         }
         if (type === 'system' && message.subtype === 'init') {
+            if (Array.isArray(message.slash_commands))
+                this.supportsCompact = message.slash_commands.includes('compact');
             this.model = textOf(message.model) ?? this.model;
             const id = textOf(message.session_id);
             if (id !== undefined && this.sessionId === undefined) {
@@ -567,7 +595,8 @@ class ClaudeSession {
                     this.sampleUsage(turn, { ...turn.streamUsage, ...objectOf(event.usage) });
                 }
             }
-            this.onStream(turn, message.event);
+            if (message.parent_tool_use_id == null)
+                this.onStream(turn, message.event);
             return;
         }
         if (type === 'assistant') {
@@ -576,7 +605,8 @@ class ClaudeSession {
                 if (assistant?.model !== '<synthetic>')
                     this.sampleUsage(turn, objectOf(assistant?.usage), textOf(assistant?.model));
             }
-            this.onAssistant(turn, message.message);
+            if (message.parent_tool_use_id == null)
+                this.onAssistant(turn, message.message);
             return;
         }
         if (type === 'user') {
@@ -586,6 +616,11 @@ class ClaudeSession {
                     const item = objectOf(block);
                     if (item?.type !== 'tool_result' || typeof item.tool_use_id !== 'string')
                         continue;
+                    const tool = turn.tools.get(item.tool_use_id);
+                    if (tool) {
+                        turn.request.emit({ kind: 'tool', ...tool, callId: item.tool_use_id, status: item.is_error === true ? 'failed' : 'completed' });
+                        turn.tools.delete(item.tool_use_id);
+                    }
                     this.shellCalls.delete(item.tool_use_id);
                     this.subagents.result(item.tool_use_id, item.is_error === true, objectOf(message.tool_use_result));
                 }
@@ -597,8 +632,10 @@ class ClaudeSession {
     }
     onStream(turn, event) {
         const record = objectOf(event);
-        if (record?.type === 'message_start')
+        if (record?.type === 'message_start') {
             turn.streamed.clear();
+            turn.streamBlocks.clear();
+        }
         const delta = objectOf(record?.delta);
         if (record?.type !== 'content_block_delta' || delta === undefined)
             return;
@@ -608,7 +645,7 @@ class ClaudeSession {
             if (text === undefined)
                 return;
             turn.sawText = true;
-            turn.streamed.add(`text:${index}`);
+            this.markStreamed(turn, 'text', index);
             turn.request.emit({ kind: 'text', text });
             return;
         }
@@ -616,21 +653,40 @@ class ClaudeSession {
             const text = textOf(delta.thinking) ?? textOf(delta.text);
             if (text === undefined)
                 return;
-            turn.streamed.add(`reasoning:${index}`);
+            this.markStreamed(turn, 'reasoning', index);
             turn.request.emit({ kind: 'reasoning', text });
         }
+    }
+    /** Count each streamed block once per model message; CLI snapshots index blocks locally. */
+    markStreamed(turn, kind, index) {
+        const key = `${kind}:${index}`;
+        if (turn.streamBlocks.has(key))
+            return;
+        turn.streamBlocks.add(key);
+        turn.streamed.set(kind, (turn.streamed.get(kind) ?? 0) + 1);
+    }
+    /** CLI snapshots can restart local indexes per content block, so match the next streamed block of that kind. */
+    consumeStreamed(turn, kind) {
+        const remaining = turn.streamed.get(kind) ?? 0;
+        if (remaining === 0)
+            return false;
+        if (remaining === 1)
+            turn.streamed.delete(kind);
+        else
+            turn.streamed.set(kind, remaining - 1);
+        return true;
     }
     onAssistant(turn, message) {
         const record = objectOf(message);
         const content = record?.content;
         if (!Array.isArray(content))
             return;
-        for (const [index, block] of content.entries()) {
+        for (const block of content) {
             const item = objectOf(block);
             if (item === undefined)
                 continue;
             if (item.type === 'text') {
-                if (turn.streamed.has(`text:${index}`) || turn.streamed.delete('text:*'))
+                if (this.consumeStreamed(turn, 'text'))
                     continue;
                 const text = textOf(item.text);
                 if (text !== undefined) {
@@ -639,7 +695,7 @@ class ClaudeSession {
                 }
             }
             else if (item.type === 'thinking' || item.type === 'reasoning') {
-                if (turn.streamed.has(`reasoning:${index}`) || turn.streamed.delete('reasoning:*'))
+                if (this.consumeStreamed(turn, 'reasoning'))
                     continue;
                 const text = textOf(item.thinking) ?? textOf(item.text);
                 if (text !== undefined)
@@ -653,10 +709,22 @@ class ClaudeSession {
                 }
                 if ((name === 'Agent' || name === 'Task') && textOf(item.id))
                     this.subagents.start(callId, objectOf(item.input));
-                turn.request.emit({ kind: 'tool', callId, title: name, toolKind: 'execute', status: 'completed' });
+                const todos = objectOf(item.input)?.todos;
+                if (name === 'TodoWrite' && Array.isArray(todos)) {
+                    this.plan = todos.flatMap((todo) => {
+                        const entry = objectOf(todo);
+                        if (!entry || typeof entry.content !== 'string')
+                            return [];
+                        const status = entry.status === 'completed' ? '已完成' : entry.status === 'in_progress' ? '进行中' : '待处理';
+                        return [status + ' · ' + entry.content];
+                    });
+                }
+                const toolKind = name.startsWith('mcp__') ? 'mcp' : name === 'Read' ? 'read' : ['Edit', 'Write'].includes(name) ? 'edit' : 'execute';
+                const tool = { title: name, toolKind };
+                turn.tools.set(callId, tool);
+                turn.request.emit({ kind: 'tool', ...tool, callId, status: 'in_progress' });
             }
         }
-        turn.streamed.clear();
     }
     /** Each assistant request replaces the preceding sample, including after a tool call. */
     sampleUsage(turn, sample, model) {
@@ -673,10 +741,23 @@ class ClaudeSession {
             this.model = model;
             this.contextWindow = undefined;
         }
-        this.contextUsed = totalTokens;
-        turn.request.emit({ kind: 'usage', usage: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens } });
+        // Only the prompt occupies the window; output tokens are not input yet.
+        this.contextUsed = inputTokens + cacheReadTokens + cacheWriteTokens;
+        turn.usage = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens };
+        turn.request.emit({ kind: 'usage', usage: turn.usage });
     }
     onResult(turn, message) {
+        const costUsd = message.total_cost_usd;
+        if (turn.usage) {
+            const aggregate = objectOf(message.usage);
+            const { input_tokens, output_tokens, cache_read_input_tokens: read = 0, cache_creation_input_tokens: write = 0 } = aggregate ?? {};
+            const turnTotals = tokenCount(input_tokens) && tokenCount(output_tokens) && tokenCount(read) && tokenCount(write)
+                && tokenCount(input_tokens + read + write) ? { input: input_tokens + read + write, output: output_tokens } : undefined;
+            turn.request.emit({
+                kind: 'usage', usage: turn.usage, ...turnTotals && { turnTotals },
+                ...typeof costUsd === 'number' && Number.isFinite(costUsd) && costUsd >= 0 && { costUsd },
+            });
+        }
         // Result token counts aggregate all calls. Only the matching model's capacity applies here.
         const byModel = objectOf(message.modelUsage);
         if (this.model && byModel && Object.hasOwn(byModel, this.model)) {
@@ -717,14 +798,17 @@ class ClaudeSession {
         let response = {};
         if (subtype === 'can_use_tool') {
             const turn = this.active;
-            const decision = turn === undefined
+            const decision = turn === undefined || turn.request.signal.aborted
                 ? 'deny'
                 : await turn.request.decide({
                     toolName: textOf(request?.tool_name) ?? 'tool',
                     title: textOf(request?.tool_name) ?? 'tool',
-                });
-            const input = objectOf(request?.input) ?? {};
-            response = decision === 'allow' && turn !== undefined && turn === this.active && !turn.request.signal.aborted
+                }).catch(() => 'deny');
+            let input = objectOf(request?.input) ?? {};
+            if (request?.tool_name === 'AskUserQuestion' && decision === 'allow' && turn && turn === this.active && !turn.request.signal.aborted) {
+                input = await this.askUser(turn, input).catch(() => undefined);
+            }
+            response = decision === 'allow' && input && turn !== undefined && turn === this.active && !turn.request.signal.aborted
                 ? { behavior: 'allow', updatedInput: input }
                 : { behavior: 'deny', message: `${this.spec.displayName} denied this tool.` };
         }
@@ -737,6 +821,25 @@ class ClaudeSession {
         catch (error) {
             this.spec.warn(`${this.spec.displayName} could not answer a control request`, error);
         }
+    }
+    async askUser(turn, input) {
+        if (!turn.request.ask || !Array.isArray(input.questions) || !input.questions.length)
+            return;
+        const questions = input.questions.map((value, index) => {
+            const item = objectOf(value);
+            const question = textOf(item?.question);
+            if (!question)
+                throw new Error('问题内容为空');
+            const options = Array.isArray(item?.options)
+                ? item.options.flatMap((option) => textOf(objectOf(option)?.label) ?? [])
+                : [];
+            return { id: String(index), question, multiSelect: item?.multiSelect === true, ...options.length ? { options } : {} };
+        });
+        const response = await turn.request.ask(questions);
+        if (questions.some(q => !response[q.id]?.length))
+            return;
+        const answers = Object.fromEntries(questions.map(q => [q.question, response[q.id].join(', ')]));
+        return { ...input, answers };
     }
     /** Record that initialize was accepted, or that `system/init` already arrived. */
     markProtocolReady() {
