@@ -31,11 +31,14 @@ kind: "package-bundle"
 |---|---|---|
 | `harness` | `dsh-harness` | 绑定、锁定与引擎路由 |
 | `harness-engine-antigravity` | `dsh-harness-engine-acp` | `agy acp`；通过 ACP 配置项 `model` 与 `thought_level` 设置模型与推理强度 |
-| `harness-engine-grok-build` | `dsh-harness-engine-acp` | `grok agent stdio`；通过 `-m` 与 `--reasoning-effort` 设置模型与推理强度，登录方式为 `grok.com` |
+| `harness-engine-grok-build` | `dsh-harness-engine-acp` | `grok agent stdio`；模型用 `-m`，推理强度通过运行时 ACP 选项 `reasoning_effort` 设置，登录方式为 `grok.com` |
 | `harness-engine-claude-code` | `dsh-harness-engine-claude` | `claude -p` stream-json；模型与推理强度通过 `--model` 与 `--effort` 传入 |
 | `harness-engine-codex` | `dsh-harness-engine-codex` | `codex app-server --stdio`；模型写在线程上，推理强度写在 `turn/start` |
+| `harness-engine-pi` | `dsh-harness-engine-pi` | `pi --mode rpc --offline`；从 Pi 的 agent 目录和配置的路由读取模型 |
 
-引擎行从 `PATH` 启动 `agy`、`grok`、`claude` 与 `codex`。以行 id 为键的 profile 补丁可以替换某行的配置，例如指定可执行文件的绝对路径、其他模型，或源码开发时指向已构建的 `lib/index.js`。在每个 CLI 的第一个会话之前先用该 CLI 登录：在运行 `grok login` 之前，Grok Build 会一直回答 `auth_required`。
+引擎行从 `PATH` 启动 `agy`、`grok`、`claude`、`codex` 与 `pi`。以行 id 为键的 profile 补丁可以替换某行的配置，例如指定可执行文件的绝对路径、其他模型，或源码开发时指向已构建的 `lib/index.js`。在每个 CLI 的第一个会话之前先用该 CLI 登录。Grok Build 在运行 `grok login` 前会返回 `auth_required`。
+
+会话标题、压缩、时间线与插件的辅助模型调用不会发给这些外部 CLI。它们优先使用引擎行的 `auxiliaryRoute: { provider, model }`；未配置时由 Harness 选用宿主当前的原生默认模型。因此无需在 bundle 中写入账号、提供方或模型 ID。
 
 在新会话中，在第一条消息之前打开模型选择器，分别选择**引擎**、**模型**或**推理强度**。选择引擎会记录该引擎的默认模型；在引擎的模型列表里选一项会在引擎行上选中对应引擎。agent preset 仍为你选定的模式（例如 Standard）。第一条消息之后，会话保持该 Harness 与模型。
 

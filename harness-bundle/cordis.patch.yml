@@ -37,7 +37,9 @@
         modelArgs:
           insertAt: 1
           model: ['-m', '{model}']
-          effort: ['--reasoning-effort', '{effort}']
+        # Grok ignores --reasoning-effort at startup; its ACP session option updates it at runtime.
+        configOptions:
+          effort: reasoning_effort
         authenticate:
           methodId: grok.com
         resume: [resume, load]
@@ -48,11 +50,12 @@
               - id: default
                 name: Grok Build Auto
                 default: true
-                contextWindow: 500000
+                contextWindow: 256000
                 inputModalities: [text, image]
               - id: grok-4.7
                 name: Grok 4.7
-                contextWindow: 500000
+                # Grok 2.0.21 reports totalContextTokens=256000 as its active window.
+                contextWindow: 256000
                 inputModalities: [text, image]
                 efforts: [low, medium, high, xhigh]
                 defaultEffort: high
@@ -128,4 +131,18 @@
                 contextWindow: 872000
                 inputModalities: [text, image]
                 efforts: [low, medium, high, xhigh]
+                defaultEffort: high
+    - id: harness-engine-pi
+      name: 'dsh-harness-engine-pi'
+      config:
+        routes:
+          pi-deepseek:
+            provider: deepseek
+            displayName: DeepSeek
+            models:
+              - id: deepseek-v4-pro
+                name: DeepSeek V4 Pro
+                default: true
+                contextWindow: 1000000
+                efforts: [off, minimal, low, medium, high, xhigh]
                 defaultEffort: high

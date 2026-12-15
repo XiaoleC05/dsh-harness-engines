@@ -31,11 +31,14 @@ Add the bundle to the profile's `dsh.profile.bundles`, or load its patch as an o
 |---|---|---|
 | `harness` | `dsh-harness` | Binding, lock, and engine routes |
 | `harness-engine-antigravity` | `dsh-harness-engine-acp` | `agy acp`; model and effort through the `model` and `thought_level` ACP options |
-| `harness-engine-grok-build` | `dsh-harness-engine-acp` | `grok agent stdio`; model and effort through `-m` and `--reasoning-effort`, sign-in method `grok.com` |
+| `harness-engine-grok-build` | `dsh-harness-engine-acp` | `grok agent stdio`; model through `-m`, effort through the runtime ACP `reasoning_effort` option, sign-in method `grok.com` |
 | `harness-engine-claude-code` | `dsh-harness-engine-claude` | `claude -p` stream-json; model and effort through `--model` and `--effort` |
 | `harness-engine-codex` | `dsh-harness-engine-codex` | `codex app-server --stdio`; model on the thread and effort on `turn/start` |
+| `harness-engine-pi` | `dsh-harness-engine-pi` | `pi --mode rpc --offline`; models from Pi's agent directory and configured routes |
 
-The engine rows start `agy`, `grok`, `claude`, and `codex` from `PATH`. A profile patch keyed by row id replaces a row's config, for example to name an absolute executable, other models, or a built `lib/index.js` path while developing from source. Sign in with each CLI before its first Session: Grok Build answers `auth_required` until `grok login` has run.
+The engine rows start `agy`, `grok`, `claude`, `codex`, and `pi` from `PATH`. A profile patch keyed by row id replaces a row's config, for example to name an absolute executable, other models, or a built `lib/index.js` path while developing from source. Sign in with each CLI before its first Session. Grok Build returns `auth_required` until you run `grok login`.
+
+Auxiliary model calls for Session titles, compaction, timeline reports, and plugins are not sent to those external CLIs. They prefer the engine row's `auxiliaryRoute: { provider, model }`; without it, the Harness chooses the host's current native default model. The bundle therefore stores no account, provider, or model ID for these calls.
 
 In a new Session, open the model selector and choose **Engine**, **Model**, or **Reasoning effort** before the first message. Choosing an engine records that engine's default model; choosing one of the engine's models selects that engine on the engine row. The agent preset stays whatever mode you picked (for example Standard). After the first message the Session keeps that harness and model.
 

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Pi 引擎",
+    "description": "使用 Pi 对话、调用当前会话的 DSH 工具，并读取 Pi 的本地模型配置。"
+  }
+}

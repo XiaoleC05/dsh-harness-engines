@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "セッション Harness",
-    "description": "新しいセッションごとに Harness とモデルを選び、セッション全体で保持します。Antigravity と Grok Build を Harness として追加します。"
-  }
-}

@@ -39,7 +39,8 @@
     "dsh-harness": "workspace:*",
     "dsh-harness-engine-acp": "workspace:*",
     "dsh-harness-engine-claude": "workspace:*",
-    "dsh-harness-engine-codex": "workspace:*"
+    "dsh-harness-engine-codex": "workspace:*",
+    "dsh-harness-engine-pi": "workspace:*"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~"
