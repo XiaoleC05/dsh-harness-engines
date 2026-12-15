@@ -16,9 +16,10 @@ interface Rpc {
   method?: string
   params?: {
     threadId?: string
+    expectedTurnId?: string
     input?: Array<{ type?: string, text?: string, path?: string }>
   }
-  result?: { decision?: string }
+  result?: { decision?: string; answers?: Record<string, { answers: string[] }>; content?: unknown; action?: string }
 }
 
 const pending = new Map<string | number, (message: Rpc) => void>()
@@ -65,6 +66,14 @@ lines.on('line', (line) => {
   if (message.method === 'turn/start' && message.id !== undefined) {
     void finishTurn(message)
   }
+  if (message.method === 'turn/steer' || message.method === 'thread/compact/start') {
+    if (state) writeFileSync(join(state, 'control.json'), JSON.stringify(message))
+    send({ jsonrpc: '2.0', id: message.id, result: {} })
+    if (message.method === 'turn/steer') {
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } } })
+    }
+    return
+  }
   if (message.method === 'turn/interrupt') {
     send({ jsonrpc: '2.0', id: message.id, result: {} })
     if (delayedStart) {
@@ -76,7 +85,7 @@ lines.on('line', (line) => {
 let delayedStart = false
 
 async function finishTurn(message: Rpc): Promise<void> {
-  const text = message.params?.input?.[0]?.text ?? ''
+  const text = message.params?.input?.flatMap(item => item.text ?? []).join(' ') ?? ''
   const images = (message.params?.input ?? []).filter(item => item.type === 'localImage')
   if (state !== undefined && images.length > 0) {
     const input = message.params?.input?.map(item => item.path === undefined ? item : {
@@ -148,7 +157,7 @@ async function finishTurn(message: Rpc): Promise<void> {
         threadId, turnId,
         tokenUsage: {
           modelContextWindow: turnId === 'old' ? 999_000 : 128_000,
-          total: { inputTokens: 40_000, outputTokens: 2000 },
+          total: inputTokens === 5000 ? { inputTokens: 40_000, outputTokens: 2000 } : { inputTokens: 46_000, outputTokens: 2255 },
           last: { inputTokens, outputTokens: 255, cachedInputTokens: 2300, cacheWriteInputTokens: 100, reasoningOutputTokens: 70 },
         },
       },
@@ -159,6 +168,49 @@ async function finishTurn(message: Rpc): Promise<void> {
     report('turn-1', 10)
   }
   send({ jsonrpc: '2.0', id: message.id, result: { turn: { id: 'turn-1', status: 'in_progress' } } })
+  if (text === 'mcp-approval') {
+    const id = 'mcp-approval-1'
+    const answer = new Promise<Rpc>(resolve => { pending.set(id, resolve) })
+    send({
+      jsonrpc: '2.0', id, method: 'mcpServer/elicitation/request',
+      params: { threadId, turnId: 'turn-1', serverName: 'dsh', mode: 'form',
+        message: 'Allow the dsh MCP server to run tool "skill"?',
+        requestedSchema: { type: 'object', properties: {} },
+        _meta: { codex_approval_kind: 'mcp_tool_call', tool_title: 'Load skill' } },
+    })
+    const result = (await answer).result
+    decision = ':' + result?.action + ':' + JSON.stringify(result?.content)
+  }
+  if (text === 'ask-user' || text === 'ask-form') {
+    const form = text === 'ask-form'
+    const id = 'ask-1'
+    const answer = new Promise<Rpc>(resolve => { pending.set(id, resolve) })
+    const question = form ? {
+      mode: 'form', message: '设置',
+      requestedSchema: { type: 'object', properties: { count: { type: 'integer', minimum: 1 } }, required: ['count'] },
+    } : { questions: [{ id: 'color', question: '颜色？', options: [{ label: '红' }, { label: '绿' }] }] }
+    send({
+      jsonrpc: '2.0', id, method: form ? 'mcpServer/elicitation/request' : 'item/tool/requestUserInput',
+      params: { threadId, turnId: 'turn-1', ...question },
+    })
+    const result = (await answer).result
+    decision = form ? ':' + result?.action + ':' + JSON.stringify(result?.content) : ':' + result?.answers?.color?.answers.join(',')
+    send({ jsonrpc: '2.0', method: 'turn/plan/updated', params: { threadId, turnId: 'turn-1', plan: [{ step: '选色', status: 'completed' }] } })
+    const item = { id: 'test-mcp', type: 'mcpToolCall', server: 'dsh', tool: 'memory', arguments: { secret: 'private' } }
+    for (const method of ['item/started', 'item/completed']) send({ jsonrpc: '2.0', method, params: { threadId, turnId: 'turn-1', item } })
+  }
+  if (text === 'reasoning') {
+    const notify = (method: string, extra: object) => send({ jsonrpc: '2.0', method, params: { threadId, turnId: 'turn-1', itemId: 'reason-1', ...extra } })
+    notify('item/reasoning/summaryPartAdded', { summaryIndex: 0 })
+    notify('item/reasoning/summaryTextDelta', { summaryIndex: 0, delta: '先检查。' })
+    notify('item/reasoning/textDelta', { contentIndex: 0, delta: '原始推理不应重复' })
+    notify('item/reasoning/summaryTextDelta', { summaryIndex: 0, delta: '再回答。' })
+    notify('item/completed', { item: { id: 'reason-1', type: 'reasoning', summary: ['先检查。再回答。'], content: ['原始推理不应重复'] } })
+  }
+  if (text === 'reasoning-fallback') {
+    send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId: 'turn-1',
+      item: { id: 'reason-2', type: 'reasoning', summary: [], content: ['原始推理'] } } })
+  }
   if (text === 'mixed') {
     send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn-1', itemId: 'early', delta: 'partial ' } })
     send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId: 'turn-1', item: { id: 'early', type: 'agentMessage', text: 'partial ' } } })

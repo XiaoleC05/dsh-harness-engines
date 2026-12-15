@@ -49,11 +49,13 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 
 When `configFile` is set, the catalog merges the active profile, top-level model, other profiles, configured routes, and visible `model_catalog_json` entries by model ID. Without an explicit catalog, it checks `models_cache.json` alongside the config. The CLI uses the config directory as `CODEX_HOME` unless the route sets it. Unreadable configuration leaves the route models available. File changes refresh the menu without starting the CLI.
 
-Each model keeps its own context capacity and advertised reasoning levels. A supported `model_reasoning_effort` takes precedence over catalog and route defaults. The listed limit uses the greatest positive window for that ID. The meter at the lower right of the composer prefers the live `modelContextWindow` and uses the most recent request's token count.
+Each model keeps its own context capacity and advertised reasoning levels. A supported `model_reasoning_effort` takes precedence over catalog and route defaults. The listed limit uses the greatest positive window for that ID. The meter at the lower right of the composer prefers the live `modelContextWindow` and uses the most recent request's prompt tokens (including cache hits and writes, excluding its output). Reasoning summaries stream as native reasoning blocks; a completed reasoning item is used only when no summary was streamed.
 
 The thread is started with `approvalPolicy: on-request` and `sandbox: workspace-write`, so permission requests reach the harness. `effort` is sent on `turn/start` when the Session chose one. Sign in with the Codex CLI before the first Session.
 
 If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine closes the process. The next turn resumes the recorded thread.
+
+An optional `auxiliaryRoute: { provider, model }` selects the native route for Session titles, compaction, and plugin auxiliary calls. When omitted, the Harness selects the host's native model; these calls neither start nor occupy the Codex app-server thread.
 
 -----
 
@@ -79,6 +81,8 @@ The thread receives the Session's rendered prompt as `developerInstructions` on 
 
 Tools the Host offers for this conversation ride the command line as `-c mcp_servers.<name>.url=...`, because the process runs with the Session's own Codex directory. The endpoint URL carries its token, so no header entry is needed.
 
+When Codex requests approval for an MCP tool through an elicitation tagged `_meta.codex_approval_kind = "mcp_tool_call"`, this package applies the Session permission policy, the same path as command approval. Untagged forms remain user questionnaires; forms that do not match the supported schema are declined.
+
 #### KV Cache effect
 
 The app-server process stays up between turns, so the thread keeps its context. After an idle release, `thread/resume` continues the stored thread.
@@ -88,7 +92,7 @@ The app-server process stays up between turns, so the thread keeps its context. 
 <a id="known-limitations-and-deferred-work"></a>
 
 - **Images need a declared model** — a model that lists `image` in `inputModalities` receives `localImage` turn input; every other model receives text in their place.
-- **Tool calls are reasoning lines** — command and file items are not structured tool cards.
+- **Engine-owned tool cards are generic** — command, file, and other non-bridged items use native `harness_external` cards with live status and title, not typed terminal or diff views.
 - **Sign-in stays with the CLI** — the engine does not store Codex credentials.
 - **One process per Session** — concurrent Sessions each start their own app-server.
 

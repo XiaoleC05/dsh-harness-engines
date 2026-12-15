@@ -17,6 +17,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import * as codex from '../src/index.ts'
+import { askForm, providerOverrides } from '../src/conversation.ts'
 
 const mockCodex = fileURLToPath(new URL('./mock-codex.ts', import.meta.url))
 const TIMEOUT = 60_000
@@ -139,7 +140,69 @@ describe('harness Codex engine', () => {
     await send(agent, 'hello')
     const argv = starts().at(-1) ?? ''
     expect(argv).toContain('-c mcp_servers.dsh.url="http://127.0.0.1:')
-    expect(argv).toContain('token=')
+    expect(argv).toContain('mcp_servers.dsh.bearer_token_env_var=')
+    expect(argv).not.toContain('token=')
+  })
+
+  it('configures a Responses provider without exposing keys in arguments', () => {
+    const env = { DSH_CODEX_BASE_URL: 'http://[::1]:8888/v1/', OPENAI_API_KEY: 'test-secret' }
+    const args = providerOverrides(env)
+    expect(args).toContain('model_provider="dsh_switch"')
+    expect(args).toContain('model_providers.dsh_switch.base_url="http://[::1]:8888/v1"')
+    expect(args).toContain('model_providers.dsh_switch.env_key="OPENAI_API_KEY"')
+    expect(args.join(' ')).not.toContain('test-secret')
+    expect(providerOverrides({ DSH_CODEX_BASE_URL: env.DSH_CODEX_BASE_URL })).toEqual([])
+    for (const url of ['http://example.org', 'https://u:p@example.org', 'https://example.org?api_key=abc', 'file:///tmp/a']) {
+      expect(() => providerOverrides({ ...env, DSH_CODEX_BASE_URL: url })).toThrow()
+    }
+  })
+
+  it('declines URL prompts, invalid values and unanswered forms', async () => {
+    const ask = vi.fn(async () => ({ amount: ['3.5'], yes: ['是'] }))
+    const schema = { type: 'object', properties: {
+      amount: { type: 'integer' }, yes: { type: 'boolean' },
+    } }
+    expect(await askForm(ask, { mode: 'url', requestedSchema: schema })).toBeUndefined()
+    expect(ask).not.toHaveBeenCalled()
+    expect(await askForm(ask, { mode: 'form', requestedSchema: schema })).toBeUndefined()
+    expect(await askForm(async () => ({}), { requestedSchema: schema })).toBeUndefined()
+    schema.properties.amount.type = 'number'
+    expect(await askForm(ask, { requestedSchema: schema })).toMatchObject({ action: 'accept', content: { yes: true, amount: 3.5 } })
+  })
+
+  it('asks through the host and exposes only MCP metadata in the activity log', async () => {
+    const { create, ctx } = await rig()
+    const ask = vi.fn(async ({ questions }: { questions: { id: string }[] }) => ({
+      answers: questions.map(q => ({ id: q.id, selected: [q.id === 'color' ? '绿' : '3'] })),
+    }))
+    ctx.provide('userQuestions' as never, { ask } as never)
+    const { agent } = await create('codex-user-input')
+    await send(agent, 'ask-user')
+    expect(texts(agent).at(-1)).toBe('fresh:ask-user:绿')
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({
+      questions: [expect.objectContaining({ id: 'color', options: [{ label: '红' }, { label: '绿' }] })],
+    }))
+    const status = ctx.harness.processStatus(agent.id)
+    expect(status?.plan).toEqual(['已完成 · 选色'])
+    expect(JSON.stringify(status?.tools)).toContain('dsh.memory')
+    expect(JSON.stringify(status)).not.toContain('private')
+    await send(agent, 'ask-form')
+    expect(texts(agent).at(-1)).toBe('fresh:ask-form:accept:{"count":3}')
+  })
+
+  it('steers the running turn by id, then compacts the idle thread', { timeout: TIMEOUT }, async () => {
+    const { create, ctx, state } = await rig()
+    const { agent } = await create('codex-steer')
+    const control = (method: string, value = '') => Reflect.get(ctx.harness, 'operate').call(
+      ctx.harness, method, { sessionId: agent.id, value }, new AbortController().signal)
+    const pending = send(agent, 'hang')
+    await vi.waitFor(() => expect(existsSync(join(state, 'busy'))).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => control('steer', '补充'), { timeout: 5_000 })
+    await pending
+    const last = () => JSON.parse(readFileSync(join(state, 'control.json'), 'utf8'))
+    expect(last()).toMatchObject({ method: 'turn/steer', params: { threadId: 'thread-1', expectedTurnId: 'turn-1', input: [{ text: '补充' }] } })
+    await control('compact')
+    expect(last()).toMatchObject({ method: 'thread/compact/start', params: { threadId: 'thread-1' } })
   })
 
   it('isolates live commands by session across turns and removes them on completion and release', async () => {
@@ -223,7 +286,7 @@ describe('harness Codex engine', () => {
     await send(agent, 'next')
     expect(texts(agent).at(-1)).toBe('fresh:next')
     expect(starts()).toHaveLength(1)
-    expect((await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/delivered')).toHaveLength(2)
+    expect((await agent.session.readEvents()).filter(event => String(event.type) === 'plugin:harness/delivered')).toHaveLength(2)
   })
 
   it('keeps the final message after a streamed item and ignores a stale completion', async () => {
@@ -238,12 +301,27 @@ describe('harness Codex engine', () => {
     const { ctx, create } = await rig()
     const { agent } = await create('codex-usage')
     await send(agent, 'usage')
-    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextWindow: 128_000, contextUsed: 6255 })
+    // Context occupancy is the raw prompt (3600 + 2300 + 100); the 255 output is not context yet.
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextWindow: 128_000, contextUsed: 6000 })
     const settled = (await agent.session.readEvents()).find(event => event.type === 'assistant/message')
     expect(settled?.data.usage).toEqual({
       inputTokens: 3600, outputTokens: 255, cacheReadTokens: 2300, cacheWriteTokens: 100,
       reasoningTokens: 70, totalTokens: 6255,
     })
+    const overview = await Reflect.get(ctx.harness, 'operate').call(ctx.harness, 'overview', { sessionId: agent.id }, new AbortController().signal)
+    expect(overview.metrics[0]).toMatchObject({ input: 11000, output: 510 })
+  })
+
+  it('streams reasoning summaries as native reasoning blocks without duplicating raw or completed copies', async () => {
+    const { create } = await rig()
+    const { agent } = await create('codex-reasoning')
+    await send(agent, 'reasoning')
+    await send(agent, 'reasoning-fallback')
+    expect(texts(agent)).toEqual(['fresh:reasoning', 'fresh:reasoning-fallback'])
+    const reasoning = agent.session.deriveMessages()
+      .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
+      .flatMap(message => message.content.flatMap(block => block.type === 'reasoning' ? [block.text] : []))
+    expect(reasoning).toEqual(['先检查。再回答。', '原始推理'])
   })
 
   it('accepts a command when the harness policy allows it', { timeout: TIMEOUT }, async () => {
@@ -251,6 +329,17 @@ describe('harness Codex engine', () => {
     const { agent } = await create('codex-permission')
     await send(agent, 'needs-permission')
     expect(texts(agent)).toEqual(['fresh:needs-permission:accept'])
+  })
+
+  it('routes Codex-tagged MCP approval elicitations through the session permission policy', { timeout: TIMEOUT }, async () => {
+    const allowed = await rig({ permission: { presets: {}, fallback: 'allow' } })
+    const { agent } = await allowed.create('codex-mcp-approved')
+    await send(agent, 'mcp-approval')
+    expect(texts(agent)).toEqual(['fresh:mcp-approval:accept:{}'])
+    const denied = await rig({ permission: { presets: {}, fallback: 'reject' } })
+    const blocked = await denied.create('codex-mcp-denied')
+    await send(blocked.agent, 'mcp-approval')
+    expect(texts(blocked.agent)).toEqual(['fresh:mcp-approval:decline:null'])
   })
 
   it('lists the config.toml model without starting Codex', async () => {
@@ -402,7 +491,7 @@ describe('harness Codex engine', () => {
     expect(changed.reasoning?.efforts.map(level => level.id)).toEqual(['medium'])
   })
 
-  it('fails the turn when the recorded thread cannot be resumed', { timeout: TIMEOUT }, async () => {
+  it('rebuilds a lost Codex thread with local history before sending the current message', { timeout: TIMEOUT }, async () => {
     const { ctx, create } = await rig({ resume: 'fail' })
     const handle = await create('codex-lost')
     await send(handle.agent, 'first')
@@ -412,6 +501,9 @@ describe('harness Codex engine', () => {
       setup: async (agentCtx: Context) => { await ctx.agentPresets.mount(agentCtx, 'harness-mock') },
     })
     await send(resumed.agent, 'second')
-    expect(await lastTurnEnd(resumed.agent)).toMatchObject({ reason: { kind: 'error', error: { code: 'HARNESS_ENGINE_SESSION_LOST' } } })
+    expect(await lastTurnEnd(resumed.agent)).toMatchObject({ reason: { kind: 'completed' } })
+    const reply = texts(resumed.agent).at(-1)
+    expect(reply).toContain('"role":"user","text":"first"')
+    expect(reply).toContain('历史结束。 second')
   })
 })

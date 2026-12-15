@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Codex-Engine",
-    "description": "Führt Codex als Sitzungs-Harness aus, mit einem App-Server-Thread pro Sitzung."
-  }
-}

@@ -167,6 +167,7 @@ export function apply(ctx, config) {
     };
     ctx.harness.registerEngine({
         id: resolved.engine,
+        launch: { command: resolved.command, args: resolved.args, configFile },
         displayName: resolved.displayName,
         preset: resolved.preset,
         routes,

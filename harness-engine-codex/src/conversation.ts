@@ -59,10 +59,13 @@ export interface CodexConversationSpec {
 }
 
 interface ActiveTurn {
+  usageBase?: { input: number; output: number }
   readonly request: HarnessEngineTurnRequest
+  readonly started: PromiseWithResolvers<void>
   readonly done: PromiseWithResolvers<HarnessEngineTurnOutcome>
   turnId: string | undefined
   readonly streamedItems: Set<string>
+  readonly streamedReasoning: Set<string>
   readonly early: Array<{ method: string; params: Record<string, unknown> }>
 }
 
@@ -72,28 +75,112 @@ const THREAD_POLICY = {
   sandbox: 'workspace-write',
 } as const
 
-/**
- * `-c` overrides that mount the Host's MCP servers for this process: the engine keeps the Session's
- * own Codex directory, so the servers ride the command line instead of that file. The endpoint URL
- * carries its token, so no header configuration is needed.
- * @param servers - endpoints the Host offers, if any.
- * @returns arguments appended after the configured ones.
- */
-function mcpOverrides(servers: readonly HarnessEngineMcpServer[] | undefined): string[] {
+function mcpOverrides(servers: readonly HarnessEngineMcpServer[] | undefined, env: Record<string, string>): string[] {
   const args: string[] = []
   for (const server of servers ?? []) {
-    args.push('-c', `mcp_servers.${server.name}.url=${JSON.stringify(server.url)}`)
+    const url = new URL(server.url)
+    const token = server.headers?.authorization?.match(/^Bearer (.+)$/iu)?.[1] ?? url.searchParams.get('token')
+    if (token) {
+      const key = 'DSH_MCP_TOKEN_' + args.length
+      env[key] = token
+      url.searchParams.delete('token')
+      args.push('-c', `mcp_servers.${server.name}.bearer_token_env_var=${JSON.stringify(key)}`)
+    }
+    args.push('-c', `mcp_servers.${server.name}.url=${JSON.stringify(url.href)}`)
   }
   return args
 }
 
-function detailOf(error: unknown): string {  const detail: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined
+export function providerOverrides(env: Readonly<Record<string, string>>): string[] {
+  const value = env.DSH_CODEX_BASE_URL?.trim()
+  if (!value || !env.OPENAI_API_KEY?.trim()) return []
+  let url: URL
+  try { url = new URL(value) } catch { throw new Error('Codex 服务地址无效') }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.username || url.password
+    || url.search || url.hash || value.includes(env.OPENAI_API_KEY)) throw new Error('Codex 服务地址无效')
+  const provider = {
+    name: 'DSH Switch', base_url: url.href.replace(/\/$/u, ''),
+    wire_api: 'responses', env_key: 'OPENAI_API_KEY',
+  }
+  return ['-c', 'model_provider="dsh_switch"', ...Object.entries(provider).flatMap(([field, entry]) =>
+    ['-c', `model_providers.dsh_switch.${field}=${JSON.stringify(entry)}`])]
+}
+
+function detailOf(error: unknown): string {
+  const detail: unknown = typeof error === 'object' && error !== null ? Reflect.get(error, 'message') : undefined
   const message = typeof detail === 'string' ? detail : String(error)
   return message.length <= 500 ? message : `${message.slice(0, 499)}…`
 }
 
 function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+type Ask = NonNullable<HarnessEngineTurnRequest['ask']>
+
+async function askUser(ask: Ask, raw: unknown) {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) return
+  const questions = raw.map((value: unknown) => {
+    const q = objectOf(value, 'question')
+    if (q.isSecret === true) throw new Error('不支持输入密钥')
+    const options = Array.isArray(q.options)
+      ? q.options.map((value: unknown) => textOf(objectOf(value, 'option').label, 'label'))
+      : []
+    return { id: textOf(q.id, 'id'), question: textOf(q.question, 'question'), ...options.length ? { options } : {} }
+  })
+  if (new Set(questions.map(q => q.id)).size !== questions.length) return
+  const reply = await ask(questions)
+  const answers = Object.fromEntries(questions.flatMap(({ id }) =>
+    Object.hasOwn(reply, id) && reply[id]?.length ? [[id, { answers: reply[id] }]] : []))
+  return { answers }
+}
+
+export async function askForm(ask: Ask, raw: Record<string, unknown>) {
+  if (raw.mode !== undefined && raw.mode !== 'form') return
+  const schema = objectOf(raw.requestedSchema, 'elicitation schema')
+  if (schema.type !== undefined && schema.type !== 'object') return
+  const properties = objectOf(schema.properties, 'elicitation properties')
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((id): id is string => typeof id === 'string') : [])
+  const fields = Object.entries(properties)
+  if (!fields.length || fields.length > 32 || [...required].some(id => !Object.hasOwn(properties, id))) return
+  const questions = fields.map(([id, value]) => {
+    const field = objectOf(value, 'elicitation field')
+    const kind = field.type
+    if (kind !== 'string' && kind !== 'integer' && kind !== 'number' && kind !== 'boolean' || field.format || field.oneOf || field.pattern) {
+      throw new Error('不支持此表单字段')
+    }
+    const options = kind === 'boolean' ? ['是', '否']
+      : Array.isArray(field.enum) ? field.enum.map((v: unknown) => textOf(v, 'enum value')) : []
+    const question = [raw.message, field.title ?? id, field.description].filter(v => typeof v === 'string' && v.length).join(' · ')
+    return { id, question, ...options.length ? { options } : {} }
+  })
+  const result = await ask(questions)
+  const content = new Map<string, string | number | boolean>()
+  for (const [id, entry] of fields) {
+    const values = Object.hasOwn(result, id) ? result[id] : undefined
+    if (!values?.length && !required.has(id)) continue
+    if (!values || values.length !== 1 || typeof values[0] !== 'string') return
+    const value = values[0]
+    const field = objectOf(entry, 'elicitation field')
+    if (field.type === 'boolean') {
+      if (!['是', '否', 'true', 'false'].includes(value)) return
+      content.set(id, value === '是' || value === 'true')
+    } else if (field.type === 'integer' || field.type === 'number') {
+      const number = Number(value)
+      if (!value.trim() || !Number.isFinite(number) || field.type === 'integer' && !Number.isSafeInteger(number)
+        || typeof field.minimum === 'number' && number < field.minimum
+        || typeof field.maximum === 'number' && number > field.maximum) return
+      content.set(id, number)
+    } else {
+      const length = [...value].length
+      if (Array.isArray(field.enum) && !field.enum.includes(value)
+        || count(field.minLength) && length < field.minLength || count(field.maxLength) && length > field.maxLength) return
+      content.set(id, value)
+    }
+  }
+  if (!content.size) return
+  return { action: 'accept', content: Object.fromEntries(content), _meta: null }
 }
 
 /** The latest model call gives the prompt size. Thread totals include prior prompts. */
@@ -166,12 +253,13 @@ export async function openCodexConversation(
   request.signal.throwIfAborted()
   let child: SubprocessHandle
   try {
+    const env = { ...request.env }
     child = spec.spawn({
-      argv: [spec.command, ...spec.args, ...mcpOverrides(request.mcpServers)],
+      argv: [spec.command, ...spec.args, ...providerOverrides(env), ...mcpOverrides(request.mcpServers, env)],
       cwd: request.cwd,
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
       graceMs: spec.disposeGraceMs,
-      env: request.env,
+      env,
     })
   } catch (error: unknown) {
     throw new CodexEngineError(`${spec.displayName} could not start: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error })
@@ -188,6 +276,9 @@ export async function openCodexConversation(
       get subagents() { return session.subagents.snapshot() },
       get contextUsed() { return session.contextUsed },
       get contextWindow() { return session.contextWindow },
+      get plan() { return session.plan },
+      steer: text => session.steer(text),
+      compact: () => session.compact(),
       closed: session.closed,
       close: () => session.close(),
       turn: turn => session.turn(turn),
@@ -205,6 +296,7 @@ export async function openCodexConversation(
 /** JSON-RPC session for one Codex app-server process. */
 class CodexSession {
   readonly closed: Promise<void>
+  plan: string[] | undefined
   contextUsed: number | undefined
   contextWindow: number | undefined
   /** Only keep command ids. Completion may arrive while another turn is active. */
@@ -293,6 +385,19 @@ class CodexSession {
     }
   }
 
+  async steer(text: string): Promise<void> {
+    const turn = this.active
+    if (!turn?.turnId || turn.request.signal.aborted || !text.trim()) throw new Error('没有可追加指令的回合')
+    await this.transport.request('turn/steer', {
+      threadId: this.threadId, expectedTurnId: turn.turnId, input: [{ type: 'text', text, text_elements: [] }],
+    }, AbortSignal.any([turn.request.signal, AbortSignal.timeout(this.spec.startTimeoutMs)]))
+  }
+
+  async compact(): Promise<void> {
+    if (this.active || !this.threadId || this.disposal) throw new Error('当前无法压缩会话')
+    await this.transport.request('thread/compact/start', { threadId: this.threadId }, AbortSignal.timeout(this.spec.startTimeoutMs))
+  }
+
   /**
    * Run one turn on the open thread.
    * @param request - input, cancellation, and reporting callbacks.
@@ -306,7 +411,7 @@ class CodexSession {
     // An already cancelled step never reaches the engine, so its input stays undelivered for the next turn.
     if (request.signal.aborted) return { kind: 'cancelled' }
     const done = Promise.withResolvers<HarnessEngineTurnOutcome>()
-    const active: ActiveTurn = { request, done, turnId: undefined, streamedItems: new Set(), early: [] }
+    const active: ActiveTurn = { request, done, started: Promise.withResolvers<void>(), turnId: undefined, streamedItems: new Set(), streamedReasoning: new Set(), early: [] }
     let timer: ReturnType<typeof setTimeout> | undefined
     const timedOut = Promise.withResolvers<void>()
     const interrupt = (): void => {
@@ -354,6 +459,7 @@ class CodexSession {
       }
       const turn = objectOf(objectOf(response, 'turn/start response').turn, 'turn')
       active.turnId = textOf(turn.id, 'turn id')
+      active.started.resolve()
       // The thread accepted the input only now; a rejected start leaves it undelivered for the next turn.
       request.delivered()
       if (request.signal.aborted) interrupt()
@@ -371,6 +477,7 @@ class CodexSession {
       }
       return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} failed the turn: ${detailOf(error)}` }
     } finally {
+      active.started.resolve()
       if (request.signal.aborted) this.clearTurnCommands(active)
       this.active = undefined
       if (timer !== undefined) clearTimeout(timer)
@@ -439,8 +546,41 @@ class CodexSession {
       return { decision: decision === 'allow' && turn === this.active && !turn.request.signal.aborted ? 'accept' : 'decline' }
     }
     if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' }
-    if (method === 'item/tool/requestUserInput') return { answers: {} }
-    if (method === 'mcpServer/elicitation/request') return { action: 'decline', content: null, _meta: null }
+    // Codex 用带标记的表单请求 MCP 审批，不是用户问卷。
+    const meta = typeof params._meta === 'object' && params._meta !== null && !Array.isArray(params._meta)
+      ? params._meta as Record<string, unknown> : undefined
+    if (method === 'mcpServer/elicitation/request' && params.mode === 'form'
+      && meta?.codex_approval_kind === 'mcp_tool_call') {
+      const turn = this.active
+      const decline = { action: 'decline', content: null, _meta: null }
+      if (turn === undefined || params.threadId !== this.threadId || turn.request.signal.aborted) return decline
+      if (turn.turnId === undefined) await turn.started.promise
+      if (this.active !== turn || !turn.turnId || turn.request.signal.aborted
+        || (params.turnId != null && params.turnId !== turn.turnId)) return decline
+      const server = typeof params.serverName === 'string' && params.serverName ? params.serverName : 'mcp'
+      const tool = (typeof meta.tool_name === 'string' && meta.tool_name)
+        || (typeof meta.tool_title === 'string' && meta.tool_title) || ''
+      const title = typeof params.message === 'string' && params.message
+        ? params.message : `MCP tool ${server}${tool ? '/' + tool : ''}`
+      const decision = await turn.request.decide({ toolName: `mcp:${server}${tool ? '/' + tool : ''}`, title })
+      return decision === 'allow' && turn === this.active && !turn.request.signal.aborted
+        ? { action: 'accept', content: {}, _meta: null } : decline
+    }
+    if (method === 'item/tool/requestUserInput' || method === 'mcpServer/elicitation/request') {
+      const turn = this.active
+      const form = method === 'mcpServer/elicitation/request'
+      const decline = form ? { action: 'decline', content: null, _meta: null } : { answers: {} }
+      if (!turn?.request.ask || params.threadId !== this.threadId || turn.request.signal.aborted) return decline
+      if (turn.turnId === undefined) await turn.started.promise
+      if (this.active !== turn || !turn.turnId || turn.request.signal.aborted
+        || (params.turnId !== turn.turnId && !(form && params.turnId == null))) return decline
+      try {
+        const result = form ? await askForm(turn.request.ask, params) : await askUser(turn.request.ask, params.questions)
+        return turn === this.active && !turn.request.signal.aborted ? result ?? decline : decline
+      } catch {
+        return decline
+      }
+    }
     throw new JsonRpcResponseError(-32601, `${this.spec.displayName} does not handle ${method}`)
   }
 
@@ -470,32 +610,50 @@ class CodexSession {
     if (turn === undefined) {
       // Children can finish after the parent's turn has settled.
       if (method === 'item/completed') this.subagents.item(this.threadId, params.item, true)
+      if (method === 'thread/tokenUsage/updated') this.readUsage(params.tokenUsage)
       return
     }
     if (turn.turnId === undefined) {
       // A single transport read may contain notifications and the turn/start reply in any order.
-      if (method === 'item/agentMessage/delta' || method === 'item/started' || method === 'item/completed'
-        || method === 'turn/completed' || method === 'thread/tokenUsage/updated') {
+      if (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta'
+        || method === 'item/started' || method === 'item/completed'
+        || method === 'turn/completed' || method === 'thread/tokenUsage/updated' || method === 'turn/plan/updated') {
         turn.early.push({ method, params })
       }
       return
     }
     if (params.turnId !== undefined && params.turnId !== turn.turnId) return
+    if (method === 'turn/plan/updated' && Array.isArray(params.plan)) {
+      this.plan = params.plan.flatMap((step: unknown) => {
+        if (!step || typeof step !== 'object' || !('step' in step) || typeof step.step !== 'string') return []
+        const status = 'status' in step ? step.status : ''
+        return [(status === 'completed' ? '已完成' : status === 'inProgress' ? '进行中' : '待处理') + ' · ' + step.step]
+      })
+      return
+    }
     if (method === 'item/started' || method === 'item/completed') this.subagents.item(this.threadId, params.item)
     if (method === 'thread/tokenUsage/updated') {
       if (params.turnId !== turn.turnId) return
-      const sample = params.tokenUsage
-      if (typeof sample === 'object' && sample !== null && 'modelContextWindow' in sample
-        && count(sample.modelContextWindow) && sample.modelContextWindow > 0) this.contextWindow = sample.modelContextWindow
-      const usage = lastUsage(sample)
+      const usage = this.readUsage(params.tokenUsage)
       if (usage !== undefined) {
-        this.contextUsed = usage.totalTokens
-        turn.request.emit({ kind: 'usage', usage })
+        const sample = params.tokenUsage as { total?: { inputTokens?: unknown; outputTokens?: unknown } }
+        const { inputTokens, outputTokens } = sample.total ?? {}
+        const lastInput = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+        let turnTotals
+        if (count(inputTokens) && count(outputTokens) && inputTokens >= lastInput && outputTokens >= usage.outputTokens) {
+          // 首次上报已包含本轮第一笔消耗。
+          turn.usageBase ??= { input: inputTokens - lastInput, output: outputTokens - usage.outputTokens }
+          const input = inputTokens - turn.usageBase.input
+          const output = outputTokens - turn.usageBase.output
+          if (input >= lastInput && output >= usage.outputTokens) turnTotals = { input, output }
+        }
+        turn.request.emit({ kind: 'usage', usage, ...turnTotals && { turnTotals } })
       }
       return
     }
     if (method === 'item/started') {
       const item = params.item
+      if (typeof item === 'object' && item !== null) this.onTool(turn, item as Record<string, unknown>, false)
       if (typeof item === 'object' && item !== null && Reflect.get(item, 'type') === 'commandExecution') {
         const id: unknown = Reflect.get(item, 'id')
         if (typeof id === 'string' && id !== '') this.commands.set(id, turn.turnId)
@@ -507,6 +665,13 @@ class CodexSession {
       if (text !== undefined && text.length > 0) {
         turn.streamedItems.add(typeof params.itemId === 'string' ? params.itemId : '')
         turn.request.emit({ kind: 'text', text })
+      }
+      return
+    }
+    if (method === 'item/reasoning/summaryTextDelta') {
+      if (typeof params.delta === 'string' && params.delta.length > 0) {
+        turn.streamedReasoning.add(typeof params.itemId === 'string' ? params.itemId : '')
+        turn.request.emit({ kind: 'reasoning', text: params.delta })
       }
       return
     }
@@ -540,7 +705,27 @@ class CodexSession {
     })
   }
 
+  private readUsage(sample: unknown): TokenUsage | undefined {
+    const usage = lastUsage(sample)
+    if (!usage) return
+    if (typeof sample === 'object' && sample !== null && 'modelContextWindow' in sample
+      && count(sample.modelContextWindow) && sample.modelContextWindow > 0) this.contextWindow = sample.modelContextWindow
+    // Occupancy is the prompt side only; output is billed but not yet context.
+    this.contextUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)
+    return usage
+  }
+
   private onItem(turn: ActiveTurn, item: Record<string, unknown>): void {
+    if (item.type === 'reasoning') {
+      const id = typeof item.id === 'string' ? item.id : ''
+      if (turn.streamedReasoning.delete(id) || turn.streamedReasoning.delete('')) return
+      // Prefer the user-facing summary; raw reasoning content is a fallback when no summary exists.
+      const summary = Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string' && part.length > 0) : []
+      const content = summary.length > 0 ? summary
+        : Array.isArray(item.content) ? item.content.filter((part): part is string => typeof part === 'string' && part.length > 0) : []
+      if (content.length > 0) turn.request.emit({ kind: 'reasoning', text: content.join('\n\n') })
+      return
+    }
     if (item.type === 'agentMessage') {
       const id = typeof item.id === 'string' ? item.id : ''
       if (turn.streamedItems.delete(id) || turn.streamedItems.delete('') || item.phase === 'commentary') return
@@ -549,12 +734,17 @@ class CodexSession {
       }
       return
     }
-    if (item.type !== 'commandExecution' && item.type !== 'fileChange') return
+    this.onTool(turn, item, true)
+  }
+
+  private onTool(turn: ActiveTurn, item: Record<string, unknown>, finished: boolean): void {
+    if (item.type !== 'commandExecution' && item.type !== 'fileChange' && item.type !== 'mcpToolCall') return
     const callId = typeof item.id === 'string' ? item.id : randomUUID()
-    const title = typeof item.command === 'string'
-      ? item.command
-      : item.type === 'fileChange' ? 'file change' : 'command'
-    const status = item.status === 'failed' || item.status === 'declined' ? 'failed' : 'completed'
-    turn.request.emit({ kind: 'tool', callId, title, toolKind: item.type === 'fileChange' ? 'edit' : 'execute', status })
+    const title = item.type === 'mcpToolCall'
+      ? [item.server, item.tool].filter(s => typeof s === 'string').join('.') || 'MCP'
+      : item.type === 'fileChange' ? '修改文件' : '执行命令'
+    const toolKind = item.type === 'fileChange' ? 'edit' : item.type === 'mcpToolCall' ? 'mcp' : 'execute'
+    const status = !finished ? 'in_progress' : item.status === 'failed' || item.status === 'declined' ? 'failed' : 'completed'
+    turn.request.emit({ kind: 'tool', callId, title, toolKind, status })
   }
 }

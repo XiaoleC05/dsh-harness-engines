@@ -49,11 +49,13 @@ kind: "package-reference"
 
 指定 `configFile` 后，插件会按模型 ID 合并当前 profile、顶层模型、其他 profile、路由配置和 `model_catalog_json` 里的可见模型。未指定目录时，会查找配置文件旁的 `models_cache.json`。除非路由显式设置 `CODEX_HOME`，CLI 会使用配置文件所在目录。配置文件不可读时仍保留路由模型。修改文件会刷新菜单，无需启动 CLI。
 
-每个模型独立读取上下文上限和支持的推理档位。`model_reasoning_effort` 受支持时优先于目录和路由默认值。菜单显示同一 ID 对应的最大有效窗口。输入框右下角的上下文用量指示器优先采用运行中上报的 `modelContextWindow`，用量按最后一次请求计算。
+每个模型独立读取上下文上限和支持的推理档位。`model_reasoning_effort` 受支持时优先于目录和路由默认值。菜单显示同一 ID 对应的最大有效窗口。输入框右下角的上下文用量指示器优先采用运行中上报的 `modelContextWindow`，用量按最后一次请求的输入侧计算（含缓存命中与写入，不含该次输出）。推理摘要以原生推理块流式显示；只有未收到摘要流时才用完成条目的摘要或原始内容补齐。
 
 线程以 `approvalPolicy: on-request` 和 `sandbox: workspace-write` 启动，因此权限请求会到达 Harness。会话选择了推理强度时，`effort` 写在 `turn/start` 上。第一个会话之前先用 Codex CLI 登录。
 
 如果 CLI 在 `cancelGraceMs` 内仍未响应取消，引擎会关闭进程。下一轮会恢复已记录的对话。
+
+可选的 `auxiliaryRoute: { provider, model }` 指定会话标题、压缩和插件辅助调用使用的原生路由。省略时由 Harness 选择宿主原生模型；这些调用不启动或占用 Codex app-server 线程。
 
 -----
 
@@ -79,6 +81,8 @@ kind: "package-reference"
 
 宿主为本对话提供的工具以 `-c mcp_servers.<name>.url=...` 随命令行传入，因为该进程使用会话自己的 Codex 目录。端点 URL 自带 token，因此无需配置头部。
 
+Codex 以 `_meta.codex_approval_kind = "mcp_tool_call"` 的 elicitation 请求 MCP 工具批准时，本包按会话权限策略决定允许或拒绝，与命令批准的路径相同；未带此标记的表单仍按用户问卷处理，不符合 schema 的表单拒绝。
+
 #### KV Cache 效果
 
 app-server 进程在轮次之间保持运行，因此线程保留自己的上下文。空闲释放之后，`thread/resume` 继续已存储的线程。
@@ -88,7 +92,7 @@ app-server 进程在轮次之间保持运行，因此线程保留自己的上下
 <a id="known-limitations-and-deferred-work"></a>
 
 - **图片需要模型声明** —— 在 `inputModalities` 中列出 `image` 的模型会收到 `localImage` 轮次输入；其余模型收到替代文本。
-- **工具调用显示为推理行** —— 命令与文件条目不是结构化工具卡片。
+- **引擎自有工具使用通用原生卡片** —— 命令、文件等非桥接条目以 `harness_external` 工具卡实时显示状态和标题，不还原为终端或 diff 专用视图。
 - **登录留在 CLI** —— 引擎不保存 Codex 凭据。
 - **每个会话一个进程** —— 并发会话各自启动自己的 app-server。
 
