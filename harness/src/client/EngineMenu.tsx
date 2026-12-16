@@ -29,6 +29,16 @@ export type EnginePaneProps = PropsRuntime<'conversation.input.model.pane'>
   & PropsLocale<typeof NS>
   & InjectFace<EnginePaneInjected>
 
+function LockMark(): ReactNode {
+  return (
+    <svg className={css.lock} viewBox="0 0 16 16" fill="none" stroke="currentColor"
+      strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+      <rect x="3.5" y="7" width="9" height="6.5" rx="1.6" />
+      <path d="M5.5 7V5.1a2.5 2.5 0 0 1 5 0V7" />
+    </svg>
+  )
+}
+
 /**
  * Show the current engine and open its list.
  * @param props - roster, pane navigation, and locale.
@@ -51,12 +61,12 @@ export function EngineRow({ useProjection, useCatalog, locked, openPane, t }: En
       data-model-menu-pane={ENGINE_PANE_KEY}
       disabled={locked || !!lock?.selection}
       title={lock?.selection ? t('panel.locked') : undefined}
-      aria-label={t('engine.aria', { engine: active.name })}
+      aria-label={t(lock?.selection ? 'engine.ariaLocked' : 'engine.aria', { engine: active.name })}
       onClick={() => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }) }}
     >
       <span className={css.label}>{t('engine.menu')}</span>
       <span className={css.value}>{active.name}</span>
-      {lock?.selection ? <span className={css.value}>{t('engine.locked')}</span>
+      {lock?.selection ? <span className={css.locked}><LockMark />{t('engine.locked')}</span>
         : <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />}
     </button>
   )

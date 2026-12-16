@@ -84,8 +84,9 @@ try {
   await ctx.plugin(picker)
   const plugin = ctx.plugin(harness)
   await plugin
-  const teamSlot = slots.get('conversation.input.left')
-  assert.ok(teamSlot, '协作模式开关槽没有注册')
+  const teamSlot = slots.get('conversation.composer.dock')
+  assert.ok(teamSlot, '协作模式状态槽没有注册到输入框下方 dock')
+  assert.equal(slots.has('conversation.input.left'), false, '协作模式不应占用输入框工具行')
   const teamFace = teamSlot.inject('test')
   await teamFace.setTeamMode('test', true)
   assert.deepEqual(teamCalls, [['test', true]])
