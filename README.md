@@ -93,3 +93,8 @@ Antigravity 通过 `PATH` 中的 `agy` 启动器加载 CC Switch 网关配置。
 会话模式沿用所选的 Agent preset。引擎由模型所属的提供方决定，同一引擎可拥有多个提供方。首轮之后切换组合需要新建会话。
 
 图片输入按模型的 `inputModalities` 配置。省略该字段时默认接收文本，ACP 代理还需声明 `promptCapabilities.image`。Claude 和 Codex 从本地配置发现的新模型沿用路由默认模型的输入类型。
+
+## 文档
+
+- [工作区结构与清理约定](docs/workspace.md)
+- [claude-squad 参考评估](docs/claude-squad-review.md)
