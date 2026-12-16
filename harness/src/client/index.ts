@@ -20,6 +20,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneInjected } from './EngineMenu.tsx'
 import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID, type EnginePanelInjected } from './EnginePanel.tsx'
+import { CollaborationToggle, type CollaborationToggleInjected } from './CollaborationToggle.tsx'
 import { SessionRouteLabel, type SessionStatusInjected } from './SessionRouteLabel.tsx'
 import { registerActivities } from './processes.ts'
 import { registerContextReadings } from './context.ts'
@@ -38,6 +39,7 @@ export const inject = [
   'remote.session',
   'remote.models',
   'remote.subagents',
+  'remote.agentTeams',
   'sessions',
 ]
 
@@ -94,6 +96,10 @@ export function apply(ctx: Context): void {
       : await ctx.remote.subagents.selectModelByUser({ childSessionId: sessionId, ...selection })
     return response.ok ? null : `${response.error.code}: ${response.error.message}`
   }
+  const setTeamMode = async (sessionId: SessionId, enabled: boolean): Promise<string | null> => {
+    const response = await ctx.remote.agentTeams.setEnabled(sessionId, enabled)
+    return response.ok ? null : response.error.message
+  }
 
   ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
     name: 'conversation.input.model.options',
@@ -120,6 +126,12 @@ export function apply(ctx: Context): void {
   }, SessionRouteLabel))
   registerContextReadings(ctx)
   registerActivities(ctx)
+  ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+    name: 'conversation.input.left',
+    id: 'harness-team',
+    locale: NS,
+    inject: (): CollaborationToggleInjected => ({ setTeamMode }),
+  }, CollaborationToggle))
 
   // Sidebar entry opens a root-scoped global console; it never injects a session.
   const panelLabel = (): string => ctx.locale.bind(NS)('panel.title')

@@ -48,6 +48,8 @@ A new Session keeps its mode in the preset selector. This package's client plugi
 
 The **New session defaults** card at the top of **Engines & models** in the sidebar Engines console saves the default engine, model, reasoning effort, and Agent teamwork mode to `harness.config.sessionDefaults`. A blank root Session applies these defaults once when it is created, reused, or resumed: teamwork is applied first, then the model selection is recorded and the Session is bound immediately. A Session with a default model is therefore locked to that route from creation. Saving defaults also reconciles live blank Sessions. Without a default model, binding still happens at the first model step. Sessions with history, forks, and subagents do not receive the defaults; an unavailable model is skipped with a warning.
 
+The **Teamwork** switch in the composer tool row shows the current Session's Agent teamwork mode and calls `remote.agentTeams.setEnabled` without opening the model menu. It is disabled once the Session is locked and shows a short unsaved notice when saving fails.
+
 ### Binding and the lock
 
 The first model step of every Session appends a `plugin:harness/bound` record with the engine, the preset, the provider, the model, and the explicit reasoning effort. The preset registry already refuses a preset change after the first turn. The service adds the model lock:
