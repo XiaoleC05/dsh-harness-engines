@@ -15,6 +15,7 @@ export function CollaborationToggle({ sessionId, useProjection, useSession, useS
         return null;
     const locked = lock?.selection != null;
     const state = team.enabled ? t('team.on') : t('team.off');
+    const stateLabel = locked ? t('team.stateLocked', { state }) : state;
     const toggle = () => {
         if (pending || locked)
             return;
@@ -27,6 +28,6 @@ export function CollaborationToggle({ sessionId, useProjection, useSession, useS
             setFailure(reason instanceof Error ? reason.message : String(reason));
         }).finally(() => { setPending(false); });
     };
-    return (_jsxs("span", { className: css.root, children: [_jsxs("button", { type: "button", role: "switch", className: css.toggle, "aria-checked": team.enabled, "aria-label": t('team.toggle', { state }), "aria-busy": pending || undefined, disabled: locked || pending, title: locked ? t('team.locked') : t('team.description'), onClick: toggle, children: [_jsx("span", { className: css.label, children: t('team.label') }), _jsx("span", { className: css.state, children: state })] }), failure !== undefined && _jsx("span", { className: css.error, role: "alert", title: t('team.failed', { message: failure }), children: t('team.failedShort') })] }));
+    return (_jsxs("span", { className: css.root, children: [_jsxs("button", { type: "button", role: "switch", className: css.toggle, "aria-checked": team.enabled, "aria-label": locked ? t('team.toggleLocked', { state }) : t('team.toggle', { state }), "aria-busy": pending || undefined, disabled: locked || pending, title: locked ? t('team.locked') : t('team.description'), onClick: toggle, children: [_jsx("span", { className: css.label, children: t('team.label') }), _jsx("span", { className: css.state, children: stateLabel })] }), failure !== undefined && _jsx("span", { className: css.error, role: "alert", title: t('team.failed', { message: failure }), children: t('team.failed', { message: failure }) })] }));
 }
 //# sourceMappingURL=CollaborationToggle.js.map

@@ -8,6 +8,8 @@ export declare const zh: {
     'team.on': string;
     'team.off': string;
     'team.toggle': string;
+    'team.toggleLocked': string;
+    'team.stateLocked': string;
     'team.description': string;
     'team.locked': string;
     'team.failedShort': string;
@@ -146,6 +148,8 @@ export declare const zh: {
     'console.defaults.collabOff': string;
     'console.defaults.hint': string;
     'console.defaults.invalid': string;
+    'console.defaults.unavailableModel': string;
+    'console.defaults.noModels': string;
     'console.advanced.title': string;
     'console.advanced.subtitle': string;
     'console.advanced.targetSession': string;
@@ -206,6 +210,8 @@ export declare const en: {
     'team.on': string;
     'team.off': string;
     'team.toggle': string;
+    'team.toggleLocked': string;
+    'team.stateLocked': string;
     'team.description': string;
     'team.locked': string;
     'team.failedShort': string;
@@ -344,6 +350,8 @@ export declare const en: {
     'console.defaults.collabOff': string;
     'console.defaults.hint': string;
     'console.defaults.invalid': string;
+    'console.defaults.unavailableModel': string;
+    'console.defaults.noModels': string;
     'console.advanced.title': string;
     'console.advanced.subtitle': string;
     'console.advanced.targetSession': string;

@@ -22,13 +22,23 @@ function modelsOf(engine, nativeModels) {
         rows.set(modelKey(row), row);
     return [...rows.values()];
 }
+/** Match a saved provider even while its native catalog has not arrived yet. */
+function engineForProvider(provider, engines, nativeModels) {
+    if (provider === '')
+        return '';
+    const external = engines.find(engine => engine.id !== NATIVE_ENGINE_ID
+        && providersOf(engine, nativeModels).includes(provider));
+    if (external !== undefined)
+        return external.id;
+    return engines.find(engine => engine.id === NATIVE_ENGINE_ID)?.id ?? '';
+}
 /** Edit, validate at the host, and persist the defaults applied to a new Session. */
 export function SessionDefaultsEditor({ defaults, engines, nativeModels, writable, pending, blocked = false, onEdit, onSave, t, }) {
     const [initial] = useState(() => {
         const selection = defaults.selection;
         const engine = selection === undefined
             ? ''
-            : engines.find(entry => providersOf(entry, nativeModels).includes(selection.provider))?.id ?? '';
+            : engineForProvider(selection.provider, engines, nativeModels);
         return {
             engine,
             model: selection === undefined ? '' : modelKey({ provider: selection.provider, id: selection.model }),
@@ -44,6 +54,8 @@ export function SessionDefaultsEditor({ defaults, engines, nativeModels, writabl
     const modelOptions = useMemo(() => modelsOf(currentEngine, nativeModels), [currentEngine, nativeModels]);
     const selectedModel = modelOptions.find(row => modelKey(row) === model);
     const efforts = selectedModel?.efforts ?? [];
+    const unresolved = model !== '' && selectedModel === undefined;
+    const preservingInitial = engineId === initial.engine && model === initial.model && defaults.selection !== undefined;
     const dirty = engineId !== initial.engine || model !== initial.model
         || effort !== initial.effort || collaboration !== initial.collaboration;
     const disabled = blocked || !writable || pending;
@@ -68,18 +80,18 @@ export function SessionDefaultsEditor({ defaults, engines, nativeModels, writabl
     const chooseModel = (next) => { edit({ model: next, effort: '' }); };
     const save = (event) => {
         event.preventDefault();
-        if (disabled || !dirty || (engineId !== '' && selectedModel === undefined))
+        if (disabled || !dirty || (engineId !== '' && selectedModel === undefined && !preservingInitial))
             return;
-        const selection = engineId === '' || selectedModel === undefined ? undefined : {
+        const selection = selectedModel !== undefined ? {
             provider: selectedModel.provider,
             model: selectedModel.id,
             ...effort === '' ? {} : { reasoningEffort: effort },
-        };
+        } : preservingInitial ? defaults.selection : undefined;
         void onSave({
             ...selection === undefined ? {} : { selection },
             ...collaboration === '' ? {} : { collaboration: collaboration === 'on' },
         });
     };
-    return (_jsxs("div", { className: css.editorRoot, children: [_jsxs("div", { children: [_jsx("h3", { id: "console-defaults-title", children: t('console.defaults.title') }), _jsx("p", { className: css.hint, children: t('console.defaults.subtitle') })] }), _jsxs("form", { className: css.defaults, onSubmit: save, children: [_jsxs("fieldset", { className: css.fields, disabled: disabled, children: [_jsxs("label", { children: [t('console.defaults.engine'), _jsxs("select", { value: engineId, onChange: event => { chooseEngine(event.target.value); }, children: [_jsx("option", { value: "", children: t('console.defaults.follow') }), engines.map(engine => _jsx("option", { value: engine.id, children: engine.name }, engine.id))] })] }), _jsxs("label", { children: [t('console.defaults.model'), _jsxs("select", { value: model, disabled: engineId === '' || modelOptions.length === 0, onChange: event => { chooseModel(event.target.value); }, children: [modelOptions.length === 0 && _jsx("option", { value: "", children: t('console.defaults.needEngine') }), modelOptions.map(row => _jsx("option", { value: modelKey(row), children: row.provider === currentEngine?.provider ? row.name : row.provider + ' / ' + row.name }, modelKey(row)))] })] }), _jsxs("label", { children: [t('console.defaults.effort'), _jsxs("select", { value: effort, disabled: !selectedModel || efforts.length === 0, onChange: event => { edit({ effort: event.target.value }); }, children: [_jsx("option", { value: "", children: t('console.defaults.modelDefault') }), efforts.map(level => _jsx("option", { value: level, children: level }, level))] })] }), _jsxs("label", { children: [t('console.defaults.collaboration'), _jsxs("select", { value: collaboration, onChange: event => { edit({ collaboration: event.target.value }); }, children: [_jsx("option", { value: "", children: t('console.defaults.collabUnset') }), _jsx("option", { value: "on", children: t('console.defaults.collabOn') }), _jsx("option", { value: "off", children: t('console.defaults.collabOff') })] })] })] }), _jsxs("div", { className: css.bar, children: [_jsx("p", { className: css.hint, children: t('console.defaults.hint') }), dirty && _jsxs("div", { className: css.actions, children: [_jsx("button", { type: "button", disabled: pending || blocked, onClick: () => { edit({ engineId: initial.engine, model: initial.model, effort: initial.effort, collaboration: initial.collaboration }); }, children: t('settings.cancel') }), _jsx("button", { className: css.primary, disabled: disabled || (engineId !== '' && selectedModel === undefined), children: t('settings.save') })] })] })] })] }));
+    return (_jsxs("div", { className: css.editorRoot, children: [_jsxs("div", { children: [_jsx("h3", { id: "console-defaults-title", children: t('console.defaults.title') }), _jsx("p", { className: css.hint, children: t('console.defaults.subtitle') })] }), _jsxs("form", { className: css.defaults, onSubmit: save, children: [_jsxs("fieldset", { className: css.fields, disabled: disabled, children: [_jsxs("label", { children: [t('console.defaults.engine'), _jsxs("select", { value: engineId, onChange: event => { chooseEngine(event.target.value); }, children: [_jsx("option", { value: "", children: t('console.defaults.follow') }), engines.map(engine => _jsx("option", { value: engine.id, children: engine.name }, engine.id))] })] }), _jsxs("label", { children: [t('console.defaults.model'), _jsxs("select", { value: model, disabled: engineId === '' || modelOptions.length === 0, onChange: event => { chooseModel(event.target.value); }, children: [unresolved && _jsx("option", { value: model, children: t('console.defaults.unavailableModel') }), modelOptions.length === 0 && !unresolved && _jsx("option", { value: "", children: t('console.defaults.noModels') }), modelOptions.map(row => _jsx("option", { value: modelKey(row), children: row.provider === currentEngine?.provider ? row.name : row.provider + ' / ' + row.name }, modelKey(row)))] })] }), _jsxs("label", { children: [t('console.defaults.effort'), _jsxs("select", { value: effort, disabled: !selectedModel || efforts.length === 0, onChange: event => { edit({ effort: event.target.value }); }, children: [_jsx("option", { value: "", children: t('console.defaults.modelDefault') }), efforts.map(level => _jsx("option", { value: level, children: level }, level))] })] }), _jsxs("label", { children: [t('console.defaults.collaboration'), _jsxs("select", { value: collaboration, onChange: event => { edit({ collaboration: event.target.value }); }, children: [_jsx("option", { value: "", children: t('console.defaults.collabUnset') }), _jsx("option", { value: "on", children: t('console.defaults.collabOn') }), _jsx("option", { value: "off", children: t('console.defaults.collabOff') })] })] })] }), _jsxs("div", { className: css.bar, children: [_jsx("p", { className: css.hint, children: t('console.defaults.hint') }), dirty && _jsxs("div", { className: css.actions, children: [_jsx("button", { type: "button", disabled: pending || blocked, onClick: () => { edit({ engineId: initial.engine, model: initial.model, effort: initial.effort, collaboration: initial.collaboration }); }, children: t('settings.cancel') }), _jsx("button", { className: css.primary, disabled: disabled || (engineId !== '' && selectedModel === undefined && !preservingInitial), children: t('settings.save') })] })] })] })] }));
 }
 //# sourceMappingURL=SessionDefaultsEditor.js.map

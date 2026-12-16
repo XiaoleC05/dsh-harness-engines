@@ -29,6 +29,7 @@ export function CollaborationToggle({
   if (team === undefined || addressed || listed) return null
   const locked = lock?.selection != null
   const state = team.enabled ? t('team.on') : t('team.off')
+  const stateLabel = locked ? t('team.stateLocked', { state }) : state
   const toggle = (): void => {
     if (pending || locked) return
     setPending(true)
@@ -42,14 +43,14 @@ export function CollaborationToggle({
   return (
     <span className={css.root}>
       <button type="button" role="switch" className={css.toggle} aria-checked={team.enabled}
-        aria-label={t('team.toggle', { state })} aria-busy={pending || undefined}
+        aria-label={locked ? t('team.toggleLocked', { state }) : t('team.toggle', { state })} aria-busy={pending || undefined}
         disabled={locked || pending} title={locked ? t('team.locked') : t('team.description')}
         onClick={toggle}>
         <span className={css.label}>{t('team.label')}</span>
-        <span className={css.state}>{state}</span>
+        <span className={css.state}>{stateLabel}</span>
       </button>
       {failure !== undefined && <span className={css.error} role="alert" title={t('team.failed', { message: failure })}>
-        {t('team.failedShort')}
+        {t('team.failed', { message: failure })}
       </span>}
     </span>
   )

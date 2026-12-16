@@ -38,6 +38,15 @@ function modelsOf(engine: EngineView | undefined, nativeModels: readonly ModelRo
   return [...rows.values()]
 }
 
+/** Match a saved provider even while its native catalog has not arrived yet. */
+function engineForProvider(provider: string, engines: readonly EngineView[], nativeModels: readonly ModelRow[]): string {
+  if (provider === '') return ''
+  const external = engines.find(engine => engine.id !== NATIVE_ENGINE_ID
+    && providersOf(engine, nativeModels).includes(provider))
+  if (external !== undefined) return external.id
+  return engines.find(engine => engine.id === NATIVE_ENGINE_ID)?.id ?? ''
+}
+
 /** Edit, validate at the host, and persist the defaults applied to a new Session. */
 export function SessionDefaultsEditor({
   defaults, engines, nativeModels, writable, pending, blocked = false, onEdit, onSave, t,
@@ -46,7 +55,7 @@ export function SessionDefaultsEditor({
     const selection = defaults.selection
     const engine = selection === undefined
       ? ''
-      : engines.find(entry => providersOf(entry, nativeModels).includes(selection.provider))?.id ?? ''
+      : engineForProvider(selection.provider, engines, nativeModels)
     return {
       engine,
       model: selection === undefined ? '' : modelKey({ provider: selection.provider, id: selection.model }),
@@ -62,6 +71,8 @@ export function SessionDefaultsEditor({
   const modelOptions = useMemo(() => modelsOf(currentEngine, nativeModels), [currentEngine, nativeModels])
   const selectedModel = modelOptions.find(row => modelKey(row) === model)
   const efforts = selectedModel?.efforts ?? []
+  const unresolved = model !== '' && selectedModel === undefined
+  const preservingInitial = engineId === initial.engine && model === initial.model && defaults.selection !== undefined
   const dirty = engineId !== initial.engine || model !== initial.model
     || effort !== initial.effort || collaboration !== initial.collaboration
   const disabled = blocked || !writable || pending
@@ -91,12 +102,12 @@ export function SessionDefaultsEditor({
 
   const save = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
-    if (disabled || !dirty || (engineId !== '' && selectedModel === undefined)) return
-    const selection = engineId === '' || selectedModel === undefined ? undefined : {
+    if (disabled || !dirty || (engineId !== '' && selectedModel === undefined && !preservingInitial)) return
+    const selection = selectedModel !== undefined ? {
       provider: selectedModel.provider,
       model: selectedModel.id,
       ...effort === '' ? {} : { reasoningEffort: effort },
-    }
+    } : preservingInitial ? defaults.selection : undefined
     void onSave({
       ...selection === undefined ? {} : { selection },
       ...collaboration === '' ? {} : { collaboration: collaboration === 'on' },
@@ -120,7 +131,8 @@ export function SessionDefaultsEditor({
           <label>{t('console.defaults.model')}
             <select value={model} disabled={engineId === '' || modelOptions.length === 0}
               onChange={event => { chooseModel(event.target.value) }}>
-              {modelOptions.length === 0 && <option value="">{t('console.defaults.needEngine')}</option>}
+              {unresolved && <option value={model}>{t('console.defaults.unavailableModel')}</option>}
+              {modelOptions.length === 0 && !unresolved && <option value="">{t('console.defaults.noModels')}</option>}
               {modelOptions.map(row => <option key={modelKey(row)} value={modelKey(row)}>
                 {row.provider === currentEngine?.provider ? row.name : row.provider + ' / ' + row.name}
               </option>)}
@@ -148,7 +160,7 @@ export function SessionDefaultsEditor({
               onClick={() => { edit({ engineId: initial.engine, model: initial.model, effort: initial.effort, collaboration: initial.collaboration }) }}>
               {t('settings.cancel')}
             </button>
-            <button className={css.primary} disabled={disabled || (engineId !== '' && selectedModel === undefined)}>
+            <button className={css.primary} disabled={disabled || (engineId !== '' && selectedModel === undefined && !preservingInitial)}>
               {t('settings.save')}
             </button>
           </div>}

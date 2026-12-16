@@ -319,6 +319,8 @@ it('preserves the draft, blocks refresh, and reports conflicts when settings cha
   expect(refresh.disabled).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: zh['settings.cancel'] }))
   await waitFor(() => expect(refresh.disabled).toBe(false))
+  fireEvent.click(refresh)
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
 })
 
 it('keeps the editor mounted while switching tabs so unsaved drafts survive', async () => {
