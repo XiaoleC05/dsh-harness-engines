@@ -1,7 +1,7 @@
 {
   "name": "dsh-harness-engine-claude",
   "description": "Claude Code engine for the harness: one persistent stream-json conversation per Session",
-  "version": "0.3.0-alpha.1",
+  "version": "0.3.0-alpha.2",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",
