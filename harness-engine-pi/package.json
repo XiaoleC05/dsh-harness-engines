@@ -1,7 +1,7 @@
 {
   "name": "dsh-harness-engine-pi",
   "description": "Pi Coding Agent engine for DeepSeek Harness with persistent RPC sessions",
-  "version": "0.2.3-alpha.4",
+  "version": "0.2.3-alpha.5",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",
