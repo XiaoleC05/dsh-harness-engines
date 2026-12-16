@@ -23,45 +23,53 @@ function props(options: { enabled?: boolean; locked?: boolean; subagent?: boolea
   } as unknown as CollaborationToggleProps
 }
 
-it('shows the teamwork state outside the model menu and toggles it directly', async () => {
+it('shows only an icon switch while off and expands the state while enabled', async () => {
   const setTeamMode = vi.fn(async () => null as string | null)
-  const p = props({ enabled: false, setTeamMode })
-  render(<CollaborationToggle {...p} />)
-  const toggle = screen.getByRole('switch', { name: '协作模式：关闭' }) as HTMLButtonElement
-  expect(toggle.getAttribute('aria-checked')).toBe('false')
-  fireEvent.click(toggle)
+  render(<CollaborationToggle {...props({ enabled: false, setTeamMode })} />)
+  const off = screen.getByRole('switch', { name: '协作模式：关闭' }) as HTMLButtonElement
+  expect(off.textContent).toBe('')
+  expect(off.title).toBe(zh['team.turnOn'])
+  expect(screen.queryByText(zh['team.label'])).toBeNull()
+  fireEvent.click(off)
   await waitFor(() => expect(setTeamMode).toHaveBeenCalledExactlyOnceWith('root', true))
-  await waitFor(() => expect(toggle.disabled).toBe(false))
+  await waitFor(() => expect(off.disabled).toBe(false))
   cleanup()
-  const on = props({ enabled: true, setTeamMode })
-  render(<CollaborationToggle {...on} />)
-  fireEvent.click(screen.getByRole('switch', { name: '协作模式：开启' }))
+  render(<CollaborationToggle {...props({ enabled: true, setTeamMode })} />)
+  const on = screen.getByRole('switch', { name: '协作模式：开启' })
+  expect(on.textContent).toContain('协作模式')
+  expect(on.textContent).toContain('已开启')
+  expect(on.title).toBe(zh['team.turnOff'])
+  fireEvent.click(on)
   await waitFor(() => expect(setTeamMode).toHaveBeenLastCalledWith('root', false))
 })
 
-it('disables the switch when the Session is locked', () => {
+it('replaces the switch with a readable locked badge when teamwork is on', () => {
   const p = props({ locked: true, enabled: true })
   render(<CollaborationToggle {...p} />)
-  const toggle = screen.getByRole('switch', { name: '协作模式：开启，已锁定' }) as HTMLButtonElement
-  expect(toggle.disabled).toBe(true)
-  expect(toggle.title).toBe(zh['team.locked'])
-  expect(toggle.textContent).toContain('开启 · 已锁定')
-  fireEvent.click(toggle)
+  expect(screen.queryByRole('switch')).toBeNull()
+  const badge = screen.getByRole('status', { name: '协作模式：开启，已锁定' })
+  expect(badge.tagName).toBe('SPAN')
+  expect(badge.textContent).toContain('协作模式')
+  expect(badge.textContent).toContain('已开启')
+  expect(badge.title).toBe(zh['team.locked'])
+  expect(badge.querySelectorAll('svg')).toHaveLength(2)
+  const description = document.getElementById(badge.getAttribute('aria-describedby') ?? '')
+  expect(description?.textContent).toBe(zh['team.locked'])
   expect(p.setTeamMode).not.toHaveBeenCalled()
 })
 
-it('hides the switch for subagent Sessions and when the Team projection is absent', () => {
-  for (const variant of [{ subagent: true }, { listed: true }, { hidden: true }]) {
-    const p = props(variant)
-    render(<CollaborationToggle {...p} />)
+it('hides the control for subagents, hidden Team projections, and locked-off Sessions', () => {
+  for (const variant of [{ subagent: true }, { listed: true }, { hidden: true }, { locked: true, enabled: false }]) {
+    render(<CollaborationToggle {...props(variant)} />)
     expect(screen.queryByRole('switch')).toBeNull()
+    expect(screen.queryByRole('status')).toBeNull()
     cleanup()
   }
 })
 
-it('keeps the last state and reports a short failure when saving fails', async () => {
-  const p = props({ enabled: false, setTeamMode: vi.fn(async () => 'team/locked: leave this Session') })
-  render(<CollaborationToggle {...p} />)
+it('keeps the last state and reports the full failure text when saving fails', async () => {
+  const setTeamMode = vi.fn(async () => 'team/locked: leave this Session')
+  render(<CollaborationToggle {...props({ enabled: false, setTeamMode })} />)
   fireEvent.click(screen.getByRole('switch', { name: '协作模式：关闭' }))
   const alert = await screen.findByRole('alert')
   expect(alert.textContent).toBe('无法保存协作模式：team/locked: leave this Session')

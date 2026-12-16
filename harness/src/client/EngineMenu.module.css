@@ -19,9 +19,11 @@
 }
 
 .summary:disabled {
-  opacity: 0.5;
+  color: var(--dsw-alias-label-secondary);
   cursor: default;
 }
+
+.summary:disabled .value { color: var(--dsw-alias-label-secondary); }
 
 .summary:focus-visible {
   outline: none;
@@ -39,6 +41,22 @@
 .value,
 .chevron,
 .check {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.locked {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.lock {
+  width: 12px;
+  height: 12px;
   flex: none;
   color: var(--dsw-alias-label-tertiary);
 }
@@ -76,7 +94,7 @@
 }
 
 .option:disabled {
-  opacity: 0.5;
+  color: var(--dsw-alias-label-secondary);
   cursor: default;
 }
 

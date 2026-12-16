@@ -4,6 +4,9 @@ import { useState } from 'react';
 import { IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import { ENGINE_PANE_KEY, activeEngine, pickEngine } from "./route.js";
 import css from './EngineMenu.module.css';
+function LockMark() {
+    return (_jsxs("svg", { className: css.lock, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", "aria-hidden": "true", children: [_jsx("rect", { x: "3.5", y: "7", width: "9", height: "6.5", rx: "1.6" }), _jsx("path", { d: "M5.5 7V5.1a2.5 2.5 0 0 1 5 0V7" })] }));
+}
 /**
  * Show the current engine and open its list.
  * @param props - roster, pane navigation, and locale.
@@ -19,7 +22,7 @@ export function EngineRow({ useProjection, useCatalog, locked, openPane, t }) {
     const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider ?? catalog?.default?.provider);
     if (engines.length === 0 || active === undefined)
         return null;
-    return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, disabled: locked || !!lock?.selection, title: lock?.selection ? t('panel.locked') : undefined, "aria-label": t('engine.aria', { engine: active.name }), onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), lock?.selection ? _jsx("span", { className: css.value, children: t('engine.locked') })
+    return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, disabled: locked || !!lock?.selection, title: lock?.selection ? t('panel.locked') : undefined, "aria-label": t(lock?.selection ? 'engine.ariaLocked' : 'engine.aria', { engine: active.name }), onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), lock?.selection ? _jsxs("span", { className: css.locked, children: [_jsx(LockMark, {}), t('engine.locked')] })
                 : _jsx(IconChevronRightOutlineRegular, { className: css.chevron, "aria-hidden": "true" })] }));
 }
 /**

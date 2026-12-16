@@ -126,9 +126,10 @@ export function apply(ctx: Context): void {
   }, SessionRouteLabel))
   registerContextReadings(ctx)
   registerActivities(ctx)
-  ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
-    name: 'conversation.input.left',
+  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+    name: 'conversation.composer.dock',
     id: 'harness-team',
+    order: 2,
     locale: NS,
     inject: (): CollaborationToggleInjected => ({ setTeamMode }),
   }, CollaborationToggle))

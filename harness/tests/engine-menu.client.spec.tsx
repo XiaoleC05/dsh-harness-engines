@@ -102,10 +102,11 @@ it('respects the session lock even when the host menu allows selection', () => {
     : project(key as 'harnessEngines')) as EnginePaneProps['useProjection']
   render(<EngineRow {...rowProps()} useProjection={locked} />)
   render(<EnginePane {...props} useProjection={locked} />)
-  const row = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code' })
+  const row = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已锁定' })
   expect(row.hasAttribute('disabled')).toBe(true)
   expect(row.title).toBe(zh['panel.locked'])
   expect(row.textContent).toContain('已锁定')
+  expect(row.querySelector('svg')).not.toBeNull()
   const target = screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' })
   expect(target.hasAttribute('disabled')).toBe(true)
   fireEvent.click(target)
