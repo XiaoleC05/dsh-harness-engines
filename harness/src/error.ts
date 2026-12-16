@@ -18,6 +18,7 @@ export function useHostLlmError(errorClass: typeof LlmError): void {
  * Every {@link HarnessEngineError} code:
  * - `HARNESS_MODEL_LOCKED` — a model step or selection names another route than the Session's binding; start a new
  *   Session to use another harness or model.
+ * - `HARNESS_CONFIG_LOCKED` — a Session-bound setting, such as agent teamwork, cannot change after the first binding.
  * - `HARNESS_COMPOSITION_MISMATCH` — the Session's preset and model belong to different engines; choose a model of
  *   the preset's engine, or another preset, before the first message.
  * - `HARNESS_ENGINE_INVALID` — an engine registration conflicts with another engine or names an unlisted model.
@@ -35,6 +36,7 @@ export function useHostLlmError(errorClass: typeof LlmError): void {
  */
 export const HARNESS_ERROR_CODES = [
   'HARNESS_MODEL_LOCKED',
+  'HARNESS_CONFIG_LOCKED',
   'HARNESS_COMPOSITION_MISMATCH',
   'HARNESS_ENGINE_INVALID',
   'HARNESS_ENGINE_UNAVAILABLE',

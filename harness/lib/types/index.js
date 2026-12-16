@@ -166,6 +166,7 @@ export class HarnessService extends Service {
                 release();
             releases.clear();
         });
+        this.guardTeamChanges(ctx);
         ctx.on('agent/disposed', ({ agent }) => {
             releases.get(agent)?.();
             releases.delete(agent);
@@ -586,6 +587,37 @@ export class HarnessService extends Service {
         return {
             reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。`,
         };
+    }
+    /** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
+    guardTeamChanges(ctx) {
+        const inject = ctx.inject;
+        inject.call(ctx, ['agentTeams'], (scope) => {
+            const raw = scope.get('agentTeams');
+            if (raw === undefined || typeof raw.setEnabled !== 'function')
+                return;
+            const team = raw;
+            const original = team.setEnabled;
+            const descriptor = Object.getOwnPropertyDescriptor(team, 'setEnabled');
+            const guarded = async (agent, enabled, signal) => {
+                const binding = this.bindingOf(agent.session);
+                if (binding !== null) {
+                    const current = typeof team.isEnabled === 'function' ? team.isEnabled(agent) : undefined;
+                    if (current === undefined || current !== enabled) {
+                        throw new HarnessEngineError(`当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法切换协作模式。请新建会话。`, 'HARNESS_CONFIG_LOCKED');
+                    }
+                }
+                return await original.call(team, agent, enabled, signal);
+            };
+            team.setEnabled = guarded;
+            scope.effect(() => () => {
+                if (team.setEnabled !== guarded)
+                    return;
+                if (descriptor !== undefined)
+                    Object.defineProperty(team, 'setEnabled', descriptor);
+                else
+                    Reflect.deleteProperty(team, 'setEnabled');
+            }, 'harness team guard');
+        });
     }
 }
 export default HarnessService;

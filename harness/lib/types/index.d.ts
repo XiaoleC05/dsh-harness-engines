@@ -303,6 +303,8 @@ export declare class HarnessService extends Service {
     private guardStep;
     private bind;
     private refusal;
+    /** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
+    private guardTeamChanges;
 }
 export default HarnessService;
 //# sourceMappingURL=index.d.ts.map

@@ -10,6 +10,7 @@ export declare function useHostLlmError(errorClass: typeof LlmError): void;
  * Every {@link HarnessEngineError} code:
  * - `HARNESS_MODEL_LOCKED` — a model step or selection names another route than the Session's binding; start a new
  *   Session to use another harness or model.
+ * - `HARNESS_CONFIG_LOCKED` — a Session-bound setting, such as agent teamwork, cannot change after the first binding.
  * - `HARNESS_COMPOSITION_MISMATCH` — the Session's preset and model belong to different engines; choose a model of
  *   the preset's engine, or another preset, before the first message.
  * - `HARNESS_ENGINE_INVALID` — an engine registration conflicts with another engine or names an unlisted model.
@@ -25,7 +26,7 @@ export declare function useHostLlmError(errorClass: typeof LlmError): void;
  * - `HARNESS_ENGINE_TURN_FAILED` — the engine reported a failed turn, or its process ended during the turn.
  * - `HARNESS_AUXILIARY_UNAVAILABLE` — an auxiliary or session-less one-shot request reached an engine route, but neither an explicit `auxiliaryRoute` nor a native host model could answer it.
  */
-export declare const HARNESS_ERROR_CODES: readonly ["HARNESS_MODEL_LOCKED", "HARNESS_COMPOSITION_MISMATCH", "HARNESS_ENGINE_INVALID", "HARNESS_ENGINE_UNAVAILABLE", "HARNESS_ENGINE_START_FAILED", "HARNESS_ENGINE_AUTH_REQUIRED", "HARNESS_ENGINE_SESSION_LOST", "HARNESS_ENGINE_FORK_UNSUPPORTED", "HARNESS_ENGINE_NO_INPUT", "HARNESS_ENGINE_UNSUPPORTED_CONTENT", "HARNESS_ENGINE_TURN_FAILED", "HARNESS_AUXILIARY_UNAVAILABLE"];
+export declare const HARNESS_ERROR_CODES: readonly ["HARNESS_MODEL_LOCKED", "HARNESS_CONFIG_LOCKED", "HARNESS_COMPOSITION_MISMATCH", "HARNESS_ENGINE_INVALID", "HARNESS_ENGINE_UNAVAILABLE", "HARNESS_ENGINE_START_FAILED", "HARNESS_ENGINE_AUTH_REQUIRED", "HARNESS_ENGINE_SESSION_LOST", "HARNESS_ENGINE_FORK_UNSUPPORTED", "HARNESS_ENGINE_NO_INPUT", "HARNESS_ENGINE_UNSUPPORTED_CONTENT", "HARNESS_ENGINE_TURN_FAILED", "HARNESS_AUXILIARY_UNAVAILABLE"];
 /** One code from {@link HARNESS_ERROR_CODES}. */
 export type HarnessErrorCode = typeof HARNESS_ERROR_CODES[number];
 /** Harness failure carrying a stable {@link HarnessErrorCode}. */

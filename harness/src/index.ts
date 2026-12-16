@@ -97,6 +97,12 @@ interface EngineEntry {
   readonly route: EngineRoute
 }
 
+/** The optional Host-team face this plugin locks after a Session binds. */
+interface TeamControl {
+  setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
+  isEnabled?(agent: Agent): boolean
+}
+
 /** A provider, model, and optional effort, whether branded by the Agent model API or plain from a Remote request. */
 interface RouteChoice {
   readonly provider: string
@@ -238,6 +244,7 @@ export class HarnessService extends Service {
       for (const release of releases.values()) release()
       releases.clear()
     })
+    this.guardTeamChanges(ctx)
     ctx.on('agent/disposed', ({ agent }) => {
       releases.get(agent)?.()
       releases.delete(agent)
@@ -631,6 +638,37 @@ export class HarnessService extends Service {
     return {
       reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。`,
     }
+  }
+
+  /** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
+  private guardTeamChanges(ctx: Context): void {
+    const inject = ctx.inject as unknown as (deps: readonly string[], callback: (scope: Context) => void) => unknown
+    inject.call(ctx, ['agentTeams'], (scope) => {
+      const raw = scope.get('agentTeams' as never) as TeamControl | undefined
+      if (raw === undefined || typeof raw.setEnabled !== 'function') return
+      const team = raw as TeamControl & { setEnabled: TeamControl['setEnabled'] }
+      const original = team.setEnabled
+      const descriptor = Object.getOwnPropertyDescriptor(team, 'setEnabled')
+      const guarded: TeamControl['setEnabled'] = async (agent, enabled, signal) => {
+        const binding = this.bindingOf(agent.session)
+        if (binding !== null) {
+          const current = typeof team.isEnabled === 'function' ? team.isEnabled(agent) : undefined
+          if (current === undefined || current !== enabled) {
+            throw new HarnessEngineError(
+              `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法切换协作模式。请新建会话。`,
+              'HARNESS_CONFIG_LOCKED',
+            )
+          }
+        }
+        return await original.call(team, agent, enabled, signal)
+      }
+      team.setEnabled = guarded
+      scope.effect(() => () => {
+        if (team.setEnabled !== guarded) return
+        if (descriptor !== undefined) Object.defineProperty(team, 'setEnabled', descriptor)
+        else Reflect.deleteProperty(team, 'setEnabled')
+      }, 'harness team guard')
+    })
   }
 
 }
