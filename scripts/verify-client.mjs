@@ -49,10 +49,12 @@ const faceOf = key => faces[key]
 const session = { ...createSnapshotStore({ running: false, blank: true }), projections: { faceOf } }
 const binding = { sessionId: 'test', ctx, session }
 const selected = []
+const teamCalls = []
 const remote = {
   $on: () => () => {},
   models: { catalog: async () => ({ ok: true, value: { groups, failures: [] } }) },
   session: { selectModel: async payload => { selected.push(payload); return { ok: true } } },
+  agentTeams: { setEnabled: async (sessionId, enabled) => { teamCalls.push([sessionId, enabled]); return { ok: true } } },
   subagents: {},
 }
 const commands = new Map()
@@ -62,6 +64,7 @@ let polls = 0
 let processState = { engine: 'Pi', contextUsed: 101, contextWindow: 32000, children: 1, busy: true }
 const services = {
   remote, 'remote.session': remote.session, 'remote.models': remote.models, 'remote.subagents': remote.subagents,
+  'remote.agentTeams': remote.agentTeams,
   sessions: { scope: () => ctx, binding: () => binding, subagentAddress: () => undefined },
   connection: { rpc: { async call(_channel, action) {
     if (action === 'roster') return { ok: true, value: roster }
@@ -81,6 +84,13 @@ try {
   await ctx.plugin(picker)
   const plugin = ctx.plugin(harness)
   await plugin
+  const teamSlot = slots.get('conversation.input.left')
+  assert.ok(teamSlot, '协作模式开关槽没有注册')
+  const teamFace = teamSlot.inject('test')
+  await teamFace.setTeamMode('test', true)
+  assert.deepEqual(teamCalls, [['test', true]])
+  assert.ok(slots.has('harness.panel'), '引擎控制台槽没有注册')
+  assert.ok(slots.has('conversation.input.model.options'), '引擎菜单行没有注册')
   const command = commands.get('model').ui
   const menu = slots.get('conversation.input.model').inject(binding.sessionId)
   const ids = async () => (await command.options(binding)).map(item => item.id)
