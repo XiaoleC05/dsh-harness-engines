@@ -23,8 +23,20 @@ export const preferenceSchema = schema.array(schema.object({
         inputModalities: schema.array(schema.union(['text', 'image'])).default(['text']),
     })).default([]),
 })).default([]).volatile();
+export const sessionDefaultsSchema = schema.object({
+    selection: schema.union([
+        schema.object({ provider: label, model: label, reasoningEffort: schema.string().min(1).max(256) }),
+        schema.const(undefined),
+    ]),
+    collaboration: schema.boolean(),
+}).default(undefined).volatile();
 const name = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f]+$/u);
 const fallback = z.object({ provider: name, model: name, automatic: z.boolean().exactOptional() }).strict();
+const selection = z.object({ provider: name, model: name, reasoningEffort: name.exactOptional() }).strict();
+const sessionDefaults = z.object({
+    selection: selection.exactOptional(),
+    collaboration: z.boolean().exactOptional(),
+}).strict();
 const request = z.object({
     revision: z.number().int().nonnegative(),
     preferences: z.object({
@@ -41,6 +53,10 @@ const request = z.object({
             inputModalities: z.array(z.enum(['text', 'image'])).max(2).exactOptional(),
         }).strict()).max(512),
     }).strict(),
+}).strict();
+const defaultsRequest = z.object({
+    revision: z.number().int().nonnegative(),
+    sessionDefaults,
 }).strict();
 export function validPreferences(value, source) {
     if (!source)
@@ -217,10 +233,25 @@ export function mountEngineSettings(ctx, source) {
                     signal.throwIfAborted();
                     await forms.update(ns, { enginePreferences: rows }, expected);
                 }
+                else if (method === 'save-session-defaults') {
+                    const parsed = defaultsRequest.safeParse(payload);
+                    if (!parsed.success)
+                        return fail('invalid');
+                    if (!forms?.writable)
+                        return fail('readonly');
+                    if (revision() !== parsed.data.revision)
+                        return fail('conflict');
+                    if (!await source.validateSessionDefaults(parsed.data.sessionDefaults))
+                        return fail('invalid');
+                    signal.throwIfAborted();
+                    await forms.update(ns, { sessionDefaults: parsed.data.sessionDefaults }, parsed.data.revision);
+                    await source.reconcileSessionDefaults(parsed.data.sessionDefaults);
+                }
                 else if (method !== 'load')
                     return { ok: true, value: await source.operate(method, payload, signal) };
                 const doc = {
-                    ...source.read(), revision: revision(), providers: await readSwitch(), canOpenSwitch: !!switchLauncher(),
+                    ...source.read(), sessionDefaults: source.sessionDefaults() ?? {},
+                    revision: revision(), providers: await readSwitch(), canOpenSwitch: !!switchLauncher(),
                 };
                 return { ok: true, value: doc };
             }

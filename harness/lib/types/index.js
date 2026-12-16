@@ -17,7 +17,7 @@ import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { appendHostRecord, prepareHostRuntime } from "./host.js";
 import { EngineRoute } from "./engine.js";
-import { configuredEngine, customEngineSchema, modelRows, mountEngineSettings, preferenceSchema, validPreferences } from "./engine-settings.js";
+import { configuredEngine, customEngineSchema, modelRows, mountEngineSettings, preferenceSchema, sessionDefaultsSchema, validPreferences } from "./engine-settings.js";
 import { HarnessEngineError, stepFailure } from "./error.js";
 import { BOUND_RECORD, bindingProjection, DELIVERED_RECORD, enginesProjection, ENGINE_SESSION_RECORD, engineSessionsProjection, } from "./records.js";
 import { HarnessMcpBridge } from "./mcp.js";
@@ -48,6 +48,7 @@ export class HarnessService extends Service {
     static Config = z.object({
         enginePreferences: preferenceSchema,
         customEngines: customEngineSchema,
+        sessionDefaults: sessionDefaultsSchema,
         nativeDefault: z.union([z.object({
                 provider: z.string().min(1).required(),
                 model: z.string().min(1).required(),
@@ -98,6 +99,9 @@ export class HarnessService extends Service {
             operate: (method, payload, signal) => this.operate(method, payload, signal),
             processStatus: sessionId => this.processStatus(sessionId),
             preferences: () => this.config.enginePreferences.get(),
+            sessionDefaults: () => this.sessionDefaults(),
+            validateSessionDefaults: value => this.validateSessionDefaults(value),
+            reconcileSessionDefaults: value => this.reconcileSessionDefaults(value),
             read: () => ({ engines: this.roster().engines.map(choice => {
                     const source = this.engines.get(choice.id)?.source;
                     return {
@@ -158,7 +162,11 @@ export class HarnessService extends Service {
                 });
             }
         };
-        ctx.on('agent/created', ({ agent }) => { guard(agent); });
+        this.guardTeamChanges(ctx);
+        ctx.on('agent/created', async ({ agent, source, signal }) => {
+            guard(agent);
+            await this.applySessionDefaults(agent, source, signal);
+        });
         for (const agent of ctx.agents.list())
             guard(agent);
         ctx.effect(() => () => {
@@ -166,7 +174,6 @@ export class HarnessService extends Service {
                 release();
             releases.clear();
         });
-        this.guardTeamChanges(ctx);
         ctx.on('agent/disposed', ({ agent }) => {
             releases.get(agent)?.();
             releases.delete(agent);
@@ -587,6 +594,83 @@ export class HarnessService extends Service {
         return {
             reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。`,
         };
+    }
+    sessionDefaults() {
+        const value = this.config.sessionDefaults?.get();
+        return value?.selection === undefined && value?.collaboration === undefined ? undefined : value;
+    }
+    async selectionAvailable(selection) {
+        try {
+            const info = await this.owner.llm.resolveModelInfo(selection.provider, selection.model);
+            return selection.reasoningEffort === undefined
+                || info.reasoning?.efforts.some(effort => String(effort.id) === selection.reasoningEffort) === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /** Validate a defaults document saved from the engine console. */
+    async validateSessionDefaults(value) {
+        return value.selection === undefined || await this.selectionAvailable(value.selection);
+    }
+    isBlankRoot(agent) {
+        const header = agent.session.header;
+        if (header.origin !== undefined || header.isSeeded === true || header.parentSession !== undefined)
+            return false;
+        const boundary = this.owner.agents.turnBoundaryOf(agent.session);
+        return boundary.openTurnStartSeq === null && boundary.lastTurn === 0;
+    }
+    /** Re-apply defaults to live blank Sessions after the console saves them, including reused blanks. */
+    async reconcileSessionDefaults(defaults) {
+        if (defaults.selection === undefined && defaults.collaboration === undefined)
+            return;
+        for (const agent of this.owner.agents.list()) {
+            if (this.bindingOf(agent.session) !== null || !this.isBlankRoot(agent))
+                continue;
+            try {
+                await this.applyDefaults(agent, defaults);
+            }
+            catch (error) {
+                this.owner.logger.warn('harness: applying new-session defaults to %s failed: %o', agent.id, error);
+            }
+        }
+    }
+    /** Apply configured defaults to a fresh or resumed blank ordinary Session and bind it before its first turn. */
+    async applySessionDefaults(agent, source, signal) {
+        const defaults = this.sessionDefaults();
+        if (defaults === undefined || (source !== 'startup' && source !== 'resume'))
+            return;
+        if (this.bindingOf(agent.session) !== null || !this.isBlankRoot(agent))
+            return;
+        await this.applyDefaults(agent, defaults, signal);
+    }
+    async applyDefaults(agent, defaults, signal) {
+        const teams = this.owner.get('agentTeams');
+        if (teams !== undefined && defaults.collaboration !== undefined) {
+            try {
+                const current = typeof teams.isEnabled === 'function' ? teams.isEnabled(agent) : false;
+                if (current !== defaults.collaboration)
+                    await teams.setEnabled(agent, defaults.collaboration, signal);
+            }
+            catch (error) {
+                this.owner.logger.warn('harness: applying the new-session teamwork default failed: %o', error);
+            }
+        }
+        if (defaults.selection === undefined)
+            return;
+        if (!(await this.selectionAvailable(defaults.selection))) {
+            this.owner.logger.warn('harness: new-session default %s/%s is unavailable; leaving this Session unbound', defaults.selection.provider, defaults.selection.model);
+            return;
+        }
+        const selection = {
+            provider: defaults.selection.provider,
+            model: defaults.selection.model,
+            ...defaults.selection.reasoningEffort === undefined ? {} : {
+                reasoningEffort: defaults.selection.reasoningEffort,
+            },
+        };
+        agent.model.select(selection);
+        this.bind(agent, selection);
     }
     /** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
     guardTeamChanges(ctx) {

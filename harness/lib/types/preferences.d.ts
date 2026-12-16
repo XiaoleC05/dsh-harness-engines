@@ -95,6 +95,17 @@ export interface EnginePreferences {
     readonly idleTimeoutMs?: number;
     readonly models: readonly ModelRow[];
 }
+/** One complete model route chosen for a new ordinary Session. */
+export interface DefaultSelection {
+    readonly provider: string;
+    readonly model: string;
+    readonly reasoningEffort?: string;
+}
+/** Defaults applied once when a new ordinary Session is created. */
+export interface NewSessionDefaults {
+    readonly selection?: DefaultSelection;
+    readonly collaboration?: boolean;
+}
 export interface EngineView {
     readonly id: string;
     readonly name: string;
@@ -113,6 +124,8 @@ export interface SwitchProvider {
 }
 export interface EngineDocument {
     readonly engines: readonly EngineView[];
+    /** Defaults for new ordinary Sessions; absent or empty when nothing is configured. */
+    readonly sessionDefaults?: NewSessionDefaults;
     readonly revision: number | null;
     readonly providers: readonly SwitchProvider[];
     readonly canOpenSwitch: boolean;
@@ -121,6 +134,7 @@ export interface EngineActions {
     request?: (method: string, data?: unknown, signal?: AbortSignal) => Promise<unknown>;
     load(): Promise<EngineDocument>;
     save(preferences: EnginePreferences, revision: number): Promise<EngineDocument>;
+    saveSessionDefaults(defaults: NewSessionDefaults, revision: number): Promise<EngineDocument>;
     openSwitch(): Promise<void>;
 }
 //# sourceMappingURL=preferences.d.ts.map

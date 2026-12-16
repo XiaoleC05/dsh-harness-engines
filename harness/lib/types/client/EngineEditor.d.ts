@@ -6,9 +6,10 @@ type EditorProps = PropsLocale<typeof NS> & {
     models: readonly ModelRow[];
     writable: boolean;
     pending: boolean;
+    blocked?: boolean;
     onEdit(dirty: boolean): void;
     onSave(value: EnginePreferences): Promise<boolean>;
 };
-export declare function EngineEditor({ engine, models, writable, pending, onEdit, onSave, t }: EditorProps): import("react").JSX.Element;
+export declare function EngineEditor({ engine, models, writable, pending, blocked, onEdit, onSave, t }: EditorProps): import("react").JSX.Element;
 export {};
 //# sourceMappingURL=EngineEditor.d.ts.map

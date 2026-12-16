@@ -8,7 +8,7 @@ import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@d
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {
-  CheckRow, EngineActions, EngineDocument, EnginePreferences, EngineView, ModelRow, RunSnapshot, TurnMetrics,
+  CheckRow, EngineActions, EngineDocument, EnginePreferences, EngineView, ModelRow, NewSessionDefaults, RunSnapshot, TurnMetrics,
 } from '../preferences.ts'
 import { activeEngine, contextWindowOf, NATIVE_ENGINE_ID, type ModelCatalogSnapshot } from './route.ts'
 import {
@@ -17,6 +17,7 @@ import {
 } from './console-state.ts'
 import { Operations } from './Operations.tsx'
 import { EngineEditor } from './EngineEditor.tsx'
+import { SessionDefaultsEditor } from './SessionDefaultsEditor.tsx'
 import type { NS, HarnessKey } from './locales.ts'
 import type {} from './projections.ts'
 import type {} from './panel-slots.ts'
@@ -78,7 +79,8 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
   const [loadError, setLoadError] = useState<string>()
   const [focus, setFocus] = useState<string>()
   const [pending, setPending] = useState(false)
-  const [editing, setEditing] = useState(false)
+  const [dirtySource, setDirtySource] = useState<'engine' | 'defaults' | null>(null)
+  const editing = dirtySource !== null
   const [notice, setNotice] = useState<HarnessKey>()
   const [error, setError] = useState<HarnessKey>()
   const [overviewData, setOverviewData] = useState<OverviewData>()
@@ -248,6 +250,7 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
         return {
           id: model.id, name: model.name, provider: group.id,
           ...limit && { contextWindow: limit },
+          ...model.reasoning?.efforts.length && { efforts: model.reasoning.efforts.map(level => String(level.id)) },
           ...model.reasoning?.defaultEffort && { defaultEffort: model.reasoning.defaultEffort },
         }
       }) : []), [engines, catalog?.groups])
@@ -284,7 +287,7 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
       setDoc(next)
       setDocVersion(value => value + 1)
       setNotice('settings.saved')
-      setEditing(false)
+      setDirtySource(source => source === 'engine' ? null : source)
       setOverviewNonce(value => value + 1)
       return true
     } catch (reason) {
@@ -305,6 +308,29 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
     try { await actions.openSwitch() }
     catch { if (mounted.current) setError('settings.openError') }
     finally { if (mounted.current) setPending(false) }
+  }
+
+  const saveDefaults = async (sessionDefaults: NewSessionDefaults): Promise<boolean> => {
+    if (pending || doc?.revision == null) return false
+    setPending(true)
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      const next = await actions.saveSessionDefaults(sessionDefaults, doc.revision)
+      if (!mounted.current) return false
+      setDoc(next)
+      setDocVersion(value => value + 1)
+      setNotice('settings.saved')
+      setDirtySource(source => source === 'defaults' ? null : source)
+      return true
+    } catch (reason) {
+      if (!mounted.current) return false
+      const code = errorCode(reason)
+      setError(code === 'conflict' ? 'settings.conflict' : code === 'invalid' ? 'console.defaults.invalid' : 'settings.saveError')
+      return false
+    } finally {
+      if (mounted.current) setPending(false)
+    }
   }
 
   const openTask = async (task: RunSnapshot['tasks'][number]) => {
@@ -694,6 +720,16 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
           <h2>{t('console.engines.title')}</h2>
           <p>{t('console.engines.subtitle')}</p>
         </header>
+        {doc && <section className={`${ui.card} ${ui.defaultsCard}`} aria-labelledby="console-defaults-title">
+          <SessionDefaultsEditor key={'defaults/' + String(doc.revision) + '/' + String(docVersion)}
+            defaults={doc.sessionDefaults ?? {}} engines={doc.engines} nativeModels={nativeRows}
+            writable={doc.revision !== null} pending={pending} blocked={dirtySource === 'engine'}
+            onEdit={dirty => {
+              setDirtySource(source => dirty ? 'defaults' : source === 'defaults' ? null : source)
+              setNotice(undefined)
+              if (error !== 'settings.conflict') setError(undefined)
+            }} onSave={saveDefaults} t={t} />
+        </section>}
         {!doc ? (
           <div className={`${ui.card} ${ui.placeholder}`}>
             <p>{docPending ? t('settings.loading') : t('console.engines.unavailable')}</p>
@@ -744,10 +780,10 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
               {notice && <p role="status" className={ui.notice}>{t(notice)}</p>}
               <EngineEditor key={current.id + '/' + String(doc.revision) + '/' + String(docVersion)}
                 engine={current} models={current.id === NATIVE_ENGINE_ID ? nativeRows : current.models}
-                writable={doc.revision !== null} pending={pending} onSave={save}
+                writable={doc.revision !== null} pending={pending} blocked={dirtySource === 'defaults'} onSave={save}
                 onEdit={dirty => {
                   if (dirty) setFocus(current.id)
-                  setEditing(dirty)
+                  setDirtySource(source => dirty ? 'engine' : source === 'engine' ? null : source)
                   setNotice(undefined)
                   if (error !== 'settings.conflict') setError(undefined)
                 }} t={t} />

@@ -1,7 +1,7 @@
 /** Live, per-profile overrides. Engine credentials and executable arguments stay on the host. */
 import type { Context } from '@deepseek-ai/cordis';
 import schema from '@deepseek-ai/schemastery';
-import { type EngineDocument, type EnginePreferences, type EngineProcessStatus, type CustomEngine, type ModelRow } from './preferences.ts';
+import { type EngineDocument, type EnginePreferences, type EngineProcessStatus, type CustomEngine, type ModelRow, type NewSessionDefaults } from './preferences.ts';
 import type { HarnessEngine } from './types.ts';
 export declare const customEngineSchema: schema<NoInfer<({
     id?: string | null;
@@ -76,6 +76,7 @@ export declare const preferenceSchema: schema<NoInfer<({
         inputModalities: schema<("text" | "image")[], ("text" | "image")[], "defined">;
     }>>[], "defined">;
 }>>[]>, "volatile-defined">;
+export declare const sessionDefaultsSchema: schema<NoInfer<NewSessionDefaults | undefined>, NoInfer<NewSessionDefaults | undefined>, "volatile-defined">;
 export declare function validPreferences(value: EnginePreferences, source: HarnessEngine | undefined): boolean;
 /** Only model facts go over the wire, including for third-party engines. */
 export declare function modelRows(engine: HarnessEngine): ModelRow[];
@@ -86,7 +87,10 @@ interface SettingsSource {
     roster(): unknown;
     read(): Pick<EngineDocument, 'engines'>;
     validate(value: EnginePreferences): Promise<boolean>;
+    validateSessionDefaults(value: NewSessionDefaults): Promise<boolean>;
+    reconcileSessionDefaults(value: NewSessionDefaults): Promise<void>;
     preferences(): readonly EnginePreferences[];
+    sessionDefaults(): NewSessionDefaults | undefined;
     custom(): readonly CustomEngine[];
     canAdd(id: string): boolean;
     operate(method: string, payload: unknown, signal: AbortSignal): Promise<unknown>;

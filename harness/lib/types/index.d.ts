@@ -8,7 +8,7 @@
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { Session } from '@deepseek-ai/dsh-session';
-import type { EnginePreferences, CustomEngine } from './preferences.ts';
+import type { EnginePreferences, CustomEngine, NewSessionDefaults } from './preferences.ts';
 import type { HarnessBinding, HarnessEngine } from './types.ts';
 export { HarnessEngineError } from './error.ts';
 export type { HarnessErrorCode } from './error.ts';
@@ -37,6 +37,8 @@ export interface Config {
     /** Per-engine defaults and model edits in the active desktop profile. */
     enginePreferences?: EnginePreferences[];
     customEngines?: CustomEngine[];
+    /** Defaults applied once to each newly created ordinary Session. */
+    sessionDefaults?: NewSessionDefaults | undefined;
     /**
      * Loopback MCP endpoint that offers Host tools to engine conversations.
      * Enabled unless `enabled` is false; `tools` limits the visible session tools.
@@ -57,6 +59,7 @@ export declare class HarnessService extends Service {
     config: Pick<Config, 'nativeDefault' | 'mcp'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
         customEngines: Volatile<CustomEngine[]>;
+        sessionDefaults?: Volatile<NewSessionDefaults | undefined>;
     };
     static inject: string[];
     static Config: z<Schemastery.ObjectS<NoInfer<{
@@ -133,6 +136,7 @@ export declare class HarnessService extends Service {
             args: z<string[], string[], "defined">;
             model: z<string, string, "defined">;
         }>>[]>, "volatile-defined">;
+        sessionDefaults: z<NoInfer<NewSessionDefaults | undefined>, NoInfer<NewSessionDefaults | undefined>, "volatile-defined">;
         nativeDefault: z<({
             provider?: string | null;
             model?: string | null;
@@ -223,6 +227,7 @@ export declare class HarnessService extends Service {
             args: z<string[], string[], "defined">;
             model: z<string, string, "defined">;
         }>>[]>, "volatile-defined">;
+        sessionDefaults: z<NoInfer<NewSessionDefaults | undefined>, NoInfer<NewSessionDefaults | undefined>, "volatile-defined">;
         nativeDefault: z<({
             provider?: string | null;
             model?: string | null;
@@ -258,6 +263,7 @@ export declare class HarnessService extends Service {
     constructor(ctx: Context, config: Pick<Config, 'nativeDefault' | 'mcp'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
         customEngines: Volatile<CustomEngine[]>;
+        sessionDefaults?: Volatile<NewSessionDefaults | undefined>;
     });
     protected [Service.init](): Promise<void>;
     /**
@@ -303,6 +309,16 @@ export declare class HarnessService extends Service {
     private guardStep;
     private bind;
     private refusal;
+    private sessionDefaults;
+    private selectionAvailable;
+    /** Validate a defaults document saved from the engine console. */
+    validateSessionDefaults(value: NewSessionDefaults): Promise<boolean>;
+    private isBlankRoot;
+    /** Re-apply defaults to live blank Sessions after the console saves them, including reused blanks. */
+    reconcileSessionDefaults(defaults: NewSessionDefaults): Promise<void>;
+    /** Apply configured defaults to a fresh or resumed blank ordinary Session and bind it before its first turn. */
+    private applySessionDefaults;
+    private applyDefaults;
     /** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
     private guardTeamChanges;
 }

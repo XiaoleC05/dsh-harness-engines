@@ -78,6 +78,8 @@ export function apply(ctx: Context): void {
       refresh()
       return result
     },
+    saveSessionDefaults: async (sessionDefaults, revision) =>
+      await request('save-session-defaults', { sessionDefaults, revision }) as EngineDocument,
     openSwitch: async () => { await request('open-switch') },
   }
   refresh()

@@ -1761,11 +1761,28 @@ const preferenceSchema = z$1.array(z$1.object({
 		inputModalities: z$1.array(z$1.union(["text", "image"])).default(["text"])
 	})).default([])
 })).default([]).volatile();
+const sessionDefaultsSchema = z$1.object({
+	selection: z$1.union([z$1.object({
+		provider: label,
+		model: label,
+		reasoningEffort: z$1.string().min(1).max(256)
+	}), z$1.const(void 0)]),
+	collaboration: z$1.boolean()
+}).default(void 0).volatile();
 const name = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f]+$/u);
 const fallback = z.object({
 	provider: name,
 	model: name,
 	automatic: z.boolean().exactOptional()
+}).strict();
+const selection = z.object({
+	provider: name,
+	model: name,
+	reasoningEffort: name.exactOptional()
+}).strict();
+const sessionDefaults = z.object({
+	selection: selection.exactOptional(),
+	collaboration: z.boolean().exactOptional()
 }).strict();
 const request = z.object({
 	revision: z.number().int().nonnegative(),
@@ -1788,6 +1805,10 @@ const request = z.object({
 			inputModalities: z.array(z.enum(["text", "image"])).max(2).exactOptional()
 		}).strict()).max(512)
 	}).strict()
+}).strict();
+const defaultsRequest = z.object({
+	revision: z.number().int().nonnegative(),
+	sessionDefaults
 }).strict();
 function validPreferences(value, source) {
 	if (!source) return value.id === "deepseek-harness" && !value.models.length && value.idleTimeoutMs === void 0;
@@ -1964,6 +1985,15 @@ function mountEngineSettings(ctx, source) {
 					if (preferences.models.length || preferences.preferred || preferences.idleTimeoutMs || preferences.switchName || preferences.fallback) rows.push(preferences);
 					signal.throwIfAborted();
 					await forms.update(ns, { enginePreferences: rows }, expected);
+				} else if (method === "save-session-defaults") {
+					const parsed = defaultsRequest.safeParse(payload);
+					if (!parsed.success) return fail("invalid");
+					if (!forms?.writable) return fail("readonly");
+					if (revision() !== parsed.data.revision) return fail("conflict");
+					if (!await source.validateSessionDefaults(parsed.data.sessionDefaults)) return fail("invalid");
+					signal.throwIfAborted();
+					await forms.update(ns, { sessionDefaults: parsed.data.sessionDefaults }, parsed.data.revision);
+					await source.reconcileSessionDefaults(parsed.data.sessionDefaults);
 				} else if (method !== "load") return {
 					ok: true,
 					value: await source.operate(method, payload, signal)
@@ -1972,6 +2002,7 @@ function mountEngineSettings(ctx, source) {
 					ok: true,
 					value: {
 						...source.read(),
+						sessionDefaults: source.sessionDefaults() ?? {},
 						revision: revision(),
 						providers: await readSwitch(),
 						canOpenSwitch: !!switchLauncher()
@@ -2456,6 +2487,7 @@ var HarnessService = class extends Service {
 	static Config = z$1.object({
 		enginePreferences: preferenceSchema,
 		customEngines: customEngineSchema,
+		sessionDefaults: sessionDefaultsSchema,
 		nativeDefault: z$1.union([z$1.object({
 			provider: z$1.string().min(1).required(),
 			model: z$1.string().min(1).required(),
@@ -2509,6 +2541,9 @@ var HarnessService = class extends Service {
 			operate: (method, payload, signal) => this.operate(method, payload, signal),
 			processStatus: (sessionId) => this.processStatus(sessionId),
 			preferences: () => this.config.enginePreferences.get(),
+			sessionDefaults: () => this.sessionDefaults(),
+			validateSessionDefaults: (value) => this.validateSessionDefaults(value),
+			reconcileSessionDefaults: (value) => this.reconcileSessionDefaults(value),
 			read: () => ({ engines: this.roster().engines.map((choice) => {
 				const source = this.engines.get(choice.id)?.source;
 				return {
@@ -2559,15 +2594,16 @@ var HarnessService = class extends Service {
 				...binding.reasoningEffort ? { reasoningEffort: binding.reasoningEffort } : {}
 			});
 		};
-		ctx.on("agent/created", ({ agent }) => {
+		this.guardTeamChanges(ctx);
+		ctx.on("agent/created", async ({ agent, source, signal }) => {
 			guard(agent);
+			await this.applySessionDefaults(agent, source, signal);
 		});
 		for (const agent of ctx.agents.list()) guard(agent);
 		ctx.effect(() => () => {
 			for (const release of releases.values()) release();
 			releases.clear();
 		});
-		this.guardTeamChanges(ctx);
 		ctx.on("agent/disposed", ({ agent }) => {
 			releases.get(agent)?.();
 			releases.delete(agent);
@@ -2949,6 +2985,67 @@ var HarnessService = class extends Service {
 		const binding = this.bindingOf(agent.session);
 		if (binding === null || sameSelection(binding, selection)) return void 0;
 		return { reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。` };
+	}
+	sessionDefaults() {
+		const value = this.config.sessionDefaults?.get();
+		return value?.selection === void 0 && value?.collaboration === void 0 ? void 0 : value;
+	}
+	async selectionAvailable(selection) {
+		try {
+			const info = await this.owner.llm.resolveModelInfo(selection.provider, selection.model);
+			return selection.reasoningEffort === void 0 || info.reasoning?.efforts.some((effort) => String(effort.id) === selection.reasoningEffort) === true;
+		} catch {
+			return false;
+		}
+	}
+	/** Validate a defaults document saved from the engine console. */
+	async validateSessionDefaults(value) {
+		return value.selection === void 0 || await this.selectionAvailable(value.selection);
+	}
+	isBlankRoot(agent) {
+		const header = agent.session.header;
+		if (header.origin !== void 0 || header.isSeeded === true || header.parentSession !== void 0) return false;
+		const boundary = this.owner.agents.turnBoundaryOf(agent.session);
+		return boundary.openTurnStartSeq === null && boundary.lastTurn === 0;
+	}
+	/** Re-apply defaults to live blank Sessions after the console saves them, including reused blanks. */
+	async reconcileSessionDefaults(defaults) {
+		if (defaults.selection === void 0 && defaults.collaboration === void 0) return;
+		for (const agent of this.owner.agents.list()) {
+			if (this.bindingOf(agent.session) !== null || !this.isBlankRoot(agent)) continue;
+			try {
+				await this.applyDefaults(agent, defaults);
+			} catch (error) {
+				this.owner.logger.warn("harness: applying new-session defaults to %s failed: %o", agent.id, error);
+			}
+		}
+	}
+	/** Apply configured defaults to a fresh or resumed blank ordinary Session and bind it before its first turn. */
+	async applySessionDefaults(agent, source, signal) {
+		const defaults = this.sessionDefaults();
+		if (defaults === void 0 || source !== "startup" && source !== "resume") return;
+		if (this.bindingOf(agent.session) !== null || !this.isBlankRoot(agent)) return;
+		await this.applyDefaults(agent, defaults, signal);
+	}
+	async applyDefaults(agent, defaults, signal) {
+		const teams = this.owner.get("agentTeams");
+		if (teams !== void 0 && defaults.collaboration !== void 0) try {
+			if ((typeof teams.isEnabled === "function" ? teams.isEnabled(agent) : false) !== defaults.collaboration) await teams.setEnabled(agent, defaults.collaboration, signal);
+		} catch (error) {
+			this.owner.logger.warn("harness: applying the new-session teamwork default failed: %o", error);
+		}
+		if (defaults.selection === void 0) return;
+		if (!await this.selectionAvailable(defaults.selection)) {
+			this.owner.logger.warn("harness: new-session default %s/%s is unavailable; leaving this Session unbound", defaults.selection.provider, defaults.selection.model);
+			return;
+		}
+		const selection = {
+			provider: defaults.selection.provider,
+			model: defaults.selection.model,
+			...defaults.selection.reasoningEffort === void 0 ? {} : { reasoningEffort: defaults.selection.reasoningEffort }
+		};
+		agent.model.select(selection);
+		this.bind(agent, selection);
 	}
 	/** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
 	guardTeamChanges(ctx) {

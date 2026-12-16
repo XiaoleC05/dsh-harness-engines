@@ -10,6 +10,7 @@ type EditorProps = PropsLocale<typeof NS> & {
   models: readonly ModelRow[]
   writable: boolean
   pending: boolean
+  blocked?: boolean
   onEdit(dirty: boolean): void
   onSave(value: EnginePreferences): Promise<boolean>
 }
@@ -19,7 +20,7 @@ function matches(row: ModelRow, route: { provider: string; model: string } | nul
   return row.provider === route?.provider && row.id === route.model
 }
 
-export function EngineEditor({ engine, models, writable, pending, onEdit, onSave, t }: EditorProps) {
+export function EngineEditor({ engine, models, writable, pending, blocked = false, onEdit, onSave, t }: EditorProps) {
   const native = engine.id === NATIVE_ENGINE_ID
   const settings = engine.preferences
   const rows = new Map(models.map(row => [key(row), row]))
@@ -45,6 +46,7 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
   }
   const saveEngine = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (blocked) return
     const chosen = rows.get(preferred)
     void onSave({
       id: engine.id, models: settings.models,
@@ -56,6 +58,7 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
   }
   const saveModel = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (blocked) return
     const fields = new FormData(event.currentTarget)
     const field = (name: string) => String(fields.get(name) ?? '').trim()
     const id = field('modelId')
@@ -82,6 +85,7 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
       .then(saved => { if (saved) setEdit(undefined) })
   }
   const remove = (row: ModelRow, original: boolean) => {
+    if (blocked) return
     const { preferred: choice, ...rest } = settings
     void onSave({
       ...rest, ...choice && (original || !matches(row, choice)) && { preferred: choice },
@@ -93,7 +97,7 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
     const override = row && settings.models.some(m => key(m) === key(row))
     return (
       <form className={css.editor} onSubmit={saveModel}>
-        <fieldset className={css.fields} disabled={pending}>
+        <fieldset className={css.fields} disabled={blocked || pending}>
           <label>{t('settings.provider')}
             <select name="provider" defaultValue={row?.provider ?? engine.provider}>
               {(row ? [row.provider] : engine.providers ?? [engine.provider]).map(p => <option key={p}>{p}</option>)}
@@ -122,10 +126,10 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
         {invalid && <p role="alert" className={css.error}>{t(invalid)}</p>}
         <div className={css.actions}>
           {override && <button type="button" className={css.remove}
-            disabled={pending || !writable}
+            disabled={blocked || pending || !writable}
             onClick={() => remove(row, !!original)}>{t(original ? 'settings.reset' : 'settings.remove')}</button>}
-          <button type="button" disabled={pending} onClick={() => editRow()}>{t('settings.cancel')}</button>
-          <button className={css.primary} disabled={pending || !writable}>{t('settings.save')}</button>
+          <button type="button" disabled={blocked || pending} onClick={() => editRow()}>{t('settings.cancel')}</button>
+          <button className={css.primary} disabled={blocked || pending || !writable}>{t('settings.save')}</button>
         </div>
       </form>
     )
@@ -134,7 +138,7 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
     <div className={css.editorRoot}>
       <form className={css.defaults} onSubmit={saveEngine}>
         <h3>{engine.name} · {t('settings.engine')}</h3>
-        <fieldset className={css.fields} disabled={!writable || pending || !!edit}>
+        <fieldset className={css.fields} disabled={blocked || !writable || pending || !!edit}>
           <label>{t('settings.default')}
             <select value={preferred} onChange={e => change(e.target.value, idle)}>
               <option value="">{t('settings.follow')}</option>
@@ -152,14 +156,14 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
         </fieldset>
         <p className={css.hint}>{t('settings.applies')}</p>
         {dirty && <div className={css.actions}>
-          <button type="button" disabled={pending} onClick={() => change(initialKey, initialIdle)}>{t('settings.cancel')}</button>
-          <button className={css.primary} disabled={pending}>{t('settings.save')}</button>
+          <button type="button" disabled={blocked || pending} onClick={() => change(initialKey, initialIdle)}>{t('settings.cancel')}</button>
+          <button className={css.primary} disabled={blocked || pending}>{t('settings.save')}</button>
         </div>}
       </form>
       <section>
         <div className={css.bar}>
           <h3>{t('settings.models')} <span className={css.count}>{list.length}</span></h3>
-          {!native && writable && <button type="button" disabled={pending || !!edit || dirty}
+          {!native && writable && <button type="button" disabled={blocked || pending || !!edit || dirty}
             onClick={() => editRow('add')}>+ {t('settings.add')}</button>}
         </div>
         {edit === 'add' && form()}
@@ -176,7 +180,7 @@ export function EngineEditor({ engine, models, writable, pending, onEdit, onSave
                 {row.defaultEffort && <span className={css.detail}>{row.defaultEffort}</span>}
               </span>
               {matches(row, settings.preferred) && <span className={css.check}>{t('settings.defaultBadge')}</span>}
-              {writable && !native && <button type="button" className={css.quiet} disabled={pending || dirty || !!edit}
+              {writable && !native && <button type="button" className={css.quiet} disabled={blocked || pending || dirty || !!edit}
                 onClick={() => editRow(row)}>{t('settings.edit')}</button>}
             </div>
             {edit && edit !== 'add' && key(row) === key(edit) && form(row)}
