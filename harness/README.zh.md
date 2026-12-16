@@ -48,8 +48,9 @@ kind: "package-reference"
 每个会话的第一个模型步骤追加一条 `plugin:harness/bound` 记录，包含引擎、preset、提供方、模型和显式推理强度。preset 注册表本身已在首轮之后拒绝更换 preset。本服务增加模型锁定：
 
 - provider、model 或推理强度与绑定不同的模型步骤会在 `step/start` 之前以 `HARNESS_MODEL_LOCKED` 失败；Agent 循环把已领取的输入退回 inbox，因此消息保留下来，可在绑定的模型下重试。
-- `api-session/model-selecting` 拒绝不同的选择，因此 `session.selectModel` 在记录任何内容之前以 `session/model-locked` 拒绝。不发出该事件的 Host 仍会在下一步以 `HARNESS_MODEL_LOCKED` 失败。
-- `modelSelectionLock` 投影携带已绑定的选择；Web 模型选择器把该会话的模型显示为只读，并撤下 `/model`。
+- Host 直接调用 `agent.model.select` 时由插件守卫拒绝不同的选择并抛出 `HARNESS_MODEL_LOCKED`；旧版 Host 的 `api-session/model-selecting` 事件也保留拒绝逻辑。原生 Web 模型菜单仍可打开，但不会记录不同的路由。
+- 绑定后协作模式也锁定：`agentTeams.setEnabled` 的修改会以 `HARNESS_CONFIG_LOCKED` 拒绝，不追加新的 `team/mode`。
+- `modelSelectionLock` 投影携带已绑定的选择；本插件的引擎行、引擎面板与协作按钮读取该投影并禁用修改。DSH 0.3.0-rc.3 的原生 Web 菜单不读取该投影，因此不要通过改写 `app.asar` 禁用原生菜单：宿主升级会覆盖补丁，且不同版本通常不兼容。
 
 首轮之前请在输入框旁的模型菜单选择本会话的模型。侧栏「引擎」打开独立的全局控制台，可查看全部会话的活跃任务、引擎健康与最近调用，并保存全局引擎默认模型、空闲释放时间和外部模型设置到当前 profile；它不会改动任何当前会话。「诊断与运维」必须先显式选择目标会话。恢复会话时会从日志中还原绑定，编辑默认值不会改变已有绑定。控制台显示本机 CC Switch 供应商，可打开桌面应用切换。
 

@@ -309,6 +309,31 @@ describe('harness binding', () => {
     expect(ctx.harness.bindingOf(agent.session)).toBeNull()
     expect(ctx.bail('api-session/model-selecting', agent, { provider: 'beta', model: 'b' })).toBeUndefined()
   })
+
+  it('locks agent teamwork as soon as the Session binds', async () => {
+    const { ctx } = await harness()
+    const modes = new WeakMap<Agent, boolean>()
+    const calls: boolean[] = []
+    const teams = {
+      calls,
+      isEnabled: (agent: Agent) => modes.get(agent) === true,
+      async setEnabled(agent: Agent, enabled: boolean) {
+        calls.push(enabled)
+        modes.set(agent, enabled)
+      },
+    }
+    ctx.provide('agentTeams' as never, teams as never)
+    await tick()
+    const agent = await agentOn(ctx, 'team-lock', 'standard', 'alpha', 'a')
+    await teams.setEnabled(agent, true)
+    await send(agent, 'hello')
+    expect(ctx.harness.bindingOf(agent.session)?.model).toBe('a')
+    const before = calls.length
+    await expect(teams.setEnabled(agent, false)).rejects.toMatchObject({ code: 'HARNESS_CONFIG_LOCKED' })
+    expect(teams.isEnabled(agent)).toBe(true)
+    await teams.setEnabled(agent, true)
+    expect(calls).toHaveLength(before + 1)
+  })
 })
 
 describe('harness engines', () => {

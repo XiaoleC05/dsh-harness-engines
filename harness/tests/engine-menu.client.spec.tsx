@@ -118,3 +118,18 @@ it('uses a refreshed custom engine roster without reopening the session', () => 
   render(<EngineRow {...props} useCatalog={select => select(updated)} />)
   expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Demo' })).toBeTruthy()
 })
+
+it('shows the inherited catalog default engine before the first model selection', () => {
+  const props = rowProps('deepseek-official')
+  const inherited = { ...catalog, default: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
+  const blank = Object.assign(props, {
+    useProjection: (key: string) => key === 'harnessEngines' ? { engines } : { lastUsed: null, next: null },
+    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(inherited),
+  })
+  render(<EngineRow {...blank} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code' }).textContent).toContain('Claude Code')
+  cleanup()
+  render(<EnginePane {...blank} selectEngine={vi.fn(async () => null)} />)
+  expect(screen.getByRole('menuitemradio', { name: 'Claude Code' }).getAttribute('aria-checked')).toBe('true')
+  expect(screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' }).getAttribute('aria-checked')).toBe('false')
+})

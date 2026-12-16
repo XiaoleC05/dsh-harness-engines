@@ -13,8 +13,10 @@ export function EngineRow({ useProjection, useCatalog, locked, openPane, t }) {
     const roster = useProjection('harnessEngines');
     const selection = useProjection('modelSelection');
     const lock = useProjection('modelSelectionLock');
-    const engines = useCatalog(catalog => catalog?.engines) ?? roster?.engines ?? [];
-    const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider);
+    const catalog = useCatalog(value => value);
+    const engines = catalog?.engines ?? roster?.engines ?? [];
+    // A blank Session inherits the Host default without a model/selection record.
+    const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider ?? catalog?.default?.provider);
     if (engines.length === 0 || active === undefined)
         return null;
     return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, disabled: locked || !!lock?.selection, title: lock?.selection ? t('panel.locked') : undefined, "aria-label": t('engine.aria', { engine: active.name }), onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), lock?.selection ? _jsx("span", { className: css.value, children: t('engine.locked') })
@@ -29,8 +31,8 @@ export function EnginePane({ useProjection, useCatalog, locked, dismiss, reportF
     const roster = useProjection('harnessEngines');
     const recorded = useProjection('modelSelection')?.next;
     const lock = useProjection('modelSelectionLock');
-    const selection = lock?.selection ?? recorded ?? null;
     const catalog = useCatalog(value => value);
+    const selection = lock?.selection ?? recorded ?? catalog?.default ?? null;
     const engines = catalog?.engines ?? roster?.engines ?? [];
     const active = activeEngine(engines, selection?.provider);
     const [pending, setPending] = useState(false);

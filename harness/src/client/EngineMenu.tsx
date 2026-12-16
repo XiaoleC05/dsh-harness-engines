@@ -38,8 +38,10 @@ export function EngineRow({ useProjection, useCatalog, locked, openPane, t }: En
   const roster = useProjection('harnessEngines')
   const selection = useProjection('modelSelection')
   const lock = useProjection('modelSelectionLock')
-  const engines = useCatalog(catalog => catalog?.engines) ?? roster?.engines ?? []
-  const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider)
+  const catalog = useCatalog(value => value)
+  const engines = catalog?.engines ?? roster?.engines ?? []
+  // A blank Session inherits the Host default without a model/selection record.
+  const active = activeEngine(engines, lock?.selection?.provider ?? selection?.next?.provider ?? catalog?.default?.provider)
   if (engines.length === 0 || active === undefined) return null
   return (
     <button
@@ -71,8 +73,8 @@ export function EnginePane({
   const roster = useProjection('harnessEngines')
   const recorded = useProjection('modelSelection')?.next
   const lock = useProjection('modelSelectionLock')
-  const selection = lock?.selection ?? recorded ?? null
   const catalog = useCatalog(value => value)
+  const selection = lock?.selection ?? recorded ?? catalog?.default ?? null
   const engines = catalog?.engines ?? roster?.engines ?? []
   const active = activeEngine(engines, selection?.provider)
   const [pending, setPending] = useState(false)
