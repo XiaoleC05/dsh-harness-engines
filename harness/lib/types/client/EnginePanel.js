@@ -93,6 +93,8 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
                 return;
             setDoc(next);
             setLoadError(undefined);
+            setError(undefined);
+            setNotice(undefined);
             setDocVersion(value => value + 1);
         }
         catch (reason) {
@@ -501,7 +503,7 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
                                 setNotice(undefined);
                                 if (error !== 'settings.conflict')
                                     setError(undefined);
-                            }, onSave: saveDefaults, t: t }, 'defaults/' + String(doc.revision) + '/' + String(docVersion)) }), !doc ? (_jsx("div", { className: `${ui.card} ${ui.placeholder}`, children: _jsx("p", { children: docPending ? t('settings.loading') : t('console.engines.unavailable') }) })) : current ? (_jsxs("div", { className: ui.enginesLayout, children: [_jsx("div", { className: ui.roster, role: "group", "aria-label": t('console.engines.listAria'), children: _jsx("ul", { className: ui.rosterList, children: doc.engines.map(engine => {
+                            }, onSave: saveDefaults, t: t }, 'defaults/' + String(doc.revision) + '/' + String(docVersion)) }), doc && error && _jsx("p", { role: "alert", className: ui.error, children: t(error) }), doc && notice && _jsx("p", { role: "status", className: ui.notice, children: t(notice) }), !doc ? (_jsx("div", { className: `${ui.card} ${ui.placeholder}`, children: _jsx("p", { children: docPending ? t('settings.loading') : t('console.engines.unavailable') }) })) : current ? (_jsxs("div", { className: ui.enginesLayout, children: [_jsx("div", { className: ui.roster, role: "group", "aria-label": t('console.engines.listAria'), children: _jsx("ul", { className: ui.rosterList, children: doc.engines.map(engine => {
                                         const selected = engine.id === current.id;
                                         const native = engine.id === NATIVE_ENGINE_ID;
                                         const preferred = engine.preferences.preferred;
@@ -515,7 +517,7 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
                                                     setNotice(undefined);
                                                     setError(undefined);
                                                 }, children: [_jsxs("span", { className: ui.rosterTop, children: [_jsx("strong", { children: engine.name }), selected && _jsx("span", { className: ui.currentMark, "aria-hidden": true, children: _jsx(IconCheckOutlineRegular, { size: 15 }) })] }), _jsx("span", { className: ui.rosterRoute, children: route }), _jsxs("span", { className: ui.rosterMeta, children: [_jsx("span", { children: native ? t('console.engines.kindNative') : t('console.engines.kindExternal') }), _jsx("span", { children: t('console.engines.modelCount', { n: engineModelTotal(engine) }) })] })] }) }, engine.id));
-                                    }) }) }), _jsxs("article", { className: ui.detailPanel, "aria-label": current.name, children: [_jsxs("header", { className: ui.detailHead, children: [_jsx("h2", { children: current.name }), _jsx("span", { className: ui.badge, "data-tone": "neutral", children: current.id === NATIVE_ENGINE_ID ? t('console.engines.kindNative') : t('console.engines.kindExternal') })] }), doc.revision === null && _jsx("p", { className: ui.readonly, children: t('settings.readonly') }), error && _jsx("p", { role: "alert", className: ui.error, children: t(error) }), notice && _jsx("p", { role: "status", className: ui.notice, children: t(notice) }), _jsx(EngineEditor, { engine: current, models: current.id === NATIVE_ENGINE_ID ? nativeRows : current.models, writable: doc.revision !== null, pending: pending, blocked: dirtySource === 'defaults', onSave: save, onEdit: dirty => {
+                                    }) }) }), _jsxs("article", { className: ui.detailPanel, "aria-label": current.name, children: [_jsxs("header", { className: ui.detailHead, children: [_jsx("h2", { children: current.name }), _jsx("span", { className: ui.badge, "data-tone": "neutral", children: current.id === NATIVE_ENGINE_ID ? t('console.engines.kindNative') : t('console.engines.kindExternal') })] }), doc.revision === null && _jsx("p", { className: ui.readonly, children: t('settings.readonly') }), _jsx(EngineEditor, { engine: current, models: current.id === NATIVE_ENGINE_ID ? nativeRows : current.models, writable: doc.revision !== null, pending: pending, blocked: dirtySource === 'defaults', onSave: save, onEdit: dirty => {
                                             if (dirty)
                                                 setFocus(current.id);
                                             setDirtySource(source => dirty ? 'engine' : source === 'engine' ? null : source);

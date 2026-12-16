@@ -42,9 +42,10 @@ it('shows the teamwork state outside the model menu and toggles it directly', as
 it('disables the switch when the Session is locked', () => {
   const p = props({ locked: true, enabled: true })
   render(<CollaborationToggle {...p} />)
-  const toggle = screen.getByRole('switch', { name: '协作模式：开启' }) as HTMLButtonElement
+  const toggle = screen.getByRole('switch', { name: '协作模式：开启，已锁定' }) as HTMLButtonElement
   expect(toggle.disabled).toBe(true)
   expect(toggle.title).toBe(zh['team.locked'])
+  expect(toggle.textContent).toContain('开启 · 已锁定')
   fireEvent.click(toggle)
   expect(p.setTeamMode).not.toHaveBeenCalled()
 })
@@ -63,7 +64,7 @@ it('keeps the last state and reports a short failure when saving fails', async (
   render(<CollaborationToggle {...p} />)
   fireEvent.click(screen.getByRole('switch', { name: '协作模式：关闭' }))
   const alert = await screen.findByRole('alert')
-  expect(alert.textContent).toBe(zh['team.failedShort'])
+  expect(alert.textContent).toBe('无法保存协作模式：team/locked: leave this Session')
   expect(alert.title).toBe('无法保存协作模式：team/locked: leave this Session')
   expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false')
 })

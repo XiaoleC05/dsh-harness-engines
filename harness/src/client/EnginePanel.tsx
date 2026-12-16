@@ -122,6 +122,8 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
       if (!mounted.current || sequence !== loadSequence.current) return
       setDoc(next)
       setLoadError(undefined)
+      setError(undefined)
+      setNotice(undefined)
       setDocVersion(value => value + 1)
     } catch (reason) {
       if (!mounted.current || sequence !== loadSequence.current) return
@@ -730,6 +732,8 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
               if (error !== 'settings.conflict') setError(undefined)
             }} onSave={saveDefaults} t={t} />
         </section>}
+        {doc && error && <p role="alert" className={ui.error}>{t(error)}</p>}
+        {doc && notice && <p role="status" className={ui.notice}>{t(notice)}</p>}
         {!doc ? (
           <div className={`${ui.card} ${ui.placeholder}`}>
             <p>{docPending ? t('settings.loading') : t('console.engines.unavailable')}</p>
@@ -776,8 +780,6 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
                 <span className={ui.badge} data-tone="neutral">{current.id === NATIVE_ENGINE_ID ? t('console.engines.kindNative') : t('console.engines.kindExternal')}</span>
               </header>
               {doc.revision === null && <p className={ui.readonly}>{t('settings.readonly')}</p>}
-              {error && <p role="alert" className={ui.error}>{t(error)}</p>}
-              {notice && <p role="status" className={ui.notice}>{t(notice)}</p>}
               <EngineEditor key={current.id + '/' + String(doc.revision) + '/' + String(docVersion)}
                 engine={current} models={current.id === NATIVE_ENGINE_ID ? nativeRows : current.models}
                 writable={doc.revision !== null} pending={pending} blocked={dirtySource === 'defaults'} onSave={save}
