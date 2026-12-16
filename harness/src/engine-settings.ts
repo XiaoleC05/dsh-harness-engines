@@ -6,7 +6,7 @@ import type { SettingsForms } from '@deepseek-ai/dsh-settings'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { z } from 'zod'
 import schema from '@deepseek-ai/schemastery'
-import { SETTINGS_CHANNEL, type EngineDocument, type EnginePreferences, type EngineProcessStatus, type CustomEngine, type ModelRow } from './preferences.ts'
+import { SETTINGS_CHANNEL, type EngineDocument, type EnginePreferences, type EngineProcessStatus, type CustomEngine, type ModelRow, type NewSessionDefaults } from './preferences.ts'
 import type { HarnessEngine, HarnessEngineModel, HarnessEngineRoute } from './types.ts'
 import { openSwitch, readSwitch, switchEnvironment, switchLauncher } from './switch.ts'
 
@@ -32,8 +32,21 @@ export const preferenceSchema = schema.array(schema.object({
   })).default([]),
 })).default([]).volatile()
 
+export const sessionDefaultsSchema = (schema.object({
+  selection: schema.union([
+    schema.object({ provider: label, model: label, reasoningEffort: schema.string().min(1).max(256) }),
+    schema.const(undefined),
+  ]),
+  collaboration: schema.boolean(),
+}) as schema<NewSessionDefaults | undefined>).default(undefined).volatile()
+
 const name = z.string().trim().min(1).max(256).regex(/^[^\x00-\x1f]+$/u)
 const fallback = z.object({ provider: name, model: name, automatic: z.boolean().exactOptional() }).strict()
+const selection = z.object({ provider: name, model: name, reasoningEffort: name.exactOptional() }).strict()
+const sessionDefaults = z.object({
+  selection: selection.exactOptional(),
+  collaboration: z.boolean().exactOptional(),
+}).strict()
 const request = z.object({
   revision: z.number().int().nonnegative(),
   preferences: z.object({
@@ -50,6 +63,11 @@ const request = z.object({
       inputModalities: z.array(z.enum(['text', 'image'])).max(2).exactOptional(),
     }).strict()).max(512),
   }).strict(),
+}).strict()
+
+const defaultsRequest = z.object({
+  revision: z.number().int().nonnegative(),
+  sessionDefaults,
 }).strict()
 
 export function validPreferences(value: EnginePreferences, source: HarnessEngine | undefined): boolean {
@@ -115,7 +133,10 @@ interface SettingsSource {
   roster(): unknown
   read(): Pick<EngineDocument, 'engines'>
   validate(value: EnginePreferences): Promise<boolean>
+  validateSessionDefaults(value: NewSessionDefaults): Promise<boolean>
+  reconcileSessionDefaults(value: NewSessionDefaults): Promise<void>
   preferences(): readonly EnginePreferences[]
+  sessionDefaults(): NewSessionDefaults | undefined
   custom(): readonly CustomEngine[]
   canAdd(id: string): boolean
   operate(method: string, payload: unknown, signal: AbortSignal): Promise<unknown>
@@ -210,9 +231,19 @@ export function mountEngineSettings(ctx: Context, source: SettingsSource): void 
           if (preferences.models.length || preferences.preferred || preferences.idleTimeoutMs || preferences.switchName || preferences.fallback) rows.push(preferences)
           signal.throwIfAborted()
           await forms.update(ns, { enginePreferences: rows }, expected)
+        } else if (method === 'save-session-defaults') {
+          const parsed = defaultsRequest.safeParse(payload)
+          if (!parsed.success) return fail('invalid')
+          if (!forms?.writable) return fail('readonly')
+          if (revision() !== parsed.data.revision) return fail('conflict')
+          if (!await source.validateSessionDefaults(parsed.data.sessionDefaults)) return fail('invalid')
+          signal.throwIfAborted()
+          await forms.update(ns, { sessionDefaults: parsed.data.sessionDefaults }, parsed.data.revision)
+          await source.reconcileSessionDefaults(parsed.data.sessionDefaults)
         } else if (method !== 'load') return { ok: true, value: await source.operate(method, payload, signal) }
         const doc: EngineDocument = {
-          ...source.read(), revision: revision(), providers: await readSwitch(), canOpenSwitch: !!switchLauncher(),
+          ...source.read(), sessionDefaults: source.sessionDefaults() ?? {},
+          revision: revision(), providers: await readSwitch(), canOpenSwitch: !!switchLauncher(),
         }
         return { ok: true, value: doc }
       } catch (error) {

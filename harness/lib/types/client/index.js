@@ -60,6 +60,7 @@ export function apply(ctx) {
             refresh();
             return result;
         },
+        saveSessionDefaults: async (sessionDefaults, revision) => await request('save-session-defaults', { sessionDefaults, revision }),
         openSwitch: async () => { await request('open-switch'); },
     };
     refresh();

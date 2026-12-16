@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { EnginePanelBody, EnginePanelFrame, type EnginePanelBodyProps, type EnginePanelFrameProps } from '../src/client/EnginePanel.tsx'
 import type {
-  CheckRow, EngineDocument, EnginePreferences, ModelRow, RunSnapshot, TurnMetrics,
+  CheckRow, EngineDocument, EnginePreferences, ModelRow, NewSessionDefaults, RunSnapshot, TurnMetrics,
 } from '../src/preferences.ts'
 import { zh } from '../src/client/locales.ts'
 import { makeOperationsRequest } from '../src/client/operation-request.ts'
@@ -62,6 +62,10 @@ function makeProps(options: { doc?: EngineDocument; snapshot?: RunSnapshot; requ
         ...doc, revision: (doc.revision ?? 0) + 1,
         engines: doc.engines.map(engine => engine.id === preferences.id ? { ...engine, preferences } : engine),
       }
+      return doc
+    }),
+    saveSessionDefaults: vi.fn(async (sessionDefaults: NewSessionDefaults) => {
+      doc = { ...doc, revision: (doc.revision ?? 0) + 1, sessionDefaults }
       return doc
     }),
   }
@@ -358,6 +362,36 @@ it('keeps fallback and CC Switch preferences when editing the idle timeout', asy
     id: 'claude-code', models: [], idleTimeoutMs: 420000,
     fallback: { provider: 'deepseek-official', model: 'deepseek-chat' }, switchName: 'Local vendor',
   }, 4)
+})
+
+it('saves new-session defaults and blocks refresh while the draft is dirty', async () => {
+  const { props, actions } = makeProps()
+  render(<EnginePanelBody {...props} />)
+  await openEngines()
+  fireEvent.change(screen.getByLabelText(zh['console.defaults.engine']), { target: { value: 'claude-code' } })
+  fireEvent.change(screen.getByLabelText(zh['console.defaults.effort']), { target: { value: 'high' } })
+  fireEvent.change(screen.getByLabelText(zh['console.defaults.collaboration']), { target: { value: 'on' } })
+  const refresh = screen.getByRole('button', { name: zh['console.refresh'] }) as HTMLButtonElement
+  expect(refresh.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('button', { name: zh['settings.save'] }))
+  await waitFor(() => expect(actions.saveSessionDefaults).toHaveBeenCalledWith({
+    selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' },
+    collaboration: true,
+  }, 4))
+  await screen.findByText(zh['settings.saved'])
+  await waitFor(() => expect(refresh.disabled).toBe(false))
+  expect((screen.getByLabelText(zh['console.defaults.collaboration']) as HTMLSelectElement).value).toBe('on')
+})
+
+it('reports invalid new-session defaults and keeps the draft', async () => {
+  const { props } = makeProps()
+  vi.mocked(props.actions.saveSessionDefaults).mockRejectedValue(new Error('invalid'))
+  render(<EnginePanelBody {...props} />)
+  await openEngines()
+  fireEvent.change(screen.getByLabelText(zh['console.defaults.collaboration']), { target: { value: 'on' } })
+  fireEvent.click(screen.getByRole('button', { name: zh['settings.save'] }))
+  expect((await screen.findByRole('alert')).textContent).toBe(zh['console.defaults.invalid'])
+  expect((screen.getByLabelText(zh['console.defaults.collaboration']) as HTMLSelectElement).value).toBe('on')
 })
 
 it('renders read-only global settings without editing controls', async () => {

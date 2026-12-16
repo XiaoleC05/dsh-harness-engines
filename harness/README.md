@@ -38,10 +38,15 @@ Mount the service on the Host beside the Agent loop, the Session projection regi
 |---|---|---|
 | `nativeDefault` | none | Default model when switching to the native engine, and the first auxiliary candidate after any saved native preference for engines without an explicit `auxiliaryRoute`. Without it, the menu and auxiliary calls choose a native catalog model owned by no external engine. |
 | `mcp` | `{ enabled: true }` | Tool endpoint offered to engine conversations. `tools` replaces the default name list; `enabled: false` hands out no endpoint. |
+| `sessionDefaults` | none | New-Session defaults: `selection` (provider, model, optional reasoningEffort) and `collaboration`. Saved from the console and applied once to a blank root Session on create, reuse or resume. |
 
 ### Choosing a harness and a model
 
 A new Session keeps its mode in the preset selector. This package's client plugin adds an Engine row to the composer model menu, ahead of the model row, and a session header that reads Engine · Model · effort. The row lists DeepSeek Harness and each registered engine, such as Antigravity, Grok Build, Claude Code, or Codex. Choosing an engine keeps the current model when that engine lists it, and otherwise records the engine's default model. The composer model list and the /model menu then show that engine's provider groups; DeepSeek Harness shows the groups no engine owns. Each listed model offers the reasoning efforts it advertises. The mode stays the Session's preset.
+
+### New-session defaults
+
+The **New session defaults** card at the top of **Engines & models** in the sidebar Engines console saves the default engine, model, reasoning effort, and Agent teamwork mode to `harness.config.sessionDefaults`. A blank root Session applies these defaults once when it is created, reused, or resumed: teamwork is applied first, then the model selection is recorded and the Session is bound immediately. A Session with a default model is therefore locked to that route from creation. Saving defaults also reconciles live blank Sessions. Without a default model, binding still happens at the first model step. Sessions with history, forks, and subagents do not receive the defaults; an unavailable model is skipped with a warning.
 
 ### Binding and the lock
 
@@ -52,7 +57,7 @@ The first model step of every Session appends a `plugin:harness/bound` record wi
 - Agent teamwork is locked after binding too: `agentTeams.setEnabled` refuses a change with `HARNESS_CONFIG_LOCKED` and appends no new `team/mode`.
 - The `modelSelectionLock` projection carries the bound selection; this plugin's engine row, engine pane and teamwork button read it and disable edits. The DSH 0.3.0-rc.3 native Web menu does not read that projection, so do not patch `app.asar` to disable it: Host upgrades overwrite the patch, and patches are usually version-specific.
 
-Choose a model for the Session from the model menu beside the composer before the first turn. The sidebar Engines entry opens a global console independent of the open Session: it shows active tasks, engine health and recent calls across Sessions, and saves engine defaults, idle timeouts and external model overrides in the active profile without changing any current Session. Tools under Operations require an explicitly selected target Session. A resumed Session restores its binding from the log. Editing defaults leaves that binding intact. The console shows local CC Switch providers and opens the desktop app for switching.
+When no new-session default model is configured, choose a model for the Session from the model menu beside the composer before the first turn. The sidebar Engines entry opens a global console independent of the open Session: it shows active tasks, engine health and recent calls across Sessions, and saves engine defaults, idle timeouts and external model overrides in the active profile without changing any current Session. Tools under Operations require an explicitly selected target Session. A resumed Session restores its binding from the log. Editing defaults leaves that binding intact. The console shows local CC Switch providers and opens the desktop app for switching.
 
 The lower-right corner of the composer shows the estimated context usage and limit when available. Hover over the reading to see how many tokens remain. Click the ring to open the host's breakdown when available.
 
