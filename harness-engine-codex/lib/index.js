@@ -7,7 +7,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 import { JsonRpcLineTransport, JsonRpcResponseError } from "@deepseek-ai/dsh-sdk-protocol";
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/error.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/error.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -78,7 +78,7 @@ var TomlError = class TomlError extends Error {
 	}
 };
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/primitive.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/primitive.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -177,7 +177,7 @@ function parseString(ctx) {
 	TomlError.x("unfinished string", ctx, startPtr);
 }
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/date.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/date.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -302,7 +302,7 @@ var TomlDate = class TomlDate extends Date {
 	}
 };
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/extract.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/extract.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -468,7 +468,7 @@ function readDate(ctx, str, type, unsafeDelim, errPtr, temporalSuffix) {
 	}
 }
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/util.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/util.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -518,7 +518,7 @@ function skipVoid(ctx, banNewLines, banComments) {
 	}
 }
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/struct.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/struct.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -641,7 +641,7 @@ function parseArray(ctx) {
 	TomlError.x("unfinished array", ctx, startPtr);
 }
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/parse.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/parse.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause
@@ -817,7 +817,7 @@ function parse(toml, options = {}) {
 */
 "".isWellFormed;
 //#endregion
-//#region ../../../../../../10_Archive/dsh-local-build-2026-12-14/deepseek-harness/node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/index.js
+//#region ../../../node_modules/.pnpm/smol-toml@1.9.0/node_modules/smol-toml/dist/index.js
 /*!
 * Copyright (c) Squirrel Chat et al., All rights reserved.
 * SPDX-License-Identifier: BSD-3-Clause

@@ -165,7 +165,7 @@ it('reports an installed OpenCode runtime row and its configured default model',
     routes: { opencode: { models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }] } },
   } as unknown as HarnessEngine
   await expect(diagnose(engine, ready())).resolves.toMatchObject({
-    name: 'OpenCode', installed: '已安装', models: '已配置 opencode/big-pickle', network: '未配置服务地址',
+    name: 'OpenCode', installed: '已安装', models: '已配置 opencode/big-pickle', auth: '由引擎 CLI 管理', network: '由引擎 CLI 管理',
   })
 })
 
@@ -177,6 +177,6 @@ it('reports an installed Kimi Code runtime row with the Kimi Code check name and
     routes: { 'kimi-code': { models: [{ id: 'kimi-code/k3', name: 'K3' }] } },
   } as unknown as HarnessEngine
   await expect(diagnose(engine, ready())).resolves.toMatchObject({
-    name: 'Kimi Code', installed: '已安装', models: '已配置 kimi-code/k3', network: '未配置服务地址',
+    name: 'Kimi Code', installed: '已安装', models: '已配置 kimi-code/k3', auth: '由引擎 CLI 管理', network: '由引擎 CLI 管理',
   })
 })

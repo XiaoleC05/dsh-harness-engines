@@ -1,11 +1,11 @@
 {
   "name": "dsh-harness",
   "description": "Per-Session harness binding: lock each Session's engine and model, and answer external agent engine routes",
-  "version": "0.3.0-alpha.16",
+  "version": "0.3.0-alpha.17",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XiaoleC05/dsh-workbench.git",
-    "directory": "packages/harness-engines/harness"
+    "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",
+    "directory": "harness"
   },
   "type": "module",
   "main": "lib/index.js",

@@ -70,6 +70,7 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
     const [checking, setChecking] = useState(false);
     const [checkError, setCheckError] = useState();
     const [checkNotice, setCheckNotice] = useState();
+    const [showAllHealth, setShowAllHealth] = useState(false);
     const [targetSessionId, setTargetSessionId] = useState('');
     const loadSequence = useRef(0);
     const mounted = useRef(true);
@@ -224,6 +225,8 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
     const metricRemaining = Math.max(0, filteredMetrics.length - metricLimit);
     const healthSummary = useMemo(() => summarizeHealth(checks), [checks]);
     const assessments = useMemo(() => checks?.map(assessCheck) ?? [], [checks]);
+    const attentionHealth = useMemo(() => assessments.filter(row => row.tone === 'warn' || row.tone === 'critical'), [assessments]);
+    const shownHealth = showAllHealth ? assessments : attentionHealth;
     const engines = doc?.engines ?? catalog?.engines ?? [];
     const nativeRows = useMemo(() => (catalog?.groups ?? []).flatMap(group => activeEngine(engines, group.id)?.id === NATIVE_ENGINE_ID
         ? group.models.map(model => {
@@ -381,7 +384,7 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
         }
     };
     const runCheck = async () => {
-        if (checking)
+        if (checking || checkController.current)
             return;
         if (!overviewRequest) {
             setCheckError('unsupported');
@@ -399,6 +402,7 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
                 return;
             setChecks(Array.isArray(rows) ? rows : []);
             setCheckedAt(Date.now());
+            setShowAllHealth(false);
         }
         catch (reason) {
             if (!mounted.current || checkController.current !== controller)
@@ -416,6 +420,13 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
             }
         }
     };
+    const autoCheckStarted = useRef(false);
+    useEffect(() => {
+        if (autoCheckStarted.current || !overviewRequest)
+            return;
+        autoCheckStarted.current = true;
+        void runCheck();
+    }, [overviewRequest]);
     const selectTab = (next) => {
         if (next === tab)
             return;
@@ -459,12 +470,17 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
     }
     else if (healthSummary.state === 'critical') {
         healthValue = t('console.stat.healthCritical', { n: healthSummary.critical });
-        healthHint = t('console.stat.healthIssueHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, critical: healthSummary.critical });
+        healthHint = t('console.stat.healthUnverifiedHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, unknown: healthSummary.unknown, critical: healthSummary.critical });
         healthTone = 'error';
+    }
+    else if (healthSummary.state === 'unknown') {
+        healthValue = t('console.stat.healthUnverified', { n: healthSummary.unknown });
+        healthHint = t('console.stat.healthUnverifiedHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, unknown: healthSummary.unknown, critical: healthSummary.critical });
+        healthTone = 'neutral';
     }
     else {
         healthValue = t('console.stat.healthWarning', { n: healthSummary.warning });
-        healthHint = t('console.stat.healthIssueHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, critical: healthSummary.critical });
+        healthHint = t('console.stat.healthUnverifiedHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, unknown: healthSummary.unknown, critical: healthSummary.critical });
         healthTone = 'warn';
     }
     const enginesValue = engineCount === undefined ? '—' : String(engineCount);
@@ -483,7 +499,8 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
             : t('console.stat.callsEmpty');
     const callsTone = stat.total > 0 ? stat.issues > 0 ? 'warn' : 'ok' : 'neutral';
     const healthLabel = (tone) => tone === 'ok'
-        ? t('console.health.ok') : tone === 'critical' ? t('console.health.critical') : t('console.health.warn');
+        ? t('console.health.ok') : tone === 'critical' ? t('console.health.critical')
+        : tone === 'warn' ? t('console.health.warn') : t('console.health.unknown');
     const callLabel = (status) => status === 'completed'
         ? t('console.calls.completed') : status === 'failed' || status === 'error'
         ? t('console.calls.failed') : status === 'max-tokens'
@@ -493,7 +510,10 @@ export function EnginePanelBody({ useCatalog, t, actions }) {
                                             const busyKey = task.sessionId + ':' + (task.busy ? 'stop' : 'release');
                                             const openKey = task.sessionId + ':open';
                                             return (_jsxs("li", { className: ui.task, "data-busy": task.busy, children: [_jsxs("div", { className: ui.taskMain, children: [_jsxs("div", { className: ui.taskTitle, children: [_jsx("span", { className: ui.statusDot, "data-tone": task.busy ? 'info' : 'neutral', "aria-hidden": true }), _jsx("strong", { children: engineNames.get(task.engine) ?? task.engine }), _jsx("span", { className: ui.taskModel, children: task.model || '—' }), _jsx("span", { className: ui.badge, "data-tone": task.busy ? 'info' : 'neutral', children: task.busy ? t('console.tasks.running') : t('console.tasks.idle') })] }), _jsx("span", { className: ui.meta, title: task.sessionId, children: t('console.tasks.session', { id: shortId(task.sessionId) }) })] }), task.busy && confirmStop === task.sessionId ? (_jsxs("div", { className: ui.confirm, role: "group", "aria-label": t('console.tasks.confirmTitle'), children: [_jsxs("div", { children: [_jsx("strong", { children: t('console.tasks.confirmTitle') }), _jsx("p", { children: t('console.tasks.confirmBody') })] }), _jsx("button", { type: "button", className: `${ui.btn} ${ui.btnDanger}`, disabled: !!taskPending, onClick: () => { void stopTask(task, 'stop'); }, children: t('console.tasks.confirm') }), _jsx("button", { type: "button", className: ui.btn, disabled: !!taskPending, onClick: () => setConfirmStop(undefined), children: t('console.tasks.cancel') })] })) : (_jsxs("div", { className: ui.taskActions, children: [_jsx("button", { type: "button", className: ui.btn, disabled: !!taskPending, onClick: () => { void openTask(task); }, children: t('console.tasks.open') }), task.busy ? (_jsx("button", { type: "button", className: `${ui.btn} ${ui.btnDangerQuiet}`, disabled: !!taskPending, onClick: () => { setTaskMessage(undefined); setConfirmStop(task.sessionId); }, children: t('console.tasks.stop') })) : (_jsx("button", { type: "button", className: ui.btn, disabled: !!taskPending, onClick: () => { void stopTask(task, 'release'); }, children: taskPending === busyKey ? t('console.syncing') : t('console.tasks.release') }))] })), taskPending === openKey && _jsx("span", { className: ui.meta, children: t('console.syncing') })] }, task.sessionId));
-                                        }) }), sortedTasks.length > TASKS_INITIAL && _jsx("div", { className: ui.moreRow, children: _jsx("button", { type: "button", className: ui.btn, onClick: () => setShowAllTasks(value => !value), children: showAllTasks ? t('console.tasks.showLess') : t('console.tasks.showMore', { n: sortedTasks.length - TASKS_INITIAL }) }) })] })] }), _jsxs("section", { className: `${ui.card} ${ui.healthCard}`, "aria-labelledby": "console-health-title", children: [_jsxs("header", { className: ui.cardHead, children: [_jsxs("div", { children: [_jsx("h2", { id: "console-health-title", children: t('console.health.title') }), _jsx("p", { children: checkedAt ? t('console.health.checkedAt', { time: formatClock(checkedAt) }) : t('console.health.subtitle') })] }), checking ? (_jsx("button", { type: "button", className: ui.btn, onClick: () => checkController.current?.abort(), children: t('console.health.cancel') })) : (_jsx("button", { type: "button", className: `${ui.btn} ${!checks ? ui.btnPrimary : ''}`, disabled: !overviewRequest, onClick: () => { void runCheck(); }, children: checkError ? t('console.health.retry') : checks ? t('console.health.recheck') : t('console.health.check') }))] }), checking && _jsxs("p", { className: ui.statusLine, role: "status", children: [_jsx("span", { className: ui.spinner, "aria-hidden": true }), t('console.health.checkingBody')] }), checkNotice && _jsx("p", { className: ui.feedback, "data-tone": "ok", role: "status", children: t(checkNotice) }), checkError && _jsxs("div", { className: ui.inlineError, role: "alert", children: [_jsx(IconWarningTriangleOutlineRegular, { size: 15, "aria-hidden": true }), _jsx("span", { children: checkError === 'unknown' ? t('console.health.errorGeneric') : t('console.health.error', { code: checkError }) })] }), !checks ? (!checking && !checkError && _jsxs("div", { className: ui.empty, children: [_jsx("strong", { children: t('console.health.emptyTitle') }), _jsx("p", { children: t('console.health.emptyBody') })] })) : assessments.length === 0 ? (_jsx("div", { className: ui.empty, children: _jsx("p", { children: t('console.health.noRows') }) })) : (_jsx("ul", { className: ui.healthList, children: assessments.map(row => (_jsxs("li", { className: ui.healthRow, "data-tone": row.tone, children: [_jsxs("div", { className: ui.healthHead, children: [_jsx("strong", { children: row.name }), _jsx("span", { className: ui.badge, "data-tone": row.tone, children: healthLabel(row.tone) })] }), _jsx("dl", { className: ui.fields, children: row.fields.map(field => (_jsxs("div", { className: ui.field, children: [_jsxs("dt", { children: [_jsx("span", { className: ui.statusDot, "data-tone": field.tone, "aria-hidden": true }), t(FIELD_LABELS[field.key])] }), _jsx("dd", { children: field.value })] }, field.key))) })] }, row.name))) }))] }), _jsxs("section", { className: `${ui.card} ${ui.callsCard}`, "aria-labelledby": "console-calls-title", children: [_jsxs("header", { className: ui.cardHead, children: [_jsxs("div", { children: [_jsx("h2", { id: "console-calls-title", children: t('console.calls.title') }), _jsx("p", { children: t('console.calls.subtitle') })] }), _jsx("div", { className: ui.segments, role: "group", "aria-label": t('console.calls.filterAria'), children: [
+                                        }) }), sortedTasks.length > TASKS_INITIAL && _jsx("div", { className: ui.moreRow, children: _jsx("button", { type: "button", className: ui.btn, onClick: () => setShowAllTasks(value => !value), children: showAllTasks ? t('console.tasks.showLess') : t('console.tasks.showMore', { n: sortedTasks.length - TASKS_INITIAL }) }) })] })] }), _jsxs("section", { className: `${ui.card} ${ui.healthCard}`, "aria-labelledby": "console-health-title", children: [_jsxs("header", { className: ui.cardHead, children: [_jsxs("div", { children: [_jsx("h2", { id: "console-health-title", children: t('console.health.title') }), _jsx("p", { children: checkedAt ? t('console.health.checkedAt', { time: formatClock(checkedAt) }) : t('console.health.subtitle') })] }), checking ? (_jsx("button", { type: "button", className: ui.btn, onClick: () => checkController.current?.abort(), children: t('console.health.cancel') })) : (_jsx("button", { type: "button", className: `${ui.btn} ${!checks ? ui.btnPrimary : ''}`, disabled: !overviewRequest, onClick: () => { void runCheck(); }, children: checkError ? t('console.health.retry') : checks ? t('console.health.recheck') : t('console.health.check') }))] }), checking && _jsxs("p", { className: ui.statusLine, role: "status", children: [_jsx("span", { className: ui.spinner, "aria-hidden": true }), t('console.health.checkingBody')] }), checkNotice && _jsx("p", { className: ui.feedback, "data-tone": "ok", role: "status", children: t(checkNotice) }), checkError && _jsxs("div", { className: ui.inlineError, role: "alert", children: [_jsx(IconWarningTriangleOutlineRegular, { size: 15, "aria-hidden": true }), _jsx("span", { children: checkError === 'unknown' ? t('console.health.errorGeneric') : t('console.health.error', { code: checkError }) })] }), !checks ? (!checking && !checkError && _jsxs("div", { className: ui.empty, children: [_jsx("strong", { children: t('console.health.emptyTitle') }), _jsx("p", { children: t('console.health.emptyBody') })] })) : assessments.length === 0 ? (_jsx("div", { className: ui.empty, children: _jsx("p", { children: t('console.health.noRows') }) })) : (_jsxs(_Fragment, { children: [_jsx("p", { className: ui.healthSummaryLine, role: "status", children: t('console.health.summary', {
+                                            healthy: healthSummary.healthy, warning: healthSummary.warning,
+                                            unknown: healthSummary.unknown, critical: healthSummary.critical,
+                                        }) }), shownHealth.length === 0 ? (_jsx("div", { className: ui.empty, children: _jsx("p", { children: t('console.health.noAttention') }) })) : (_jsx("ul", { className: ui.healthList, "data-health-scope": showAllHealth ? 'all' : 'attention', children: shownHealth.map(row => (_jsxs("li", { className: ui.healthRow, "data-tone": row.tone, children: [_jsxs("div", { className: ui.healthHead, children: [_jsx("strong", { children: row.name }), _jsx("span", { className: ui.badge, "data-tone": row.tone, children: healthLabel(row.tone) })] }), _jsx("dl", { className: ui.fields, children: row.fields.map(field => (_jsxs("div", { className: ui.field, children: [_jsxs("dt", { children: [_jsx("span", { className: ui.statusDot, "data-tone": field.tone, "aria-hidden": true }), t(FIELD_LABELS[field.key])] }), _jsx("dd", { children: field.value })] }, field.key))) })] }, row.name))) })), _jsx("div", { className: ui.moreRow, children: _jsx("button", { type: "button", className: ui.btn, "aria-expanded": showAllHealth, onClick: () => { setShowAllHealth(value => !value); }, children: showAllHealth ? t('console.health.showAttention') : t('console.health.showAll', { n: assessments.length }) }) })] }))] }), _jsxs("section", { className: `${ui.card} ${ui.callsCard}`, "aria-labelledby": "console-calls-title", children: [_jsxs("header", { className: ui.cardHead, children: [_jsxs("div", { children: [_jsx("h2", { id: "console-calls-title", children: t('console.calls.title') }), _jsx("p", { children: t('console.calls.subtitle') })] }), _jsx("div", { className: ui.segments, role: "group", "aria-label": t('console.calls.filterAria'), children: [
                                             ['all', 'console.calls.filterAll'], ['completed', 'console.calls.filterCompleted'], ['issues', 'console.calls.filterIssues'],
                                         ].map(([id, key]) => (_jsx("button", { type: "button", className: ui.segment, "aria-pressed": metricFilter === id, onClick: () => selectFilter(id), children: t(key) }, id))) })] }), !hasOverview ? (_jsx("div", { className: ui.empty, children: _jsx("strong", { children: overviewError ? t('console.stat.callsUnavailable') : t('console.syncing') }) })) : stat.total === 0 ? (_jsxs("div", { className: ui.empty, children: [_jsx("strong", { children: t('console.calls.emptyTitle') }), _jsx("p", { children: t('console.calls.emptyBody') })] })) : filteredMetrics.length === 0 ? (_jsx("div", { className: ui.empty, children: _jsx("p", { children: t('console.calls.noMatch') }) })) : _jsxs(_Fragment, { children: [_jsx("ol", { className: ui.callList, children: visibleMetrics.map((row, index) => {
                                             const tone = callTone(row.status);

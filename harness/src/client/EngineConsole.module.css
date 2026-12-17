@@ -44,6 +44,11 @@
   --tone-bg: var(--dsw-alias-fill-tsp-secondary, rgba(127, 127, 127, .12));
 }
 
+.console [data-tone="unknown"] {
+  --tone-color: var(--dsw-alias-label-secondary);
+  --tone-bg: var(--dsw-alias-fill-tsp-secondary, rgba(127, 127, 127, .12));
+}
+
 .console [data-tone="info"] {
   --tone-color: var(--dsw-alias-state-business-primary, #4d8df7);
   --tone-bg: var(--dsw-alias-state-business-tertiary, rgba(77, 141, 247, .13));
@@ -775,6 +780,18 @@
 .healthList {
   display: flex;
   flex-direction: column;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline-end: 2px;
+}
+
+.healthSummaryLine {
+  margin: 0 0 8px !important;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .healthRow {

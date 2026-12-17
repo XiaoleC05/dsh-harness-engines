@@ -99,6 +99,7 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
   const [checking, setChecking] = useState(false)
   const [checkError, setCheckError] = useState<string>()
   const [checkNotice, setCheckNotice] = useState<HarnessKey>()
+  const [showAllHealth, setShowAllHealth] = useState(false)
   const [targetSessionId, setTargetSessionId] = useState('')
   const loadSequence = useRef(0)
   const mounted = useRef(true)
@@ -244,6 +245,8 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
 
   const healthSummary = useMemo(() => summarizeHealth(checks), [checks])
   const assessments = useMemo(() => checks?.map(assessCheck) ?? [], [checks])
+  const attentionHealth = useMemo(() => assessments.filter(row => row.tone === 'warn' || row.tone === 'critical'), [assessments])
+  const shownHealth = showAllHealth ? assessments : attentionHealth
   const engines = doc?.engines ?? catalog?.engines ?? []
   const nativeRows = useMemo<ModelRow[]>(() => (catalog?.groups ?? []).flatMap(group =>
     activeEngine(engines, group.id)?.id === NATIVE_ENGINE_ID
@@ -374,7 +377,7 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
   }
 
   const runCheck = async () => {
-    if (checking) return
+    if (checking || checkController.current) return
     if (!overviewRequest) {
       setCheckError('unsupported')
       return
@@ -390,6 +393,7 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
       if (!mounted.current || checkController.current !== controller) return
       setChecks(Array.isArray(rows) ? rows : [])
       setCheckedAt(Date.now())
+      setShowAllHealth(false)
     } catch (reason) {
       if (!mounted.current || checkController.current !== controller) return
       if (controller.signal.aborted) setCheckNotice('console.health.cancelled')
@@ -401,6 +405,12 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
       }
     }
   }
+  const autoCheckStarted = useRef(false)
+  useEffect(() => {
+    if (autoCheckStarted.current || !overviewRequest) return
+    autoCheckStarted.current = true
+    void runCheck()
+  }, [overviewRequest])
 
   const selectTab = (next: ConsoleTab) => {
     if (next === tab) return
@@ -444,11 +454,15 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
     healthTone = 'ok'
   } else if (healthSummary.state === 'critical') {
     healthValue = t('console.stat.healthCritical', { n: healthSummary.critical })
-    healthHint = t('console.stat.healthIssueHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, critical: healthSummary.critical })
+    healthHint = t('console.stat.healthUnverifiedHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, unknown: healthSummary.unknown, critical: healthSummary.critical })
     healthTone = 'error'
+  } else if (healthSummary.state === 'unknown') {
+    healthValue = t('console.stat.healthUnverified', { n: healthSummary.unknown })
+    healthHint = t('console.stat.healthUnverifiedHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, unknown: healthSummary.unknown, critical: healthSummary.critical })
+    healthTone = 'neutral'
   } else {
     healthValue = t('console.stat.healthWarning', { n: healthSummary.warning })
-    healthHint = t('console.stat.healthIssueHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, critical: healthSummary.critical })
+    healthHint = t('console.stat.healthUnverifiedHint', { healthy: healthSummary.healthy, warning: healthSummary.warning, unknown: healthSummary.unknown, critical: healthSummary.critical })
     healthTone = 'warn'
   }
 
@@ -470,7 +484,8 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
   const callsTone = stat.total > 0 ? stat.issues > 0 ? 'warn' : 'ok' : 'neutral'
 
   const healthLabel = (tone: string): string => tone === 'ok'
-    ? t('console.health.ok') : tone === 'critical' ? t('console.health.critical') : t('console.health.warn')
+    ? t('console.health.ok') : tone === 'critical' ? t('console.health.critical')
+      : tone === 'warn' ? t('console.health.warn') : t('console.health.unknown')
   const callLabel = (status: string): string => status === 'completed'
     ? t('console.calls.completed') : status === 'failed' || status === 'error'
       ? t('console.calls.failed') : status === 'max-tokens'
@@ -646,8 +661,16 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
             ) : assessments.length === 0 ? (
               <div className={ui.empty}><p>{t('console.health.noRows')}</p></div>
             ) : (
-              <ul className={ui.healthList}>
-                {assessments.map(row => (
+              <>
+                <p className={ui.healthSummaryLine} role="status">{t('console.health.summary', {
+                  healthy: healthSummary.healthy, warning: healthSummary.warning,
+                  unknown: healthSummary.unknown, critical: healthSummary.critical,
+                })}</p>
+                {shownHealth.length === 0 ? (
+                  <div className={ui.empty}><p>{t('console.health.noAttention')}</p></div>
+                ) : (
+                  <ul className={ui.healthList} data-health-scope={showAllHealth ? 'all' : 'attention'}>
+                {shownHealth.map(row => (
                   <li key={row.name} className={ui.healthRow} data-tone={row.tone}>
                     <div className={ui.healthHead}>
                       <strong>{row.name}</strong>
@@ -663,7 +686,15 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
                     </dl>
                   </li>
                 ))}
-              </ul>
+                  </ul>
+                )}
+                <div className={ui.moreRow}>
+                  <button type="button" className={ui.btn} aria-expanded={showAllHealth}
+                    onClick={() => { setShowAllHealth(value => !value) }}>
+                    {showAllHealth ? t('console.health.showAttention') : t('console.health.showAll', { n: assessments.length })}
+                  </button>
+                </div>
+              </>
             )}
           </section>
 

@@ -13,13 +13,11 @@ import type { NS } from './locales.ts'
 import type {} from './projections.ts'
 import css from './EngineMenu.module.css'
 
-/** Catalog, selection, and lock callbacks supplied to the engine list. */
+/** Catalog and selection callbacks supplied to the engine list. */
 export interface EnginePaneInjected {
   hooks: { catalog: ObservableSnapshot<ModelCatalogSnapshot | null> }
   /** Record the chosen model. Null means success; otherwise the string is the failure. */
   selectEngine: (selection: RouteSelection) => Promise<string | null>
-  /** Explicitly lock the displayed selection. Null means success; otherwise the string is the failure. */
-  lockSelection: (selection: RouteSelection) => Promise<string | null>
 }
 
 /** Full props of the engine summary row. */
@@ -96,13 +94,13 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
 }
 
 /**
- * List engines, record the chosen engine's model, and explicitly lock the displayed route.
+ * List engines and record the chosen engine's model. Sending the first message writes the binding.
  * Once the Session is locked, the same pane lists every engine as read-only.
  * @param props - roster, catalog, selection, lock action, and locale.
  * @returns the pane when the host published an engine roster or a locked selection.
  */
 export function EnginePane({
-  useProjection, useCatalog, locked: hostLocked, dismiss, reportFailure, selectEngine, lockSelection, t,
+  useProjection, useCatalog, locked: hostLocked, dismiss, reportFailure, selectEngine, t,
 }: EnginePaneProps): ReactNode {
   const roster = useProjection('harnessEngines')
   const recorded = useProjection('modelSelection')?.next ?? null
@@ -115,7 +113,7 @@ export function EnginePane({
   const groups = catalog?.groups ?? []
   const details = routeDetails({ engines, selection, groups })
   const active = activeEngine(engines, selection?.provider)
-  const [pending, setPending] = useState<'select' | 'lock' | null>(null)
+  const [pending, setPending] = useState<'select' | null>(null)
   if (engines.length === 0 && selection === null) return null
   if (lockPending) {
     return (
@@ -152,18 +150,8 @@ export function EnginePane({
     setPending('select')
     void selectEngine(pick.selection).then((failure) => {
       if (failure !== null) reportFailure(t('error.action', { message: failure }))
-      // 保持面板打开，显式锁定只需再点一次。
     }, (error: unknown) => {
       reportFailure(t('error.action', { message: error instanceof Error ? error.message : String(error) }))
-    }).finally(() => { setPending(null) })
-  }
-  const lockNow = (): void => {
-    if (pending !== null || hostLocked || lockPending || sessionLocked || selection === null) return
-    setPending('lock')
-    void lockSelection(selection).then((failure) => {
-      if (failure !== null) reportFailure(t('error.lock', { message: failure }))
-    }, (error: unknown) => {
-      reportFailure(t('error.lock', { message: error instanceof Error ? error.message : String(error) }))
     }).finally(() => { setPending(null) })
   }
   const summary = selection === null ? null : (
@@ -234,19 +222,6 @@ export function EnginePane({
           })}
         </div>
       )}
-      <div className={css.actions}>
-        <button
-          type="button"
-          className={css.primary}
-          disabled={hostLocked || selection === null || pending !== null}
-          aria-busy={pending === 'lock' || undefined}
-          title={selection === null ? t('engine.lockNeedSelection') : t('engine.lockHint')}
-          onClick={lockNow}
-        >
-          <LockMark />
-          {pending === 'lock' ? t('engine.locking') : t('engine.lock')}
-        </button>
-      </div>
       <p className={css.hint}>{selection === null ? t('engine.lockNeedSelection') : t('engine.lockHint')}</p>
     </div>
   )

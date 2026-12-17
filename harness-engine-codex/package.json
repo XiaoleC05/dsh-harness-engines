@@ -1,11 +1,11 @@
 {
   "name": "dsh-harness-engine-codex",
   "description": "Codex engine for the harness: one persistent app-server thread per Session",
-  "version": "0.3.0-alpha.16",
+  "version": "0.3.0-alpha.17",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XiaoleC05/dsh-workbench.git",
-    "directory": "packages/harness-engines/harness-engine-codex"
+    "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",
+    "directory": "harness-engine-codex"
   },
   "type": "module",
   "main": "lib/index.js",

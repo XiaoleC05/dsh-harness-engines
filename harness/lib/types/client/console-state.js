@@ -45,18 +45,20 @@ export function assessCheck(row) {
     ];
     const tone = fields.some(field => field.tone === 'error')
         ? 'critical'
-        : fields.every(field => field.tone === 'ok') ? 'ok' : 'warn';
+        : fields.some(field => field.tone === 'warn') ? 'warn'
+            : fields.every(field => field.tone === 'ok') ? 'ok' : 'unknown';
     return { name: row.name, tone, fields };
 }
 export function summarizeHealth(rows) {
     if (!rows?.length)
-        return { total: 0, healthy: 0, warning: 0, critical: 0, state: 'unknown' };
+        return { total: 0, healthy: 0, warning: 0, critical: 0, unknown: 0, state: 'pending' };
     const assessments = rows.map(assessCheck);
     const healthy = assessments.filter(row => row.tone === 'ok').length;
     const critical = assessments.filter(row => row.tone === 'critical').length;
-    const warning = assessments.length - healthy - critical;
-    const state = critical > 0 ? 'critical' : warning > 0 ? 'warning' : 'ok';
-    return { total: assessments.length, healthy, warning, critical, state };
+    const warning = assessments.filter(row => row.tone === 'warn').length;
+    const unknown = assessments.length - healthy - warning - critical;
+    const state = critical > 0 ? 'critical' : warning > 0 ? 'warning' : unknown > 0 ? 'unknown' : 'ok';
+    return { total: assessments.length, healthy, warning, critical, unknown, state };
 }
 /** 与引擎编辑器相同：内置目录加用户覆盖，仅统计实际可选模型。 */
 export function countAvailableModels(engines, catalog) {

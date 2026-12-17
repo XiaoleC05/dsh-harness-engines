@@ -103,20 +103,6 @@ export function apply(ctx: Context): void {
     const response = await ctx.remote.agentTeams.setEnabled(sessionId, enabled)
     return response.ok ? null : response.error.message
   }
-  const lockSelection = async (sessionId: SessionId, selection: RouteSelection): Promise<string | null> => {
-    try {
-      const result = await connection.rpc.call(SETTINGS_CHANNEL, 'lock', { sessionId, selection })
-      if (result.ok) return null
-      const code = result.error?.code ?? 'unavailable'
-      const message: unknown = result.error?.message
-      if (typeof message === 'string' && message.length > 0 && message !== code) return message
-      if (code === 'invalid') return ctx.locale.bind(NS)('error.lockInvalid')
-      if (code === 'no-process') return ctx.locale.bind(NS)('error.lockNoProcess')
-      return ctx.locale.bind(NS)('error.lockUnavailable')
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error)
-    }
-  }
   ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
     name: 'conversation.input.model.options',
     id: 'harness-engine',
@@ -130,16 +116,18 @@ export function apply(ctx: Context): void {
     inject: (sessionId): EnginePaneInjected => ({
       hooks: { catalog },
       selectEngine: selection => selectEngine(sessionId, selection),
-      lockSelection: selection => lockSelection(sessionId, selection),
     }),
   }, EnginePane))
-  // 菜单入口由外部按钮取代；隐藏宿主同名入口。
+  // 用可见的“协作模式”行替换宿主原生条目，放在模型/引擎列表里。
   ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
     name: 'conversation.input.model.options',
     id: 'agent-team',
     priority: -1,
     locale: NS,
-  }, () => null))
+    inject: (sessionId): CollaborationToggleInjected => ({
+      setTeamMode: enabled => setTeamMode(sessionId, enabled),
+    }),
+  }, CollaborationToggle))
   const sessionStatus = (): SessionStatusInjected => ({ hooks: { catalog } })
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
@@ -150,13 +138,6 @@ export function apply(ctx: Context): void {
   }, SessionRouteLabel))
   registerContextReadings(ctx)
   registerActivities(ctx)
-  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-    name: 'conversation.composer.dock',
-    id: 'harness-team',
-    order: 2,
-    locale: NS,
-    inject: (): CollaborationToggleInjected => ({ setTeamMode }),
-  }, CollaborationToggle))
 
   // Sidebar entry opens a root-scoped global console; it never injects a session.
   const panelLabel = (): string => ctx.locale.bind(NS)('panel.title')

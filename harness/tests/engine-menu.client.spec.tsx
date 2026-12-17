@@ -38,7 +38,6 @@ function makeProps(options: ProjectionOptions = {}) {
     ? { provider: 'deepseek-official', model: 'deepseek-chat' }
     : options.next
   const selectEngine = vi.fn(async (_selection: RouteSelection) => null as string | null)
-  const lockSelection = vi.fn(async (_selection: RouteSelection) => null as string | null)
   const props = {
     sessionId: brandString<SessionId>('root'),
     locked: options.hostLocked === true,
@@ -53,17 +52,16 @@ function makeProps(options: ProjectionOptions = {}) {
     dismiss: vi.fn(),
     reportFailure: vi.fn(),
     selectEngine,
-    lockSelection,
     t: makeTranslate(zh),
   }
-  return { props, selectEngine, lockSelection }
+  return { props, selectEngine }
 }
 
 function rowProps(options: ProjectionOptions = {}): EngineRowProps {
   return makeProps(options).props as unknown as EngineRowProps
 }
 
-function paneProps(options: ProjectionOptions = {}): { props: EnginePaneProps; selectEngine: ReturnType<typeof vi.fn>; lockSelection: ReturnType<typeof vi.fn> } {
+function paneProps(options: ProjectionOptions = {}): { props: EnginePaneProps; selectEngine: ReturnType<typeof vi.fn> } {
   const made = makeProps(options)
   return { ...made, props: made.props as unknown as EnginePaneProps }
 }
@@ -107,8 +105,8 @@ it('records the chosen engine model, keeps the pane open, and reports a refusal'
   expect(success.props.reportFailure).not.toHaveBeenCalled()
 })
 
-it('shows the displayed engine, model, and effort and locks the selection explicitly', async () => {
-  const { props, lockSelection } = paneProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } })
+it('shows the displayed engine, model, and effort and explains the automatic lock', () => {
+  const { props } = paneProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } })
   render(<EnginePane {...props} />)
   const pane = document.querySelector('[data-engine-state]') as HTMLElement
   expect(pane.getAttribute('data-engine-state')).toBe('selected')
@@ -116,19 +114,8 @@ it('shows the displayed engine, model, and effort and locks the selection explic
   expect(pane.querySelector('[data-engine-detail="model"]')?.textContent).toBe('MiniMax-M4')
   expect(pane.querySelector('[data-engine-detail="effort"]')?.textContent).toBe('High')
   expect(screen.getByRole('status').textContent).toBe('已选择')
-  fireEvent.click(screen.getByRole('button', { name: '锁定当前选择' }))
-  await vi.waitFor(() => expect(lockSelection).toHaveBeenCalledExactlyOnceWith({
-    provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high',
-  }))
-  expect(props.dismiss).not.toHaveBeenCalled()
-  cleanup()
-  const rejected = paneProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } })
-  rejected.lockSelection.mockResolvedValueOnce('当前会话已锁定为其它模型。')
-  render(<EnginePane {...rejected.props} />)
-  fireEvent.click(screen.getByRole('button', { name: '锁定当前选择' }))
-  await vi.waitFor(() => {
-    expect(rejected.props.reportFailure).toHaveBeenCalledWith('锁定失败：当前会话已锁定为其它模型。')
-  })
+  expect(screen.queryByRole('button', { name: '锁定当前选择' })).toBeNull()
+  expect(screen.getByText(zh['engine.lockHint'])).toBeTruthy()
 })
 
 it('lists every engine as locked and read-only after the Session is locked', () => {
@@ -143,7 +130,7 @@ it('lists every engine as locked and read-only after the Session is locked', () 
   fireEvent.click(button)
   expect(row.openPane).toHaveBeenCalledOnce()
   cleanup()
-  const { props, selectEngine, lockSelection } = paneProps({ lock })
+  const { props, selectEngine } = paneProps({ lock })
   render(<EnginePane {...props} />)
   const pane = document.querySelector('[data-engine-state]') as HTMLElement
   expect(pane.getAttribute('data-engine-state')).toBe('locked')
@@ -159,7 +146,6 @@ it('lists every engine as locked and read-only after the Session is locked', () 
   expect(screen.queryByText('新建会话')).toBeNull()
   expect(screen.queryByRole('button', { name: '锁定当前选择' })).toBeNull()
   expect(selectEngine).not.toHaveBeenCalled()
-  expect(lockSelection).not.toHaveBeenCalled()
 })
 
 it('fail-closes engine controls and shows a waiting state while the lock projection is unknown', () => {
@@ -175,7 +161,7 @@ it('fail-closes engine controls and shows a waiting state while the lock project
   expect(row.openPane).not.toHaveBeenCalled()
   cleanup()
 
-  const { props, selectEngine, lockSelection } = paneProps({ lockPending: true, next })
+  const { props, selectEngine } = paneProps({ lockPending: true, next })
   render(<EnginePane {...props} />)
   const pane = document.querySelector('[data-engine-state]') as HTMLElement
   expect(pane.getAttribute('data-engine-state')).toBe('pending')
@@ -186,33 +172,26 @@ it('fail-closes engine controls and shows a waiting state while the lock project
   expect(screen.queryByRole('button', { name: zh['engine.lock'] })).toBeNull()
   fireEvent.click(options[0]!)
   expect(selectEngine).not.toHaveBeenCalled()
-  expect(lockSelection).not.toHaveBeenCalled()
 })
 
-it('never locks without a selection', async () => {
+it('shows an empty selection without an explicit lock action', () => {
   const empty = paneProps({ next: null, catalog: { groups: [] } })
   render(<EngineRow {...rowProps({ next: null, catalog: { groups: [] } })} />)
   expect(screen.getByRole('menuitem', { name: '选择引擎，当前 DeepSeek Harness，未选择' }).textContent).toContain('未选择')
   cleanup()
   render(<EnginePane {...empty.props} />)
-  const lockButton = screen.getByRole('button', { name: '锁定当前选择' }) as HTMLButtonElement
-  expect(lockButton.disabled).toBe(true)
-  expect(lockButton.title).toBe(zh['engine.lockNeedSelection'])
   expect(screen.getByRole('status').textContent).toBe('未选择')
-  fireEvent.click(lockButton)
-  expect(empty.lockSelection).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: '锁定当前选择' })).toBeNull()
+  expect(screen.getByText(zh['engine.lockNeedSelection'])).toBeTruthy()
 })
 
-it('respects the host owner lock on the row, engine options, and lock action', () => {
+it('respects the host owner lock on the row and engine options', () => {
   const locked = paneProps({ hostLocked: true })
   render(<EngineRow {...rowProps({ hostLocked: true })} />)
   expect((screen.getByRole('menuitem') as HTMLButtonElement).disabled).toBe(true)
   cleanup()
   render(<EnginePane {...locked.props} />)
   for (const option of screen.getAllByRole('menuitemradio')) expect((option as HTMLButtonElement).disabled).toBe(true)
-  const lockButton = screen.getByRole('button', { name: '锁定当前选择' }) as HTMLButtonElement
-  expect(lockButton.disabled).toBe(true)
-  expect(locked.lockSelection).not.toHaveBeenCalled()
 })
 
 it('only renders a route in the header, leaving context and activities to DSH', () => {

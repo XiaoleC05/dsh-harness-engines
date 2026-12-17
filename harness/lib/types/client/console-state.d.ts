@@ -1,7 +1,7 @@
 /** Pure view-model helpers for the global engine console. */
 import type { CheckRow, EngineView, TurnMetrics } from '../preferences.ts';
 import { type ModelCatalogSnapshot } from './route.ts';
-export type HealthLevel = 'ok' | 'warn' | 'critical';
+export type HealthLevel = 'ok' | 'warn' | 'critical' | 'unknown';
 export type FieldTone = 'ok' | 'warn' | 'error' | 'unknown';
 export type CheckFieldKey = 'installed' | 'auth' | 'network' | 'models';
 export interface CheckField {
@@ -19,7 +19,8 @@ export interface HealthSummary {
     readonly healthy: number;
     readonly warning: number;
     readonly critical: number;
-    readonly state: 'unknown' | 'ok' | 'warning' | 'critical';
+    readonly unknown: number;
+    readonly state: 'pending' | 'ok' | 'warning' | 'critical' | 'unknown';
 }
 /** 一行检测的四个维度各自保留语义，整体取最严重的已知状态。 */
 export declare function assessCheck(row: CheckRow): EngineAssessment;

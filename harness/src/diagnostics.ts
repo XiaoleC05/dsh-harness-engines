@@ -13,8 +13,6 @@ const run = promisify(execFile)
 const defaults: Record<string, string> = {
   'claude-code': 'https://api.anthropic.com',
   codex: 'https://api.openai.com',
-  'grok-build': 'https://api.x.ai',
-  antigravity: 'https://antigravity.google',
   'deepseek-harness': 'https://api.deepseek.com',
 }
 export async function executable(command: string): Promise<string | undefined> {
@@ -58,7 +56,8 @@ export async function diagnose(engine: HarnessEngine, signal: AbortSignal, selec
   const env: NodeJS.ProcessEnv = { ...process.env, ...route?.env, ...selected }
   let base = engine.id === 'claude-code' ? env.ANTHROPIC_BASE_URL
     : engine.id === 'codex' ? env.DSH_CODEX_BASE_URL ?? env.OPENAI_BASE_URL : undefined
-  let auth = '需由引擎确认'
+  let auth = '由引擎 CLI 管理'
+  let codexCustomAuth = false
   let models = route?.models.some(m => m.id === model) ? '已配置 ' + model : '模型不在目录中'
   const file = launch?.configFile
   if (file && engine.id === 'codex') {
@@ -68,6 +67,9 @@ export async function diagnose(engine: HarnessEngine, signal: AbortSignal, selec
       const providerId = /^model_provider\s*=\s*["']([^"']+)/mu.exec(toml)?.[1]
       const block = toml.split(/^\[/mu).find(section => section.startsWith('model_providers.' + providerId + ']'))
       base = block && /^base_url\s*=\s*["']([^"']+)/mu.exec(block)?.[1]
+      codexCustomAuth = Boolean(block
+        && /^requires_openai_auth\s*=\s*false\s*$/mu.test(block)
+        && /^(?:experimental_bearer_token|experimental_api_key|env_key)\s*=\s*\S+/mu.test(block))
     }
   }
   if (file && engine.id === 'claude-code') {
@@ -85,9 +87,12 @@ export async function diagnose(engine: HarnessEngine, signal: AbortSignal, selec
     } catch { /* 内置供应商没有配置文件 */ }
     if (piProvider === 'deepseek') base ??= defaults['deepseek-harness']
   }
-  const online = network(base ?? defaults[engine.id], signal).catch(() => '已取消')
-  const args = engine.id === 'codex' ? ['login', 'status'] : engine.id === 'claude-code'
-    ? ['auth', 'status', '--json'] : engine.id === 'pi' ? ['--offline', '--list-models'] : []
+  const knownBase = base ?? defaults[engine.id]
+  // ACP CLIs own their provider endpoint; inventing an HTTP address here produces false alarms.
+  const online = knownBase ? network(knownBase, signal).catch(() => '已取消') : Promise.resolve('由引擎 CLI 管理')
+  if (codexCustomAuth) auth = '已配置自定义供应商凭据'
+  const args = engine.id === 'codex' && !codexCustomAuth ? ['login', 'status'] : engine.id === 'claude-code'
+    ? ['auth', 'status', '--json'] : engine.id === 'pi' && env.DSH_PI_API_KEY ? ['--offline', '--list-models'] : []
   if (cmd && args.length && !/\.(cmd|bat)$/iu.test(cmd)) {
     try {
       const prefix = engine.id === 'pi' && launch?.args[0]?.endsWith('.js') ? [launch.args[0]] : []
@@ -99,8 +104,10 @@ export async function diagnose(engine: HarnessEngine, signal: AbortSignal, selec
       } else if (engine.id === 'claude-code') {
         auth = JSON.parse(stdout).loggedIn === true ? '已登录' : '请登录'
       } else auth = '已登录'
-    } catch {
-      auth = '无法确认，请检查登录或命令版本'
+    } catch (error) {
+      const detail = String(Reflect.get(error as object, 'stdout') ?? '') + String(Reflect.get(error as object, 'stderr') ?? '')
+      if (engine.id === 'codex' && /Not logged in/iu.test(detail)) auth = '未登录，请运行 codex login'
+      else auth = '无法确认，请检查登录或命令版本'
     }
   }
   if (Object.entries(selected).some(([key, value]) => /API_KEY|AUTH_TOKEN/u.test(key) && value.trim())) auth = '已配置凭据，未验证密钥'

@@ -21,14 +21,14 @@ function engine(id: string, models: EngineView['models'] = [], prefs: EngineView
 it('classifies all-healthy diagnostics as ok', () => {
   expect(assessCheck(okRow).tone).toBe('ok')
   expect(assessCheck(okRow).fields.map(field => field.tone)).toEqual(['ok', 'ok', 'ok', 'ok'])
-  expect(summarizeHealth([okRow])).toEqual({ total: 1, healthy: 1, warning: 0, critical: 0, state: 'ok' })
+  expect(summarizeHealth([okRow])).toEqual({ total: 1, healthy: 1, warning: 0, critical: 0, unknown: 0, state: 'ok' })
 })
 
 it('keeps unverified credentials as attention instead of healthy', () => {
   const row: CheckRow = { ...okRow, name: 'Claude Code', auth: '已配置凭据，未验证密钥' }
   expect(assessCheck(row).tone).toBe('warn')
   expect(assessCheck(row).fields.find(field => field.key === 'auth')?.tone).toBe('warn')
-  expect(summarizeHealth([okRow, row])).toEqual({ total: 2, healthy: 1, warning: 1, critical: 0, state: 'warning' })
+  expect(summarizeHealth([okRow, row])).toEqual({ total: 2, healthy: 1, warning: 1, critical: 0, unknown: 0, state: 'warning' })
 })
 
 it('gives field errors priority and reports critical before warnings', () => {
@@ -36,9 +36,9 @@ it('gives field errors priority and reports critical before warnings', () => {
   expect(assessCheck(row).tone).toBe('critical')
   expect(assessCheck(row).fields.filter(field => field.tone === 'error').map(field => field.key)).toEqual(['network', 'models'])
   expect(summarizeHealth([okRow, { ...okRow, auth: '无法确认登录状态' }, row])).toEqual({
-    total: 3, healthy: 1, warning: 1, critical: 1, state: 'critical',
+    total: 3, healthy: 1, warning: 1, critical: 1, unknown: 0, state: 'critical',
   })
-  expect(summarizeHealth(undefined).state).toBe('unknown')
+  expect(summarizeHealth(undefined).state).toBe('pending')
   expect(summarizeHealth([]).total).toBe(0)
 })
 
@@ -107,4 +107,11 @@ it('maps statuses and formats missing measurements honestly', () => {
   expect(shortId('')).toBe('—')
   expect(shortId('short-id')).toBe('short-id')
   expect(shortId('abcdefghijklmnop')).toBe('abcdefgh…')
+})
+
+it('classifies unverified fields as unknown instead of a warning', () => {
+  const row: CheckRow = { name: 'OpenCode', installed: '已安装', auth: '由引擎 CLI 管理', network: '由引擎 CLI 管理', models: '已配置 opencode/big-pickle' }
+  expect(assessCheck(row).tone).toBe('unknown')
+  expect(assessCheck(row).fields.filter(field => field.tone === 'unknown').map(field => field.key)).toEqual(['auth', 'network'])
+  expect(summarizeHealth([okRow, row])).toEqual({ total: 2, healthy: 1, warning: 0, critical: 0, unknown: 1, state: 'unknown' })
 })

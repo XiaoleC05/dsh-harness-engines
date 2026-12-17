@@ -37,12 +37,12 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
     return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, "data-engine-state": state, disabled: hostLocked || lockPending, title: lockPending ? t('engine.lockPending') : sessionLocked ? t('panel.locked') : t('engine.lockHint'), "aria-label": aria, onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), lockPending ? (_jsx("span", { className: css.state, "aria-busy": "true", children: t('engine.lockPending') })) : sessionLocked ? (_jsxs("span", { className: css.locked, children: [_jsx(LockMark, {}), t('engine.locked')] })) : (_jsxs(_Fragment, { children: [_jsx("span", { className: css.state, children: selection !== null ? t('engine.selected') : t('engine.unselected') }), _jsx(IconChevronRightOutlineRegular, { className: css.chevron, "aria-hidden": "true" })] }))] }));
 }
 /**
- * List engines, record the chosen engine's model, and explicitly lock the displayed route.
+ * List engines and record the chosen engine's model. Sending the first message writes the binding.
  * Once the Session is locked, the same pane lists every engine as read-only.
  * @param props - roster, catalog, selection, lock action, and locale.
  * @returns the pane when the host published an engine roster or a locked selection.
  */
-export function EnginePane({ useProjection, useCatalog, locked: hostLocked, dismiss, reportFailure, selectEngine, lockSelection, t, }) {
+export function EnginePane({ useProjection, useCatalog, locked: hostLocked, dismiss, reportFailure, selectEngine, t, }) {
     const roster = useProjection('harnessEngines');
     const recorded = useProjection('modelSelection')?.next ?? null;
     const lock = useProjection('modelSelectionLock');
@@ -78,20 +78,8 @@ export function EnginePane({ useProjection, useCatalog, locked: hostLocked, dism
         void selectEngine(pick.selection).then((failure) => {
             if (failure !== null)
                 reportFailure(t('error.action', { message: failure }));
-            // 保持面板打开，显式锁定只需再点一次。
         }, (error) => {
             reportFailure(t('error.action', { message: error instanceof Error ? error.message : String(error) }));
-        }).finally(() => { setPending(null); });
-    };
-    const lockNow = () => {
-        if (pending !== null || hostLocked || lockPending || sessionLocked || selection === null)
-            return;
-        setPending('lock');
-        void lockSelection(selection).then((failure) => {
-            if (failure !== null)
-                reportFailure(t('error.lock', { message: failure }));
-        }, (error) => {
-            reportFailure(t('error.lock', { message: error instanceof Error ? error.message : String(error) }));
         }).finally(() => { setPending(null); });
     };
     const summary = selection === null ? null : (_jsxs("dl", { className: css.details, children: [_jsxs("div", { className: css.detailRow, children: [_jsx("dt", { children: t('engine.field.engine') }), _jsx("dd", { "data-engine-detail": "engine", children: engineName })] }), _jsxs("div", { className: css.detailRow, children: [_jsx("dt", { children: t('engine.field.model') }), _jsx("dd", { "data-engine-detail": "model", children: modelName })] }), _jsxs("div", { className: css.detailRow, children: [_jsx("dt", { children: t('engine.field.effort') }), _jsx("dd", { "data-engine-detail": "effort", children: effortName })] })] }));
@@ -101,6 +89,6 @@ export function EnginePane({ useProjection, useCatalog, locked: hostLocked, dism
     return (_jsxs("div", { className: css.pane, "data-engine-state": selection === null ? 'unselected' : 'selected', children: [_jsxs("div", { className: css.paneHead, children: [_jsx("span", { className: css.currentLabel, children: t('engine.current') }), _jsx("span", { className: css.state, role: "status", children: selection === null ? t('engine.unselected') : t('engine.selected') })] }), summary ?? _jsx("p", { className: css.none, children: t('engine.none') }), engines.length > 0 && (_jsx("div", { className: css.list, role: "menu", "aria-label": t('engine.menu'), children: engines.map(engine => {
                     const selected = engine.id === active?.id;
                     return (_jsxs("button", { type: "button", role: "menuitemradio", "aria-checked": selected, className: css.option, disabled: hostLocked || pending !== null, autoFocus: selected, onClick: () => { choose(engine.id); }, children: [_jsx("span", { className: css.name, children: engine.name }), _jsx("span", { className: css.check, children: selected ? _jsx(IconCheckOutlineRegular, {}) : null })] }, engine.id));
-                }) })), _jsx("div", { className: css.actions, children: _jsxs("button", { type: "button", className: css.primary, disabled: hostLocked || selection === null || pending !== null, "aria-busy": pending === 'lock' || undefined, title: selection === null ? t('engine.lockNeedSelection') : t('engine.lockHint'), onClick: lockNow, children: [_jsx(LockMark, {}), pending === 'lock' ? t('engine.locking') : t('engine.lock')] }) }), _jsx("p", { className: css.hint, children: selection === null ? t('engine.lockNeedSelection') : t('engine.lockHint') })] }));
+                }) })), _jsx("p", { className: css.hint, children: selection === null ? t('engine.lockNeedSelection') : t('engine.lockHint') })] }));
 }
 //# sourceMappingURL=EngineMenu.js.map

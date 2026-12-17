@@ -203,7 +203,7 @@ it('filters call history and shows dashes for missing latency, usage or cost', a
   expect(within(callsCard).getByText(/cancelled-model/u)).toBeTruthy()
 })
 
-it('runs diagnostics on demand and summarizes healthy and unverified engines', async () => {
+it('auto-runs diagnostics, keeps the summary compact and expands all engines on request', async () => {
   const rows: CheckRow[] = [
     { name: 'Pi', installed: '已安装', auth: '已登录', network: '地址可达（HTTP 200）', models: '已配置 3 个模型' },
     { name: 'Claude Code', installed: '已安装', auth: '已配置凭据，未验证密钥', network: '地址可达', models: '已配置 2 个模型' },
@@ -216,17 +216,18 @@ it('runs diagnostics on demand and summarizes healthy and unverified engines', a
   const { props } = makeProps({ request })
   render(<EnginePanelBody {...props} />)
   const healthCard = screen.getByRole('heading', { name: zh['console.health.title'] }).closest('section')!
-  expect(within(healthCard).getByText(zh['console.health.emptyTitle'])).toBeTruthy()
-  expect(request.mock.calls.some(([method]) => method === 'check')).toBe(false)
-  fireEvent.click(within(healthCard).getByRole('button', { name: zh['console.health.check'] }))
   await within(healthCard).findByText('已配置凭据，未验证密钥')
-  expect(request).toHaveBeenCalledWith('check', undefined, expect.any(AbortSignal))
-  expect(within(healthCard).getByText('地址可达（HTTP 200）')).toBeTruthy()
+  expect(request.mock.calls.filter(([method]) => method === 'check')).toHaveLength(1)
+  expect(within(healthCard).queryByText('地址可达（HTTP 200）')).toBeNull()
   expect(within(healthCard).getAllByText(zh['console.health.warn'])).toHaveLength(1)
+  expect(within(healthCard).getByText(zh['console.health.summary'].replace('{healthy}', '1').replace('{warning}', '1').replace('{unknown}', '0').replace('{critical}', '0'))).toBeTruthy()
+  expect(within(healthCard).getByRole('button', { name: zh['console.health.recheck'] })).toBeTruthy()
+  fireEvent.click(within(healthCard).getByRole('button', { name: '查看全部 2 个引擎' }))
+  expect(within(healthCard).getByText('地址可达（HTTP 200）')).toBeTruthy()
   expect(within(healthCard).getByText(zh['console.health.ok'])).toBeTruthy()
   const kpi = screen.getByRole('article', { name: zh['console.stat.health'] }).textContent ?? ''
   expect(kpi).toContain('1 个需留意')
-  expect(kpi).toContain('1 个通过 · 1 个留意 · 0 个异常')
+  expect(kpi).toContain('1 个通过 · 1 个留意 · 0 个未验证 · 0 个异常')
 })
 
 it('aborts an in-flight health check and reports cancellation', async () => {
@@ -243,7 +244,6 @@ it('aborts an in-flight health check and reports cancellation', async () => {
   })
   const { props } = makeProps({ request })
   render(<EnginePanelBody {...props} />)
-  fireEvent.click(screen.getByRole('button', { name: zh['console.health.check'] }))
   const cancel = await screen.findByRole('button', { name: zh['console.health.cancel'] })
   expect(aborted).toBe(false)
   fireEvent.click(cancel)
