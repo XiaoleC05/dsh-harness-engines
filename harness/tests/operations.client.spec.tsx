@@ -2,6 +2,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Operations } from '../src/client/Operations.tsx'
+import operationsSource from '../src/client/Operations.tsx?raw'
+import { en, zh } from '../src/client/locales.ts'
 import type { EngineView, RunSnapshot } from '../src/preferences.ts'
 
 afterEach(cleanup)
@@ -74,23 +76,26 @@ it('cancels a probe and keeps the history fork target separate', async () => {
   await waitFor(() => expect(request).toHaveBeenCalledWith('fork', { sessionId: 'chat', provider: 'alpha', model: 'small' }))
 })
 
-it.each(['button', 'unmount'])('aborts a collaboration on %s', async how => {
-  const { request, unmount, aborted } = mount('collaborate')
-  fireEvent.click(screen.getByText('多模型对比与协作'))
-  for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box)
-  fireEvent.change(screen.getByLabelText('协作任务'), { target: { value: '检查结果' } })
-  fireEvent.click(screen.getByText('开始'))
-  expect(request).toHaveBeenCalledWith('collaborate', {
-    prompt: '检查结果', sessionId: 'chat', mode: 'compare',
-    routes: [{ provider: 'alpha', model: 'small' }, { provider: 'beta', model: 'small' }],
-  }, expect.any(AbortSignal))
-  if (how === 'unmount') unmount()
-  else {
-    fireEvent.click(screen.getByText('取消协作'))
-    await screen.findByText('已取消。')
-    await waitFor(() => expect((screen.getByText('开始') as HTMLButtonElement).disabled).toBe(false))
-  }
-  expect(aborted).toHaveBeenCalledOnce()
+it('no longer renders the multi-model collaboration section or its actions', () => {
+  const { request } = mount('probe')
+  expect(screen.queryByText('多模型对比与协作')).toBeNull()
+  expect(screen.queryByText('分工方式')).toBeNull()
+  expect(screen.queryByText('协作任务')).toBeNull()
+  expect(screen.queryByText('取消协作')).toBeNull()
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('keeps collaboration branches out of Operations source', () => {
+  expect(operationsSource).not.toContain('collaborate')
+  expect(operationsSource).not.toContain('多模型对比与协作')
+  expect(operationsSource).not.toContain('协作任务')
+})
+
+it('points the operations hint at the new collaboration panel', () => {
+  expect(zh['console.advanced.needSession']).toContain('多模型协作')
+  expect(zh['console.advanced.needSession']).toContain('面板')
+  expect(en['console.advanced.needSession']).toContain('panel')
+  expect(zh['console.advanced.needSession']).not.toContain('多模型协作和带历史')
 })
 
 it('keeps session-scoped tools disabled until a target session is supplied', () => {
@@ -104,9 +109,19 @@ it('keeps session-scoped tools disabled until a target session is supplied', () 
   const probe = screen.getByLabelText('实测模型') as HTMLSelectElement
   fireEvent.change(probe, { target: { value: probe.options[1]!.value } })
   expect((screen.getByText('发送测试短句') as HTMLButtonElement).disabled).toBe(true)
-  fireEvent.click(screen.getByText('多模型对比与协作'))
-  for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box)
-  fireEvent.change(screen.getByLabelText('协作任务'), { target: { value: '检查结果' } })
-  expect((screen.getByText('开始') as HTMLButtonElement).disabled).toBe(true)
   expect(request).not.toHaveBeenCalled()
+})
+
+it('keeps provider display names as option values while using stable ids as keys', () => {
+  const codex: EngineView = { ...engines[0]!, id: 'codex', name: 'Codex' }
+  const providers = [
+    { id: 'vendor-1', appType: 'codex' as const, engine: 'codex', name: 'Same vendor', current: false },
+    { id: 'vendor-2', appType: 'codex' as const, engine: 'codex', name: 'Same vendor', current: true },
+  ]
+  render(<Operations request={vi.fn(async () => null)} current={codex} engines={[codex]} providers={providers}
+    snapshot={idle} refresh={vi.fn()} sessionId="chat" />)
+  const select = screen.getByLabelText(/Codex 新进程使用的供应商/u) as HTMLSelectElement
+  expect([...select.options].map(option => [option.value, option.textContent])).toEqual([
+    ['', '跟随 CC Switch'], ['Same vendor', 'Same vendor'], ['Same vendor', 'Same vendor'],
+  ])
 })

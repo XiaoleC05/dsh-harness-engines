@@ -1,5 +1,5 @@
 /** Ambient composer-dock Agent teamwork control. */
-import { useId, useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -27,17 +27,7 @@ function TeamIcon(): ReactNode {
   )
 }
 
-function LockIcon(): ReactNode {
-  return (
-    <svg className={css.lock} viewBox="0 0 16 16" fill="none" stroke="currentColor"
-      strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
-      <rect x="3.5" y="7" width="9" height="6.5" rx="1.6" />
-      <path d="M5.5 7V5.1a2.5 2.5 0 0 1 5 0V7" />
-    </svg>
-  )
-}
-
-/** Toggle the Session's Agent teamwork below the composer without crowding its tool row. */
+/** Switch Agent teamwork directly in the composer dock; locked Sessions stay read-only. */
 export function CollaborationToggle({
   sessionId, useProjection, useSession, useSessions, setTeamMode, t,
 }: CollaborationToggleProps): ReactNode {
@@ -48,45 +38,45 @@ export function CollaborationToggle({
   const listed = useSessions(state => state.byId[sessionId]?.origin === 'subagent')
   const [pending, setPending] = useState(false)
   const [failure, setFailure] = useState<string>()
-  const lockDescriptionId = useId()
-  if (team === undefined || addressed || listed) return null
-  const locked = lock?.selection != null
-  if (!team.enabled && locked) return null
+  // 缺协作投影时保留上一次有效状态；锁投影未知时只能等待，不能当作未锁定。
+  const lastValid = useRef<{ readonly enabled: boolean; readonly locked: boolean } | undefined>(undefined)
+  if (team !== undefined && lock !== undefined) lastValid.current = { enabled: team.enabled === true, locked: lock?.selection != null }
+  const stale = team === undefined && lock !== undefined && lastValid.current !== undefined
+  const current = lock === undefined
+    ? undefined
+    : team === undefined ? lastValid.current : { enabled: team.enabled === true, locked: lock?.selection != null }
+  if (addressed || listed) return null
+  if (current === undefined) {
+    return (
+      <span className={css.root} data-team-state="loading">
+        <span className={css.placeholder} role="status" aria-label={t('team.loading')}>
+          <span className={css.skeleton} aria-hidden="true" />
+        </span>
+      </span>
+    )
+  }
+  const { enabled, locked } = current
   const toggle = (): void => {
-    if (pending || locked) return
+    if (pending || stale || locked) return
     setPending(true)
     setFailure(undefined)
-    void setTeamMode(sessionId, !team.enabled).then((error) => {
+    void setTeamMode(sessionId, !enabled).then((error) => {
       if (error !== null) setFailure(error)
     }, (reason: unknown) => {
       setFailure(reason instanceof Error ? reason.message : String(reason))
     }).finally(() => { setPending(false) })
   }
-  const content = team.enabled ? (
-    <>
-      <TeamIcon />
-      <span className={css.label}>{t('team.label')}</span>
-      <span className={css.state}>{t('team.stateOn')}</span>
-    </>
-  ) : <TeamIcon />
-  const control = team.enabled && locked ? (
-    <span className={css.badge} role="status"
-      aria-label={t('team.toggleLocked', { state: t('team.on') })} aria-describedby={lockDescriptionId} title={t('team.locked')}>
-      {content}<LockIcon />
-    </span>
-  ) : (
-    <button type="button" role="switch" className={css.toggle + (team.enabled ? '' : ' ' + css.iconOnly)}
-      aria-checked={team.enabled} aria-busy={pending || undefined}
-      aria-label={t('team.toggle', { state: team.enabled ? t('team.on') : t('team.off') })}
-      disabled={pending} title={team.enabled ? t('team.turnOff') : t('team.turnOn')}
-      onClick={toggle}>
-      {content}
-    </button>
-  )
   return (
-    <span className={css.root}>
-      {control}
-      {team.enabled && locked && <span id={lockDescriptionId} className={css.srOnly}>{t('team.locked')}</span>}
+    <span className={css.root} data-team-state={locked ? 'locked' : enabled ? 'on' : 'off'}>
+      <button type="button" role="switch"
+        className={css.toggle + (enabled ? ' ' + css.on : '')}
+        aria-checked={enabled} aria-busy={pending || stale || undefined}
+        aria-label={t('team.toggle', { state: enabled ? t('team.on') : t('team.off') })}
+        disabled={pending || stale || locked}
+        title={locked ? t('team.locked') : stale ? t('team.loading') : enabled ? t('team.turnOff') : t('team.turnOn')}
+        onClick={toggle}>
+        <TeamIcon />
+      </button>
       {failure !== undefined && <span className={css.error} role="alert" title={t('team.failed', { message: failure })}>
         {t('team.failed', { message: failure })}
       </span>}

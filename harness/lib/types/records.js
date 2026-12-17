@@ -17,6 +17,7 @@ const bindingSchema = z.object({
     provider: z.string().min(1),
     model: z.string().min(1),
     reasoningEffort: z.string().min(1).exactOptional(),
+    collaboration: z.boolean().exactOptional(),
 }).strict();
 const engineSessionRecordSchema = z.object({
     engine: z.string().min(1),

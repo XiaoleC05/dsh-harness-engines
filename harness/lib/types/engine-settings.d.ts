@@ -88,7 +88,6 @@ interface SettingsSource {
     read(): Pick<EngineDocument, 'engines'>;
     validate(value: EnginePreferences): Promise<boolean>;
     validateSessionDefaults(value: NewSessionDefaults): Promise<boolean>;
-    reconcileSessionDefaults(value: NewSessionDefaults): Promise<void>;
     preferences(): readonly EnginePreferences[];
     sessionDefaults(): NewSessionDefaults | undefined;
     custom(): readonly CustomEngine[];

@@ -201,6 +201,39 @@ export function pickEngine(
   return { action: 'select', selection: { provider: group.id, model: model.id } }
 }
 
+/** Display-ready parts of the current route. */
+export interface RouteDetails {
+  readonly engine?: string
+  readonly model: string
+  readonly effort?: string
+}
+
+/**
+ * Resolve the display names of the current engine, model, and effort.
+ * @param input - roster, selection, and catalog groups.
+ * @returns the parts, or undefined before a selection exists.
+ */
+export function routeDetails(input: {
+  readonly engines: readonly EngineChoice[] | undefined
+  readonly selection: RouteSelection | null
+  readonly groups: readonly NamedGroup[]
+}): RouteDetails | undefined {
+  if (input.selection === null) return undefined
+  const selection = input.selection
+  const model = input.groups.find(group => group.id === selection.provider)
+    ?.models.find(entry => entry.id === selection.model)
+  const effortId = selection.reasoningEffort ?? model?.reasoning?.defaultEffort
+  const effortName = effortId === undefined
+    ? undefined
+    : model?.reasoning?.efforts.find(level => level.id === effortId)?.name ?? effortId
+  const active = activeEngine(input.engines ?? [], selection.provider)
+  return {
+    ...active === undefined ? {} : { engine: active.name },
+    model: model?.name ?? selection.model,
+    ...effortName === undefined ? {} : { effort: effortName },
+  }
+}
+
 /**
  * Header text for the current engine, model, and effort.
  * @param input - roster, selection, and catalog groups.
@@ -211,18 +244,11 @@ export function routeSummary(input: {
   readonly selection: RouteSelection | null
   readonly groups: readonly NamedGroup[]
 }): string | undefined {
-  if (input.selection === null) return undefined
-  const model = input.groups.find(group => group.id === input.selection?.provider)
-    ?.models.find(entry => entry.id === input.selection?.model)
-  const modelName = model?.name ?? input.selection.model
-  const effortId = input.selection.reasoningEffort ?? model?.reasoning?.defaultEffort
-  const effortName = effortId === undefined
-    ? undefined
-    : model?.reasoning?.efforts.find(level => level.id === effortId)?.name ?? effortId
-  const active = activeEngine(input.engines ?? [], input.selection.provider)
+  const details = routeDetails(input)
+  if (details === undefined) return undefined
   return [
-    ...active === undefined ? [] : [active.name],
-    modelName,
-    ...effortName === undefined ? [] : [effortName],
+    ...details.engine === undefined ? [] : [details.engine],
+    details.model,
+    ...details.effort === undefined ? [] : [details.effort],
   ].join(' · ')
 }

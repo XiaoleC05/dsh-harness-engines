@@ -1,5 +1,5 @@
 ---
-description: "The generic ACP engine for users and maintainers who run an ACP agent CLI, such as Antigravity or Grok Build, as a Session harness with one persistent agent conversation per Session."
+description: "The generic ACP engine for users and maintainers who run an ACP agent CLI, such as Antigravity, Grok Build, OpenCode, Oh My Pi, Kimi Code, MiniMax Code, or ZCode, as a Session harness with one persistent agent conversation per Session."
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Mount one row per ACP agent CLI that runs as a Session harness, such as Antigravity (`agy acp`) or Grok Build (`grok agent stdio`). A Session using one of that row's provider routes keeps one agent process and one ACP session. Each model step is one `session/prompt` turn, so the agent keeps its context between messages and resumes the recorded session after a restart or an idle release. The CLI keeps its own sign-in and tools; the row chooses the command, model, and permission answers.
+Mount one row per ACP agent CLI that runs as a Session harness, such as Antigravity (`agy acp`), Grok Build (`grok agent stdio`), OpenCode (`opencode acp`), Oh My Pi (`omp --mode acp --approval-mode always-ask`), Kimi Code (`kimi acp`), MiniMax Code (`node .../@minimax-ai/code/cli.js acp`), or ZCode through the third-party `acp-extension-zcode` adapter. A Session using one of that row's provider routes keeps one agent process and one ACP session. Each model step is one `session/prompt` turn, so the agent keeps its context between messages and resumes the recorded session after a restart or an idle release. The CLI keeps its own sign-in and tools; the row chooses the command, model, and permission answers.
 
 ## Table of Contents
 
@@ -25,7 +25,7 @@ Mount one row per ACP agent CLI that runs as a Session harness, such as Antigrav
 <a id="use-this-package"></a>
 ## Use this package
 
-The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.subprocess`. [`dsh-harness-bundle`](../harness-bundle/README.md) inserts rows for Antigravity and Grok Build with their presets. A profile patch replaces a row's config to point at another executable, such as a CLI outside `PATH`:
+The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.subprocess`. [`dsh-harness-bundle`](../harness-bundle/README.md) inserts rows for Antigravity, Grok Build, OpenCode, Oh My Pi, Kimi Code, MiniMax Code, and ZCode with their presets. A profile patch replaces a row's config to point at another executable, such as a CLI outside `PATH`:
 
 ```yaml
 - id: harness-engine-grok-build
@@ -50,6 +50,8 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 | `displayName` | required | Name in lock and failure messages |
 | `preset` | required | Agent preset whose Sessions this engine serves |
 | `command`, `args` | required, `[]` | Agent executable and its arguments |
+| `modelCatalogFile` | auto for `antigravity` | Antigravity `config.json` containing `models.list` and `models.defaultModelId`. An explicit path wins. Otherwise `agyConfigDir` from `~/.cc-switch/settings.json` is trimmed, `~`-expanded, and stripped to its shared root when it ends in `antigravity-cli`, `antigravity`, or `config`; only `<root>/config/config.json` is read. A missing or relative override does not fall back to `~/.gemini`; only an absent override uses `~/.gemini/config/config.json`. Private `.cc-switch/agy/<provider>` directories are never scanned. Only derived metadata is cached (never credentials); unreadable or model-less files fall back to `routes`; file changes refresh the catalog, and when `~/.cc-switch` exists at startup, CC Switch `settings.json` changes re-resolve the root and watcher without reloading the plugin |
+| `unavailableModels` | `[gemini-4-argon]` | Model ids excluded from both the derived and static catalog. Defaults to excluding deprecated `gemini-4-argon`; pass `[]` to restore it. Keep at least one model per route. Excluded models are absent from `listModels`, `resolveModelInfo`, default selections, and engine rosters; a Session targeting one fails before starting an engine process |
 | `modelArgs` | none | Arguments inserted into `args` at `insertAt`; `{model}` and `{effort}` take the Session's model and effort, and effort arguments are omitted without an effort |
 | `configOptions` | none | ACP session configuration options that receive the model id (`model`) and the effort (`effort`). Grok 2.x ignores the startup `--reasoning-effort` flag, so map effort to its runtime `reasoning_effort` option |
 | `authenticate` | none | Authentication method used once when the agent answers `auth_required` |
@@ -64,6 +66,22 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 | `disposeEofGraceMs`, `disposeGraceMs` | `6000`, `3000` | Grace after stdin EOF, and between termination tiers |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-harness-engine-acp) lists every accepted field.
+
+For `antigravity`, the catalog reader collapses `models.list` variants such as `gemini-4-hydrogen-low` and `gemini-4-hydrogen-high` into one model family with ordered `efforts`, and derives each family's context window, input modalities, default flag, and default effort from `models.list` and `models.defaultModelId`. The ACP-only `gemini-pro-orchestrator` built-in is filtered out; the four CC Switch families are listed. The route's `models` stay as the static fallback when the file is missing or unreadable. `unavailableModels` filters both sources after derivation; excluding the configured default promotes the first remaining family. The engine's default model follows the derived catalog and is recalculated when the file changes.
+
+`unavailableModels` defaults to `[gemini-4-argon]`. The engine schema fills this default when the field is omitted, so a profile row that overrides `harness-engine-antigravity` replaces the bundle `config` object without losing the default exclusion. Pass `unavailableModels: []` to restore argon. The bundle declares the same default explicitly and retains all four families in its static fallback.
+
+OpenCode is configured by the bundle with `command: opencode`, `args: [acp]`, `resume: [load]`, and `configOptions: { model: model }` only. Its 11 models use the ids advertised by OpenCode 2.6.1; context windows and reasoning efforts are deliberately omitted (the effort option appears only after model selection). Run `opencode auth login` before the first Session; the CLI owns its credentials. The bundle does not add an ACP `authenticate` method because that flow has not been verified. Its route also sets `env.OPENCODE_CONFIG_CONTENT` to OpenCode's own `permission` policy `{edit: ask, write: ask, bash: ask, webfetch: ask}` (read remains allowed): the route value is a literal child-process environment entry and makes OpenCode emit `session/request_permission`, which this engine answers through the Session permission preset (`workspace-write` asks, `danger-full-access` allows, fallback rejects). This is the tool permission policy, not OpenCode build/plan mode.
+
+Kimi Code is configured by the bundle with `command: kimi`, `args: [acp]`, `modelArgs: { insertAt: 0, model: ['-m', '{model}'] }`, and `resume: [load]`. Its three models come from the local Kimi Code provider list (context window 1048576, text/image input); `configOptions`, `efforts`, and `authenticate` are omitted because ACP option mapping and sign-in are not verified yet. ACP initialization succeeds, but `session/new` requires authentication until `kimi login` or `kimi acp --login` is run. Whether ACP actually accepts root-level `-m` preselection remains unverified until sign-in.
+
+Oh My Pi (OMP 19.7.1) is configured by the bundle with `command: omp`, `args: [--mode, acp, --approval-mode, always-ask]`, `configOptions: { model: model, effort: thinking }`, and `resume: [load]`. Its 42 models are the locally advertised OMP catalog (default `cc-switch-aicode-with/gpt-6.2-sol`); each declares text/image input, thinking offers `off/auto/low/medium/high/xhigh/max`, and the default effort is `high`. With always-ask, write tools raise ACP `session/request_permission` (allow_once/allow_always/reject_once) and DSH permission presets answer; a cancelled request returned `stopReason=end_turn` without writing the file, while reading `read-probe.txt` raised no permission request and read tools are allowed directly. Existing local credentials are reused through `authMethods` id `agent` (no extra sign-in step). A real default-model ACP prompt returned `end_turn`; other model/thinking combinations and `resume: [load]` are not individually tested, and the advertised `mode` option is not mapped.
+
+MiniMax Code (0.8.9) is configured by the bundle with `command: node`, `args: ['D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js', acp]` (directly running the CLI JS entry, not `mcode.cmd`), `configOptions: { model: model, effort: thinkingEffort }`, and `resume: [load]`. Its five models default to `minimax/MiniMax-M3.1-Flash`; each declares text/image input, thinkingEffort offers `default/low/medium/high/xhigh/max`, and the default effort is `default`. The handshake advertises no `authMethods`; a real default-model prompt returned `end_turn`. Other model/thinking combinations, `resume: [load]`, and tool permission approvals are not individually tested. `permissionMode` (`default/auto/bypassPermissions`) is MiniMax's own configOption and is not controlled by DSH permission presets: the local config currently sets it to `default` (Ask), yet writes inside the workspace still complete automatically without a permission request; upstream control or another restriction is needed. Its advertised `contextWindow` option is not mapped, so no model window is declared; the `mode` option is not mapped either.
+
+ZCode is configured by the bundle through the separate third-party Apache-2.0 adapter `acp-extension-zcode` 0.91.0: `command: node`, `args: ['D:/01_DevTools/dsh-engine-clis/zcode-acp/node_modules/acp-extension-zcode/dist/cli.js']` (its absolute `dist/cli.js`, not a `.cmd` shim), `configOptions: { model: model, effort: thought }`, and `resume: [load]`. Its route env sets `ZCODE_BIN` to the standalone `zcode-cli/glm/zcode.cjs`, `ZCODE_NODE` to Node.js 22+, and `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` to `zcode-cli/config/provider/zcode-builtin.json`. These files are the standalone headless CLI extracted from the ZCode 4.0.0 desktop installer (`zcode.cjs` 0.18.0) plus its config provider JSON; keep them in the standalone `zcode-cli` directory (default `D:/01_DevTools/dsh-engine-clis/zcode-cli`), with no ZCode desktop app or TUI required. The one observed model is `account:bigmodel-individual-coding-plan\GLM-5.3` (GLM-5.3, efforts low/high/max, default max, text/image). Install `npm install -g acp-extension-zcode`, then run `zcode login`; existing Session credentials can be reused automatically. This is not an official ZCode ACP. A pre-login DSH smoke reached initialize/session new but failed at model selection because the adapter had no provider-registry snapshot; sign in before using this row. Login-dependent prompts and permissions are unverified.
+
+Model selection is fail-closed for ACP config options. On create, resume, or load, the engine requires an advertised select `model` option containing the exact target family or variant (and an advertised select effort option containing the target when a separate effort option is configured and no model variant applies). Each `session/set_config_option` response must include the full `configOptions` with the expected `currentValue`; when both model and effort are set, the final response must still match both. A missing option, unadvertised value, empty/partial return, or mismatched echo fails startup with `HARNESS_ENGINE_START_FAILED` before any `session/prompt` and releases the process. The conversation exposes `modelReceipt` with `accepted` and `completed` stages (and an optional `onModelReceipt` observer); `upstreamConfirmed` remains `false` because an ACP RPC echo is not independent evidence of the upstream model. Legacy `models.currentModelId` fields are not compared directly with family IDs.
 
 ### What a Session gets
 
@@ -88,6 +106,7 @@ An agent that answers `auth_required` is authenticated once with `authenticate`;
 | File | Role |
 |---|---|
 | [`src/index.ts`](src/index.ts) | Plugin entry: config schema and engine registration |
+| [`src/model-catalog.ts`](src/model-catalog.ts) | Read-only Antigravity model catalog reader and CC Switch/agy config discovery |
 | [`src/conversation.ts`](src/conversation.ts) | One Session's ACP process, handshake, session reopening, turns, update mapping, and teardown |
 
 ### Process and teardown
@@ -106,7 +125,7 @@ The agent starts through `ctx.subprocess` with the route's `env` and resolved cr
 ## Further Exploration
 
 - [Harness binding](../harness/README.md) — engine registration, turn input, and the lock.
-- [Harness bundle](../harness-bundle/README.md) — the shipped Antigravity and Grok Build rows.
+- [Harness bundle](../harness-bundle/README.md) — the shipped Antigravity, Grok Build, OpenCode, Oh My Pi, Kimi Code, MiniMax Code, and ZCode rows.
 - [ACP subagent](../../subagent/subagent-acp/README.md) — the one-shot ACP delegation backend.
 - [Subprocess seam](../../subprocess/subprocess/README.md) — process environment scrubbing and teardown.
 

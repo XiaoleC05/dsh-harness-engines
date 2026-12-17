@@ -8,7 +8,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneProps, type EngineRowProps } from '../src/client/EngineMenu.tsx'
 import { SessionRouteLabel, type SessionRouteLabelProps } from '../src/client/SessionRouteLabel.tsx'
 import { en, zh } from '../src/client/locales.ts'
-import type { ModelCatalogSnapshot } from '../src/client/route.ts'
+import type { ModelCatalogSnapshot, RouteSelection } from '../src/client/route.ts'
 
 afterEach(cleanup)
 
@@ -24,35 +24,58 @@ const catalog: ModelCatalogSnapshot = {
   }],
 }
 
-function rowProps(provider = 'deepseek-official'): EngineRowProps {
-  return {
+interface ProjectionOptions {
+  readonly engines?: typeof engines
+  readonly next?: RouteSelection | null
+  readonly lock?: { readonly selection: RouteSelection } | null
+  readonly lockPending?: boolean
+  readonly catalog?: ModelCatalogSnapshot | null
+  readonly hostLocked?: boolean
+}
+
+function makeProps(options: ProjectionOptions = {}) {
+  const recorded = options.next === undefined
+    ? { provider: 'deepseek-official', model: 'deepseek-chat' }
+    : options.next
+  const selectEngine = vi.fn(async (_selection: RouteSelection) => null as string | null)
+  const lockSelection = vi.fn(async (_selection: RouteSelection) => null as string | null)
+  const props = {
     sessionId: brandString<SessionId>('root'),
-    locked: false,
-    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(catalog),
+    locked: options.hostLocked === true,
+    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(options.catalog === undefined ? catalog : options.catalog),
+    useProjection: (key: string) => {
+      if (key === 'harnessEngines') return options.engines === undefined ? { engines } : options.engines === null ? undefined : { engines: options.engines }
+      if (key === 'modelSelectionLock') return options.lockPending === true ? undefined : options.lock ?? null
+      if (key === 'modelSelection') return { lastUsed: null, next: recorded }
+      return undefined
+    },
     openPane: vi.fn(),
     dismiss: vi.fn(),
     reportFailure: vi.fn(),
-    useProjection: (key: string) => key === 'harnessEngines'
-      ? { engines }
-      : { lastUsed: null, next: { provider, model: provider === 'claude-code' ? 'MiniMax-M4[1m]' : 'deepseek-chat' } },
-    t: makeTranslate(zh),
-  } as EngineRowProps
-}
-
-function paneProps(selectEngine = vi.fn(async () => null as string | null)): EnginePaneProps {
-  return {
-    ...rowProps('deepseek-official'),
-    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(catalog),
     selectEngine,
-  } as EnginePaneProps
+    lockSelection,
+    t: makeTranslate(zh),
+  }
+  return { props, selectEngine, lockSelection }
 }
 
-it('opens the engine list from the model menu row', () => {
-  const props = rowProps('claude-code')
+function rowProps(options: ProjectionOptions = {}): EngineRowProps {
+  return makeProps(options).props as unknown as EngineRowProps
+}
+
+function paneProps(options: ProjectionOptions = {}): { props: EnginePaneProps; selectEngine: ReturnType<typeof vi.fn>; lockSelection: ReturnType<typeof vi.fn> } {
+  const made = makeProps(options)
+  return { ...made, props: made.props as unknown as EnginePaneProps }
+}
+
+it('opens the engine list from the model menu row and announces the selected state', () => {
+  const props = rowProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } })
   render(<EngineRow {...props} />)
-  const row = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code' })
-  expect(row.textContent).toBe('引擎Claude Code')
+  const row = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已选择' })
+  expect(row.textContent).toBe('引擎Claude Code已选择')
   expect(row.getAttribute('data-model-menu-pane')).toBe('harness-engine')
+  expect(row.getAttribute('data-engine-state')).toBe('selected')
+  expect(row.hasAttribute('disabled')).toBe(false)
   fireEvent.click(row)
   expect(props.openPane).toHaveBeenCalledExactlyOnceWith({ key: 'harness-engine', title: '引擎' })
 })
@@ -60,13 +83,14 @@ it('opens the engine list from the model menu row', () => {
 it('hides the row when the host published no engines', () => {
   const props = rowProps()
   props.useProjection = () => undefined
+  props.useCatalog = (select) => select({ groups: [] })
   render(<EngineRow {...props} />)
   expect(screen.queryByRole('menuitem')).toBeNull()
 })
 
-it('records the chosen engine model and reports a refusal', async () => {
-  const selectEngine = vi.fn(async () => 'session/model-locked: locked')
-  const props = paneProps(selectEngine)
+it('records the chosen engine model, keeps the pane open, and reports a refusal', async () => {
+  const { props, selectEngine } = paneProps()
+  selectEngine.mockResolvedValueOnce('session/model-locked: locked')
   render(<EnginePane {...props} />)
   fireEvent.click(screen.getByRole('menuitemradio', { name: 'Claude Code' }))
   await vi.waitFor(() => {
@@ -74,15 +98,127 @@ it('records the chosen engine model and reports a refusal', async () => {
   })
   expect(selectEngine).toHaveBeenCalledWith({ provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' })
   expect(props.dismiss).not.toHaveBeenCalled()
+  cleanup()
+  const success = paneProps()
+  render(<EnginePane {...success.props} />)
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Claude Code' }))
+  await vi.waitFor(() => expect(success.selectEngine).toHaveBeenCalledOnce())
+  expect(success.props.dismiss).not.toHaveBeenCalled()
+  expect(success.props.reportFailure).not.toHaveBeenCalled()
+})
+
+it('shows the displayed engine, model, and effort and locks the selection explicitly', async () => {
+  const { props, lockSelection } = paneProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } })
+  render(<EnginePane {...props} />)
+  const pane = document.querySelector('[data-engine-state]') as HTMLElement
+  expect(pane.getAttribute('data-engine-state')).toBe('selected')
+  expect(pane.querySelector('[data-engine-detail="engine"]')?.textContent).toBe('Claude Code')
+  expect(pane.querySelector('[data-engine-detail="model"]')?.textContent).toBe('MiniMax-M4')
+  expect(pane.querySelector('[data-engine-detail="effort"]')?.textContent).toBe('High')
+  expect(screen.getByRole('status').textContent).toBe('已选择')
+  fireEvent.click(screen.getByRole('button', { name: '锁定当前选择' }))
+  await vi.waitFor(() => expect(lockSelection).toHaveBeenCalledExactlyOnceWith({
+    provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high',
+  }))
+  expect(props.dismiss).not.toHaveBeenCalled()
+  cleanup()
+  const rejected = paneProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } })
+  rejected.lockSelection.mockResolvedValueOnce('当前会话已锁定为其它模型。')
+  render(<EnginePane {...rejected.props} />)
+  fireEvent.click(screen.getByRole('button', { name: '锁定当前选择' }))
+  await vi.waitFor(() => {
+    expect(rejected.props.reportFailure).toHaveBeenCalledWith('锁定失败：当前会话已锁定为其它模型。')
+  })
+})
+
+it('lists every engine as locked and read-only after the Session is locked', () => {
+  const lock = { selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } }
+  const row = rowProps({ lock })
+  render(<EngineRow {...row} />)
+  const button = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已锁定' })
+  expect(button.textContent).toContain('已锁定')
+  expect(button.querySelectorAll('svg')).toHaveLength(1)
+  expect(button.hasAttribute('disabled')).toBe(false)
+  expect(button.title).toBe(zh['panel.locked'])
+  fireEvent.click(button)
+  expect(row.openPane).toHaveBeenCalledOnce()
+  cleanup()
+  const { props, selectEngine, lockSelection } = paneProps({ lock })
+  render(<EnginePane {...props} />)
+  const pane = document.querySelector('[data-engine-state]') as HTMLElement
+  expect(pane.getAttribute('data-engine-state')).toBe('locked')
+  const options = screen.getAllByRole('menuitemradio') as HTMLButtonElement[]
+  expect(options).toHaveLength(2)
+  for (const option of options) {
+    expect(option.disabled).toBe(true)
+    expect(option.textContent).toContain('已锁定')
+    expect(option.querySelectorAll('svg')).toHaveLength(1)
+  }
+  expect(screen.getByRole('menuitemradio', { name: 'Claude Code已锁定' }).getAttribute('aria-checked')).toBe('true')
+  expect(screen.queryByText('当前选择')).toBeNull()
+  expect(screen.queryByText('新建会话')).toBeNull()
+  expect(screen.queryByRole('button', { name: '锁定当前选择' })).toBeNull()
+  expect(selectEngine).not.toHaveBeenCalled()
+  expect(lockSelection).not.toHaveBeenCalled()
+})
+
+it('fail-closes engine controls and shows a waiting state while the lock projection is unknown', () => {
+  const next = { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } as const
+  const row = rowProps({ lockPending: true, next })
+  render(<EngineRow {...row} />)
+  const rowButton = screen.getByRole('menuitem') as HTMLButtonElement
+  expect(rowButton.disabled).toBe(true)
+  expect(rowButton.getAttribute('data-engine-state')).toBe('pending')
+  expect(rowButton.textContent).toContain(zh['engine.lockPending'])
+  expect(rowButton.getAttribute('aria-label')).toBe('选择引擎，当前 Claude Code，正在读取锁定状态')
+  fireEvent.click(rowButton)
+  expect(row.openPane).not.toHaveBeenCalled()
+  cleanup()
+
+  const { props, selectEngine, lockSelection } = paneProps({ lockPending: true, next })
+  render(<EnginePane {...props} />)
+  const pane = document.querySelector('[data-engine-state]') as HTMLElement
+  expect(pane.getAttribute('data-engine-state')).toBe('pending')
+  expect(screen.getByRole('status').textContent).toBe(zh['engine.lockPending'])
+  const options = screen.getAllByRole('menuitemradio') as HTMLButtonElement[]
+  expect(options).toHaveLength(2)
+  for (const option of options) expect(option.disabled).toBe(true)
+  expect(screen.queryByRole('button', { name: zh['engine.lock'] })).toBeNull()
+  fireEvent.click(options[0]!)
+  expect(selectEngine).not.toHaveBeenCalled()
+  expect(lockSelection).not.toHaveBeenCalled()
+})
+
+it('never locks without a selection', async () => {
+  const empty = paneProps({ next: null, catalog: { groups: [] } })
+  render(<EngineRow {...rowProps({ next: null, catalog: { groups: [] } })} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 DeepSeek Harness，未选择' }).textContent).toContain('未选择')
+  cleanup()
+  render(<EnginePane {...empty.props} />)
+  const lockButton = screen.getByRole('button', { name: '锁定当前选择' }) as HTMLButtonElement
+  expect(lockButton.disabled).toBe(true)
+  expect(lockButton.title).toBe(zh['engine.lockNeedSelection'])
+  expect(screen.getByRole('status').textContent).toBe('未选择')
+  fireEvent.click(lockButton)
+  expect(empty.lockSelection).not.toHaveBeenCalled()
+})
+
+it('respects the host owner lock on the row, engine options, and lock action', () => {
+  const locked = paneProps({ hostLocked: true })
+  render(<EngineRow {...rowProps({ hostLocked: true })} />)
+  expect((screen.getByRole('menuitem') as HTMLButtonElement).disabled).toBe(true)
+  cleanup()
+  render(<EnginePane {...locked.props} />)
+  for (const option of screen.getAllByRole('menuitemradio')) expect((option as HTMLButtonElement).disabled).toBe(true)
+  const lockButton = screen.getByRole('button', { name: '锁定当前选择' }) as HTMLButtonElement
+  expect(lockButton.disabled).toBe(true)
+  expect(locked.lockSelection).not.toHaveBeenCalled()
 })
 
 it('only renders a route in the header, leaving context and activities to DSH', () => {
   const store = createSnapshotStore<ModelCatalogSnapshot | null>(catalog)
   const props = {
-    ...rowProps('claude-code'),
-    useProjection: (key: string) => key === 'harnessEngines'
-      ? { engines }
-      : { lastUsed: null, next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } },
+    ...rowProps({ next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } }),
     useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(store.getSnapshot()),
     useSession: (select: (value: { subagent: null }) => unknown) => select({ subagent: null }),
     useSessions: (select: (value: { byId: object }) => unknown) => select({ byId: {} }),
@@ -94,43 +230,23 @@ it('only renders a route in the header, leaving context and activities to DSH', 
   expect(screen.queryByRole('meter')).toBeNull()
 })
 
-it('respects the session lock even when the host menu allows selection', () => {
-  const props = paneProps()
-  const project = props.useProjection
-  const locked = ((key: string) => key === 'modelSelectionLock'
-    ? { selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
-    : project(key as 'harnessEngines')) as EnginePaneProps['useProjection']
-  render(<EngineRow {...rowProps()} useProjection={locked} />)
-  render(<EnginePane {...props} useProjection={locked} />)
-  const row = screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已锁定' })
-  expect(row.hasAttribute('disabled')).toBe(true)
-  expect(row.title).toBe(zh['panel.locked'])
-  expect(row.textContent).toContain('已锁定')
-  expect(row.querySelector('svg')).not.toBeNull()
-  const target = screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' })
-  expect(target.hasAttribute('disabled')).toBe(true)
-  fireEvent.click(target)
-  expect(props.selectEngine).not.toHaveBeenCalled()
-})
-
 it('uses a refreshed custom engine roster without reopening the session', () => {
-  const props = rowProps('acp-demo')
+  const props = rowProps({ next: { provider: 'acp-demo', model: 'm' } })
   const updated = { ...catalog, engines: [...engines, { id: 'acp-demo', provider: 'acp-demo', model: 'm', name: 'Demo' }] }
   render(<EngineRow {...props} useCatalog={select => select(updated)} />)
-  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Demo' })).toBeTruthy()
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Demo，已选择' })).toBeTruthy()
 })
 
 it('shows the inherited catalog default engine before the first model selection', () => {
-  const props = rowProps('deepseek-official')
-  const inherited = { ...catalog, default: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
-  const blank = Object.assign(props, {
-    useProjection: (key: string) => key === 'harnessEngines' ? { engines } : { lastUsed: null, next: null },
-    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(inherited),
-  })
-  render(<EngineRow {...blank} />)
-  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code' }).textContent).toContain('Claude Code')
+  const catalogDefault = { ...catalog, default: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
+  const options = { next: null, catalog: catalogDefault } as const
+  const row = rowProps(options)
+  render(<EngineRow {...row} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已选择' }).textContent).toContain('Claude Code')
   cleanup()
-  render(<EnginePane {...blank} selectEngine={vi.fn(async () => null)} />)
+  const { props } = paneProps(options)
+  render(<EnginePane {...props} />)
   expect(screen.getByRole('menuitemradio', { name: 'Claude Code' }).getAttribute('aria-checked')).toBe('true')
   expect(screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' }).getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByRole('status').textContent).toBe('已选择')
 })

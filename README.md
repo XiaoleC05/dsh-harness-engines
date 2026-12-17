@@ -1,6 +1,8 @@
 # dsh-harness-engines
 
-在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）或 Grok Build（ACP），并在首轮后锁定引擎和模型。
+在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）、Grok Build（ACP）、OpenCode（ACP）、Oh My Pi（ACP）、Kimi Code（ACP）、MiniMax Code（ACP）或 ZCode（ACP 适配器），并在首轮后锁定引擎和模型。
+
+> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.16（六包同版） · 源码 [XiaoleC05/dsh-workbench](https://github.com/XiaoleC05/dsh-workbench)（`packages/harness-engines`） · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
 |---|---|---|
@@ -10,6 +12,22 @@
 | `harness-engine-codex` | `dsh-harness-engine-codex` | `harness-engine-codex` |
 | `harness-engine-pi` | `dsh-harness-engine-pi` | `harness-engine-pi` |
 | `harness-bundle` | `dsh-harness-bundle` | 组合补丁，不单独占一个运行中的 id |
+
+## 安装与升级
+
+本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是 monorepo GitHub Releases：tag `engines-v0.3.0-alpha.16`，必须同时带齐六个资产：
+
+- `dsh-harness-bundle-0.3.0-alpha.16.tgz`
+- `dsh-harness-0.3.0-alpha.16.tgz`
+- `dsh-harness-engine-acp-0.3.0-alpha.16.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.16.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.16.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.16.tgz`
+
+六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.16；不保留旧版本。旧独立 `dsh-harness-engines` 仓库不再作为安装来源，源码与问题统一在 monorepo 维护。
+
+六个包均声明 `engines.dsh: ^0.3.0-rc.3`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。手动打包或升级已有桌面 profile 时使用下方的桌面安装与维护命令；发布工具参数见 [docs/RELEASE.md](../../docs/RELEASE.md)。
+
+## 配置
+
+各包的 loader 行、模型路由、默认模型与引擎偏好保存在 profile／共享配置文件中，不存放在本仓库。Harness 面板保存的默认值写入 `harness.config.enginePreferences` 与 `harness.config.sessionDefaults`；引擎的 `settingsFile`、`configFile`、`modelCatalogFile` 等由各子包配置。组合入口见 [harness-bundle/cordis.patch.yml](harness-bundle/cordis.patch.yml)，逐引擎说明见下方“引擎控制台与对话界面”、[Pi 引擎说明](harness-engine-pi/README.md) 与各子包 README。
 
 ## 桌面安装与维护
 
@@ -26,22 +44,28 @@ node scripts/desktop.mjs --profile "$env:DSH_PROFILE_DIR" --check
 
 清理旧安装包时，先检查所有 profile 的清单、锁文件和当前安装备份的引用。保留运行中的 `dsh-engines-*` 目录，以及它的 `backup/package.json` 指向的上一组压缩包。校验两组都能读取后，可删除无引用的旧目录。
 
-从源码开发时，也可在桌面 profile 的 `cordis.patch.yml` 中用 `insert` 将 `name` 指向构建入口。把示例中的路径换成实际检出目录。同一份 ACP 插件可插入两行，用不同的 `id` 和 `config` 区分。
+从源码开发时，也可在桌面 profile 的 `cordis.patch.yml` 中用 `insert` 将 `name` 指向构建入口。把示例中的路径换成实际检出目录。同一份 ACP 插件可插入多行，用不同的 `id` 和 `config` 区分。
 
 ```yaml
 - insert:
     - id: harness
-      name: 'D:\work\dsh-harness-engines\harness\lib\index.js'
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness\lib\index.js'
     - id: harness-engine-antigravity
-      name: 'D:\work\dsh-harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-grok-build
-      name: 'D:\work\dsh-harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+    - id: harness-engine-opencode
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+    - id: harness-engine-kimi-code
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+    - id: harness-engine-zcode
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-claude-code
-      name: 'D:\work\dsh-harness-engines\harness-engine-claude\lib\index.js'
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-claude\lib\index.js'
     - id: harness-engine-codex
-      name: 'D:\work\dsh-harness-engines\harness-engine-codex\lib\index.js'
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-codex\lib\index.js'
     - id: harness-engine-pi
-      name: 'D:\work\dsh-harness-engines\harness-engine-pi\lib\index.js'
+      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-pi\lib\index.js'
 ```
 
 组合包按包名解析同一组引擎。模型路由和 CLI 配置见 [组合补丁](harness-bundle/cordis.patch.yml)。
@@ -54,15 +78,26 @@ Claude Code 从 `settingsFile` 指向的 `settings.json` 读取当前供应商�
 
 Antigravity 通过 `PATH` 中的 `agy` 启动器加载 CC Switch 网关配置。Pi 原生登录与 CC Switch `models.json` 接入见 [Pi 引擎说明](harness-engine-pi/README.md)。
 
+OpenCode 通过 `opencode acp` 接入，模型目录来自 ACP 会话的 `model` 配置项；首次使用先运行 `opencode auth login`，登录状态由 OpenCode CLI 自己管理，本套件不保存其凭据。bundle 的 OpenCode route 通过 `env.OPENCODE_CONFIG_CONTENT` 将 OpenCode 自身 `permission` 的 `edit`、`write`、`bash`、`webfetch` 设为 `ask`（`read` 保持默认允许）；该 route env 作为 OpenCode 子进程的字面覆盖，不依赖外部环境、不影响其他引擎。请求通过 ACP `session/request_permission` 交给 DSH 会话权限预设（`workspace-write` 询问、`danger-full-access` 允许，兜底拒绝）；这是 OpenCode 的工具权限策略，不是 build/plan mode 语义。
+
+Kimi Code 通过 `kimi acp` 接入，用根级 `modelArgs` 的 `-m` 预选模型（`resume: [load]`，不声明 configOptions/efforts/authenticate）；当前按本地 `provider list --json` 预列 K3、K2.7 Coding、K2.7 Coding Highspeed 三个模型。未登录时 ACP `session/new` 会返回 Authentication required，先运行 `kimi login` 或 `kimi acp --login`；ACP 是否接受根级 `-m` 预选与登录后的模型可用性尚未验证。
+
+Oh My Pi 通过 `omp --mode acp --approval-mode always-ask` 接入（OMP 19.7.1），支持 ACP `loadSession`、图像与嵌入上下文；`configOptions` 映射 `model` 与 `thinking`：42 个本地模型、默认 `cc-switch-aicode-with/gpt-6.2-sol`，thinking 为 `off/auto/low/medium/high/xhigh/max`、默认 `high`。always-ask 下写工具发出 ACP `session/request_permission`（options allow_once/allow_always/reject_once），由 DSH 权限预设应答；拒绝或取消时 stopReason=end_turn 且文件未写入，纯读工具直接允许、不发权限请求（已用 read-probe.txt 验证）。复用现有本地凭据（`authMethods` id `agent`），默认模型真实 ACP prompt 返回 `end_turn`；其余模型/thinking 组合与 `resume: [load]` 尚未逐一实测。安装/登录命令：`irm https://omp.sh/install.ps1 | iex`、`omp --version`、`omp login`。
+
+MiniMax Code 通过 `node D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js acp` 接入（0.8.9，不经过 `mcode.cmd`）；`configOptions` 映射 `model` 与 `thinkingEffort`：5 个模型、默认 `minimax/MiniMax-M3.1-Flash`，thinkingEffort 为 `default/low/medium/high/xhigh/max`、默认 `default`。握手不要求 `authMethods`，默认模型真实 prompt 返回 `end_turn`；`resume: [load]`、其他模型/thinking 组合尚未逐一实测。`permissionMode`（default/auto/bypassPermissions）是 MiniMax 自己的 configOption，不由 DSH 权限预设控制：当前本机 config 设为 default(Ask)，但工作区内写入仍自动完成、未发权限请求，需要上游开放控制或改用其它限制；`contextWindow` configOption 未映射、不声明模型窗口。安装/登录命令：`npm install -g @minimax-ai/code`、`mcode --version`、`mcode login`。
+
+ZCode 用 Node 直接运行第三方 Apache-2.0 ACP 适配器 `acp-extension-zcode` 0.91.0（不是 ZCode 官方 ACP），由适配器驱动从 ZCode 4.0.0 桌面安装包抽出的独立 headless CLI（`zcode.cjs` 0.18.0）与配套 config provider 文件；使用独立的 `zcode-cli` 目录，无需安装 ZCode 桌面程序或 TUI。bundle 的 `harness-engine-zcode` 行将 `model` 和 `thought` 映射为 ACP 配置项（默认模型 `account:bigmodel-individual-coding-plan\GLM-5.3`，effort 为 low/high/max，默认 max），route env 提供 `ZCODE_BIN`（`zcode-cli/glm/zcode.cjs`）、`ZCODE_NODE`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`（`zcode-cli/config/provider/zcode-builtin.json`）。需另行安装 `npm install -g acp-extension-zcode` 并用 `zcode login` 登录（会话已有 credentials 时可自动复用）；登录后的 prompt、权限与模型可用性尚未验证。
+
 ## 引擎控制台与对话界面
 
-- 未设置新会话默认模型时，首轮前在输入框旁的模型菜单选择本次会话的模型。侧栏「引擎」打开独立的全局控制台：总览全部会话的活跃任务、引擎健康与最近调用，切换当前对话不会改变这里的数据；停止运行中的任务需要二次确认。
-- 控制台的「引擎与模型」顶部可设置「新会话默认配置」：默认引擎、模型、推理档位和协作模式。保存后，新会话在创建、复用或恢复为空白会话时自动应用，同时同步当前存活的空白根会话并立即绑定；设置默认模型后，引擎、模型、推理档位与协作模式立即锁定，已有带历史的会话不受影响。未设置默认模型时仍在首轮绑定。
-- 输入框下方 dock 状态栏有轻量「协作模式」控件：未开启时只显示图标，开启后显示状态，锁定时变为带小锁的只读徽章，不再占用输入框工具行；模型菜单中的原生团队入口仍可用，但同样受宿主锁定。
+- 未设置新会话默认模型时，首轮前在输入框旁的模型菜单选择本次会话的模型；引擎面板展示引擎、模型和推理档位，标出「已选择 / 未选择」，并提供「锁定当前选择」显式锁定。锁定后引擎列表中的每一项只读显示锁图标与「已锁定」，不再显示底部摘要或新建会话入口。侧栏「引擎」打开独立的全局控制台：总览全部会话的活跃任务、引擎健康与最近调用，切换当前对话不会改变这里的数据；停止运行中的任务需要二次确认。
+- 控制台的「引擎与模型」顶部可设置「新会话默认配置」：默认引擎、模型、推理档位和协作模式。保存后，新会话在创建、复用或恢复为空白会话时应用为初始选择，同时同步当前存活的空白根会话的初始选择；默认值不直接绑定，首轮发送或显式点击「锁定当前选择」后才锁定引擎、模型、推理档位与协作模式，已有带历史的会话不受影响。
+- Antigravity 的模型目录从生效的 `config.json` 动态读取：默认按 `~/.cc-switch/settings.json` 的 `agyConfigDir`（缺省为 `~/.gemini`）推导 `config/config.json`，也可用 `modelCatalogFile` 显式指定；推导出四个模型族（hydrogen / neon / carbon / argon）及其推理强度、上下文窗口、图片模态和默认选择，ACP 内置的 Orchestrator 不计入目录。`unavailableModels` 默认 `["gemini-4-argon"]`，Schemastery 会在字段缺失时填入默认值，因此覆盖该行的 profile 即使整体替换 `config` 且没写该字段，也会过滤已弃用的 argon；显式 `[]` 可恢复。过滤在动态派生与静态回退之后统一生效；bundle 显式使用同一默认（静态四族仍保留作回退）。文件不可读时回退到 bundle 中的四族静态模型，文件变化后自动刷新菜单。
+- 输入框下方 dock 只保留一个无文字的「协作模式」图标按钮：直接调用 `remote.agentTeams.setEnabled` 切换；模型菜单中宿主原生「智能体团队协作」入口由本插件隐藏。投影缺失时保留同高占位与最近有效状态；会话锁定后按钮禁用。底部不再显示引擎/模型摘要、已锁定、新建会话或进程状态文字；上下文读数在进程读取失败期间沿用最近有效值。
 - 控制台的「引擎与模型」编辑各引擎的全局默认模型与空闲释放时间，不会改动任何当前会话。「诊断与运维」必须先显式选择目标会话，才开放模型实测、协作和历史恢复等会消耗额度的工具；未保存的编辑会阻止刷新和切换引擎。首轮锁定后仍可在控制台保存默认模型，供下次选择该引擎时使用。
 - 外部引擎支持设置空闲释放时间，在已注册的提供方下添加模型、编辑名称、上下文长度、推理档位和图片输入。编辑已有模型后可「恢复原值」，新增的模型可以移除。请填写提供方实际支持的模型 ID 和能力。原生引擎提供默认模型选择。
 - 编辑通过宿主设置服务保存到当前 profile 的 `harness.config.enginePreferences` 与 `harness.config.sessionDefaults`。没有可写设置服务时面板只读。模型覆盖按引擎、提供方、ID 匹配，恢复原值后继续读取共享文件。
-- 模型菜单标出已知上下文上限。对话输入框右下角显示占用环、百分比和已用量 / 上限，模型按钮会收起重复的上限标签。悬停数字可查看完整用量和剩余量，宿主提供明细时可点击占用环展开。优先采用运行中引擎最近一次上报的上下文占用，其次使用宿主按最近一次成功请求落盘的输入侧用量与增量估算；输出 token 计入本轮费用，但在成为下一次输入前不计入上下文占用。容量优先采用引擎上报的有效窗口，其次采用模型声明。缺少数据时用「—」标注，已用量和上限都已知时才计算比例。窄窗口优先保留百分比。
+- 模型菜单标出已知上下文上限。对话输入框右下角显示占用环、百分比和已用量 / 上限，模型按钮会收起重复的上限标签。悬停数字可查看完整用量和剩余量，宿主提供明细时可点击占用环展开。优先采用运行中引擎最近一次上报的上下文占用（读取失败期间保留最近有效快照），其次使用宿主按最近一次成功请求落盘的输入侧用量与增量估算；输出 token 计入本轮费用，但在成为下一次输入前不计入上下文占用。容量优先采用引擎上报的有效窗口，其次采用模型声明。缺少数据时用「—」标注，已用量和上限都已知时才计算比例。窄窗口优先保留百分比。
 - 顶栏右侧「子代理」显示活跃数 / 列表总数，点开可查看各代理的名称和状态。启动中、运行中和等待中的代理计入活跃数。列表包含宿主已加载的本会话子代理，以及 Codex 或 Claude Code 当前进程上报的活跃代理和最近 8 个已结束的代理。进程释放后不再展示该进程的记录。
 - 顶栏「后台进程」计入当前会话的常驻引擎和运行中或正在停止的宿主任务。「子进程」统计引擎上报的活动命令，无法覆盖未上报的系统进程。鼠标悬停可查看引擎忙闲和任务数。
 - 外部引擎会话的侧栏活动沿用原生分区：引擎上报的子代理显示在「子智能体」，引擎进程显示在「后台任务」，不再单列每一条外部工具。工具调用实时显示为对话里的原生工具卡（引擎自有工具为 `harness_external`，回环桥接的 `dsh.*` 工具保留原名），不再写成推理文本行。正文按 Markdown 渲染，推理单独流式显示，Codex 推理摘要、Pi 思考增量与 Grok ACP 思考块均映射为原生推理块。Grok 2.x 私有 `_meta.usage` 的单调用读数用于上下文与计费，多调用累计只计费；Pi 的会话统计估算不再覆盖实报占用。
@@ -96,6 +131,11 @@ Antigravity 通过 `PATH` 中的 `agy` 启动器加载 CC Switch 网关配置。
 
 ## 文档
 
+- [变更日志](CHANGELOG.md) · [发布入口变更日志](harness-bundle/CHANGELOG.md)
 - [工作区结构与清理约定](docs/workspace.md)
 - [claude-squad 参考评估](docs/claude-squad-review.md)
 - [输入框界面评审的落地边界](docs/composer-ui-triage.md)
+
+## 变更与许可
+
+六包均为 MIT 许可，各自附带 `LICENSE`：`harness-bundle/LICENSE`、`harness/LICENSE`、`harness-engine-acp/LICENSE`、`harness-engine-claude/LICENSE`、`harness-engine-codex/LICENSE`、`harness-engine-pi/LICENSE`。变更见 [CHANGELOG.md](CHANGELOG.md)；发布与验证限制同时记录在 [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)。源码与问题跟踪：[XiaoleC05/dsh-workbench](https://github.com/XiaoleC05/dsh-workbench)。

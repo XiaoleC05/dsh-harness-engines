@@ -10,16 +10,38 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from './route.ts'
 import type {} from './projections.ts'
 
+/** Lifecycle of the external process reading. */
+export type ProcessStatus = 'idle' | 'loading' | 'ready' | 'error'
+
 export interface ProcessSnapshot {
+  /** Last valid engine status; kept while a refresh is failing. */
   readonly engine: EngineProcessStatus | null
+  /** idle: no external binding; loading: first read; ready: last read succeeded; error: last read failed. */
+  readonly status: ProcessStatus
+  /** Latest read failure while status is 'error'. */
+  readonly error: string | null
+  /** Time the last accepted snapshot changed, or null before the first success. */
+  readonly updatedAt: number | null
+  /** Whether another automatic retry is scheduled after a failed read. */
+  readonly retrying: boolean
 }
 
-const empty: ProcessSnapshot = { engine: null }
+export interface ProcessSource extends ObservableSnapshot<ProcessSnapshot> {
+  /** Retry an immediate read and renew the bounded auto-retry budget. */
+  refresh(): void
+}
+
+/** Delays after consecutive failed reads; no further automatic attempt follows the last one. */
+export const PROCESS_RETRY_DELAYS = [1000, 2000, 4000] as const
+const POLL_BUSY_MS = 1000
+const POLL_IDLE_MS = 5000
+
+const empty: ProcessSnapshot = { engine: null, status: 'idle', error: null, updatedAt: null, retrying: false }
 type Monitors = Map<SessionId, ReturnType<typeof monitor>>
 const active = new WeakMap<Context, Monitors>()
 
 /** 一个会话只需要一个轮询。 */
-export function observeProcesses(ctx: Context, sessionId: SessionId): ObservableSnapshot<ProcessSnapshot> {
+export function observeProcesses(ctx: Context, sessionId: SessionId): ProcessSource {
   const sessions: Monitors = active.get(ctx) ?? new Map()
   active.set(ctx, sessions)
   return {
@@ -40,11 +62,29 @@ export function observeProcesses(ctx: Context, sessionId: SessionId): Observable
         }
       }
     },
+    refresh() {
+      sessions.get(sessionId)?.wake()
+    },
   }
 }
 
 function activeSubagent({ status }: HarnessSubagent): boolean {
   return status === 'starting' || status === 'running' || status === 'waiting'
+}
+
+/** Whether an engine process is actively working for its Session. */
+export function isProcessBusy(engine: EngineProcessStatus): boolean {
+  return engine.busy || engine.children > 0 || (engine.subagents?.some(activeSubagent) ?? false)
+}
+
+function failureText(value: unknown): string {
+  if (typeof value === 'object' && value !== null) {
+    const message: unknown = Reflect.get(value, 'message')
+    if (typeof message === 'string' && message.length > 0) return message
+    const code: unknown = Reflect.get(value, 'code')
+    if (typeof code === 'string' && code.length > 0) return code
+  }
+  return 'unavailable'
 }
 
 function monitor(ctx: Context, sessionId: SessionId) {
@@ -56,37 +96,102 @@ function monitor(ctx: Context, sessionId: SessionId) {
   let requested = false
   let running = false
   let bound = false
+  let failures = 0
+  const clearTimer = (): void => {
+    if (timer === undefined) return
+    clearTimeout(timer)
+    timer = undefined
+  }
+  const schedule = (delay: number): void => {
+    clearTimer()
+    timer = setTimeout(() => { timer = undefined; void poll() }, delay)
+  }
+  const reset = (): void => {
+    clearTimer()
+    failures = 0
+    requested = false
+    if (state.getSnapshot() !== empty) state.set(empty)
+  }
   const poll = async (): Promise<void> => {
     if (controller.signal.aborted) return
-    clearTimeout(timer)
-    if (!bound && state.getSnapshot().engine) state.set(empty)
+    clearTimer()
+    if (!bound) {
+      reset()
+      return
+    }
     if (pending) {
       requested = true
       return
     }
-    if (document.hidden || !bound) return
+    if (document.hidden) return
     pending = true
-    let engine: EngineProcessStatus | null = null
+    const first = state.getSnapshot()
+    if (first.status === 'idle') state.set({ ...first, status: 'loading' })
+    let engine: EngineProcessStatus | null = first.engine
+    let failure: string | null = null
     try {
       const result = await connection.rpc.call(SETTINGS_CHANNEL, 'processes', sessionId, controller.signal)
-      if (result.ok) engine = result.value as EngineProcessStatus | null
-    } catch {
-      // 断线后清除旧状态。
+      if (result.ok) engine = (result.value as EngineProcessStatus | null) ?? null
+      else failure = failureText(result.error)
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
     }
     pending = false
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || !bound) return
+    const before = state.getSnapshot()
+    if (failure === null) {
+      failures = 0
+      const unchanged = before.status === 'ready' && before.error === null && !before.retrying
+        && JSON.stringify(before.engine) === JSON.stringify(engine)
+      if (!unchanged) {
+        state.set({ engine, status: 'ready', error: null, updatedAt: Date.now(), retrying: false })
+      }
+    } else {
+      failures += 1
+      state.set({
+        engine: before.engine,
+        status: 'error',
+        error: failure,
+        updatedAt: before.updatedAt,
+        retrying: failures <= PROCESS_RETRY_DELAYS.length,
+      })
+    }
     if (requested) {
       requested = false
-      refresh()
+      failures = 0
+      schedule(0)
       return
     }
-    if (JSON.stringify(state.getSnapshot().engine) !== JSON.stringify(engine)) state.set({ engine })
-    if (engine || running) {
-      const busy = running || engine?.busy || engine?.children || engine?.subagents?.some(activeSubagent)
-      timer = setTimeout(refresh, busy ? 1000 : 5000)
+    if (document.hidden) return
+    const current = state.getSnapshot()
+    if (current.status === 'error') {
+      if (current.retrying) {
+        schedule(PROCESS_RETRY_DELAYS[Math.min(failures - 1, PROCESS_RETRY_DELAYS.length - 1)] ?? POLL_BUSY_MS)
+      }
+      return
+    }
+    if (current.engine !== null || running) {
+      schedule(running || (current.engine !== null && isProcessBusy(current.engine)) ? POLL_BUSY_MS : POLL_IDLE_MS)
     }
   }
-  const refresh = (): void => { void poll() }
+  const wake = (): void => {
+    if (controller.signal.aborted) return
+    clearTimer()
+    failures = 0
+    if (pending) {
+      requested = true
+      return
+    }
+    requested = false
+    void poll()
+  }
+  const onVisibility = (): void => {
+    if (document.hidden) {
+      clearTimer()
+      return
+    }
+    wake()
+  }
   let offSession: (() => void) | undefined
   let offLock: (() => void) | undefined
   let offRoster: (() => void) | undefined
@@ -111,31 +216,36 @@ function monitor(ctx: Context, sessionId: SessionId) {
       if (running === nextRunning && bound === nextBound) return
       running = nextRunning
       bound = nextBound
-      refresh()
+      if (!bound) {
+        reset()
+        return
+      }
+      wake()
     }
     offSession = session?.subscribe(update)
     offLock = lock?.subscribe(update)
     offRoster = roster?.subscribe(update)
     running = !!session?.getSnapshot().running
     bound = observesExternal()
-    refresh()
+    if (bound) wake()
+    else reset()
   }
   // 面板可能先于会话数据挂载。
   const offRetention = ctx.sessions.retainInfo?.(sessionId).subscribe(bind)
   const offReconnect = ctx.on('connection/reset', bind)
-  document.addEventListener('visibilitychange', refresh)
+  document.addEventListener('visibilitychange', onVisibility)
   bind()
   const stop = (): void => {
     controller.abort()
-    document.removeEventListener('visibilitychange', refresh)
+    clearTimer()
+    document.removeEventListener('visibilitychange', onVisibility)
     offSession?.()
     offLock?.()
     offRoster?.()
     offRetention?.()
     offReconnect()
-    clearTimeout(timer)
   }
-  return { state, stop, users: 0 }
+  return { state, stop, users: 0, wake }
 }
 
 const agentStatus = {

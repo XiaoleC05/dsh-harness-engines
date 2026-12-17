@@ -3,19 +3,38 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  min-height: calc(22px + var(--dsh-content-font-delta-secondary, 0px));
   flex: 0 1 auto;
   font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
   line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
   white-space: nowrap;
 }
 
-.toggle, .badge {
+.placeholder {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  flex: none;
   box-sizing: border-box;
+  width: 22px;
   height: calc(22px + var(--dsh-content-font-delta-secondary, 0px));
-  padding: 1px 8px;
+}
+
+.skeleton {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: calc(22px + var(--dsh-content-font-delta-secondary, 0px));
+  padding: 0;
   border: none;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
@@ -23,22 +42,23 @@
   font: inherit;
   line-height: inherit;
   white-space: nowrap;
+  cursor: pointer;
 }
 
-.toggle { cursor: pointer; }
-.badge { cursor: default; }
-
-.iconOnly {
-  width: 22px;
-  justify-content: center;
-  padding: 0;
-  color: var(--dsw-alias-label-secondary);
+.toggle.on {
+  color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-state-business-tertiary);
 }
 
 @media (hover: hover) {
-  .toggle:hover {
+  .toggle:not(:disabled):hover {
     background: var(--dsw-alias-interactive-bg-hover);
     color: var(--dsw-alias-label-primary);
+  }
+
+  .toggle.on:not(:disabled):hover {
+    background: var(--dsw-alias-state-business-tertiary);
+    color: var(--dsw-alias-state-business-primary);
   }
 }
 
@@ -49,32 +69,21 @@
 
 .toggle:disabled {
   cursor: default;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
+  background: transparent;
 }
 
 .icon { width: 14px; height: 14px; flex: none; }
-.lock { width: 12px; height: 12px; flex: none; color: var(--dsw-alias-label-secondary); }
-.label { color: var(--dsw-alias-label-secondary); }
-.state { color: var(--dsw-alias-label-secondary); }
 
 .error {
   display: inline-block;
   flex: 0 1 auto;
   min-width: 0;
-  max-width: min(260px, 40vw);
+  max-width: min(220px, 32vw);
   overflow: hidden;
   text-overflow: ellipsis;
   vertical-align: middle;
   color: var(--dsw-alias-state-error-primary, #cf4444);
   font-size: 12px;
-  white-space: nowrap;
-}
-
-.srOnly {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
   white-space: nowrap;
 }

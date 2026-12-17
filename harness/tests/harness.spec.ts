@@ -21,7 +21,7 @@ import Subagents from '@deepseek-ai/dsh-subagent'
 import { collaborate } from '../src/collaborate.ts'
 import HarnessService from '../src/index.ts'
 import type { Config } from '../src/index.ts'
-import type { HarnessEngine, HarnessEngineConversation, HarnessEngineImage, HarnessEngineOpenRequest } from '../src/types.ts'
+import type { HarnessEngine, HarnessEngineConversation, HarnessEngineImage, HarnessEngineOpenRequest, HarnessPermissionPolicy } from '../src/types.ts'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
@@ -68,10 +68,13 @@ interface EngineLog {
   readonly images: HarnessEngineImage[][]
   readonly aborted: boolean[]
   readonly conversations: HarnessEngineConversation[]
+  readonly decisions?: string[]
+  closes?: number
+  probePermission?: { readonly toolName: string; readonly title: string; readonly before?: Promise<void> }
 }
 
 /** An engine whose conversations echo each turn's input and report one tool call. */
-function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boolean } = {}): HarnessEngine {
+function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boolean; permission?: HarnessPermissionPolicy } = {}): HarnessEngine {
   return {
     ...options.auxiliary === false ? {} : { auxiliaryRoute: { provider: 'alpha', model: 'a' } },
     id: 'fake',
@@ -90,7 +93,7 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boole
       },
     },
     defaultModel: { provider: 'fake', model: 'm1' },
-    permission: { presets: {}, fallback: 'reject' },
+    permission: options.permission ?? { presets: {}, fallback: 'reject' },
     idleTimeoutMs: 60_000,
     open: (request) => {
       log.opens.push(request)
@@ -100,38 +103,46 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boole
         externalSessionId: request.resume?.externalSessionId ?? `conversation-${log.opens.length}`,
         closed: ended.promise,
         close: () => {
+          log.closes = (log.closes ?? 0) + 1
           ended.resolve()
           return Promise.resolve()
         },
-        turn: (turn) => {
+        turn: async (turn) => {
           log.turns.push([...turn.text])
           log.images.push([...turn.images])
           turn.delivered()
-          if (log.invoke) {
-            return log.invoke(request.mcpServers![0]!.url).then(() => {
-              turn.emit({ kind: 'text', text: 'done' })
-              return { kind: 'completed' as const }
-            })
+          if (log.probePermission) {
+            if (log.probePermission.before !== undefined) await log.probePermission.before
+            const decision = await turn.decide({ toolName: log.probePermission.toolName, title: log.probePermission.title })
+            if (log.decisions === undefined) log.decisions = []
+            log.decisions.push(decision)
+            if (!turn.signal.aborted) turn.emit({ kind: 'text', text: `decision:${decision}` })
+            return { kind: 'completed' }
           }
-          if (log.failTurn) return Promise.resolve({ kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: 'failed' })
+          if (log.invoke) {
+            await log.invoke(request.mcpServers![0]!.url)
+            turn.emit({ kind: 'text', text: 'done' })
+            return { kind: 'completed' as const }
+          }
+          if (log.failTurn) return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: 'failed' }
           if (log.leaveToolOpen) {
             turn.emit({ kind: 'tool', callId: 'open-1', title: 'Long command', toolKind: 'execute', status: 'in_progress' })
             turn.emit({ kind: 'tool', callId: 'open-1', title: 'Long command', toolKind: 'execute', status: 'in_progress' })
-            return Promise.resolve({ kind: 'cancelled' })
+            return { kind: 'cancelled' }
           }
           turn.emit({ kind: 'tool', callId: 'call-1', title: 'Read file', toolKind: 'read', status: 'pending' })
           turn.emit({ kind: 'tool', callId: 'call-1', title: '', toolKind: 'read', status: 'completed' })
           turn.emit({ kind: 'text', text: `engine:${request.model}:${turn.text.join('|')}` })
           if (options.hang === true) {
             // A turn that only ends when the caller cancels it.
-            return new Promise((resolve) => {
+            return await new Promise((resolve) => {
               turn.signal.addEventListener('abort', () => {
                 log.aborted.push(true)
                 resolve({ kind: 'cancelled' })
               }, { once: true })
             })
           }
-          return Promise.resolve({ kind: 'completed' })
+          return { kind: 'completed' }
         },
       }
       log.conversations.push(conversation)
@@ -180,7 +191,7 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
-async function harness(options: { config?: Config; presets?: readonly string[]; attachments?: boolean; hang?: boolean; children?: boolean; auxiliary?: boolean; native?: boolean } = {}): Promise<Harness> {
+async function harness(options: { config?: Config; presets?: readonly string[]; attachments?: boolean; hang?: boolean; children?: boolean; auxiliary?: boolean; native?: boolean; permission?: HarnessPermissionPolicy } = {}): Promise<Harness> {
   const ctx = new Context()
   contexts.push(ctx)
   ctx.baseUrl = new URL('./', import.meta.url).href
@@ -206,10 +217,12 @@ async function harness(options: { config?: Config; presets?: readonly string[]; 
   await ctx.plugin(HarnessService, options.config ?? {})
   const nativeAdapter = new EchoAdapter()
   if (options.native !== false) ctx.llm.registerAdapter(['alpha', 'beta'], nativeAdapter)
-  const log: EngineLog = { opens: [], turns: [], images: [], aborted: [], conversations: [] }
+  const log: EngineLog = { opens: [], turns: [], images: [], aborted: [], conversations: [], decisions: [], closes: 0 }
   const engine = ctx.plugin({
     inject: ['harness'],
-    apply: (child: Context) => { child.harness.registerEngine(fakeEngine(log, { hang: options.hang, auxiliary: options.auxiliary })) },
+    apply: (child: Context) => {
+      child.harness.registerEngine(fakeEngine(log, { hang: options.hang, auxiliary: options.auxiliary, permission: options.permission }))
+    },
   })
   await engine
   return { ctx, log, engine, nativeRequests: nativeAdapter.requests }
@@ -246,6 +259,31 @@ function assistantTexts(agent: Agent): string[] {
 
 async function events(agent: Agent, type: string): Promise<SessionEvent[]> {
   return (await agent.session.readEvents()).filter(event => event.type === type)
+}
+
+async function streamTurn(ctx: Context, agent: Agent, text: string): Promise<StreamChunk[]> {
+  const chunks: StreamChunk[] = []
+  for await (const chunk of ctx.llm.stream({
+    provider: 'fake', model: 'm1', sessionId: agent.id,
+    messages: [createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })],
+  })) chunks.push(chunk)
+  return chunks
+}
+
+function streamText(chunks: readonly StreamChunk[]): string {
+  return chunks.flatMap(chunk => chunk.type === 'text-delta' ? [chunk.text] : []).join('')
+}
+
+function provideAnswerMode(ctx: Context, read: (agent: Agent) => unknown): void {
+  ctx.provide('answerMode' as never, { effectiveMode: read } as never)
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let index = 0; index < 200; index++) {
+    if (predicate()) return
+    await tick()
+  }
+  throw new Error('condition was not reached')
 }
 
 it('runs DSH spawn children through native and external adapters without rebinding the parent', async () => {
@@ -310,6 +348,95 @@ describe('harness binding', () => {
     expect(ctx.bail('api-session/model-selecting', agent, { provider: 'beta', model: 'b' })).toBeUndefined()
   })
 
+  it('explicitly locks the current selection before the first step and keeps the existing guards', async () => {
+    const { ctx } = await harness()
+    const modes = new WeakMap<Agent, boolean>()
+    const teams = {
+      isEnabled: (agent: Agent) => modes.get(agent) === true,
+      async setEnabled(agent: Agent, enabled: boolean) { modes.set(agent, enabled) },
+    }
+    ctx.provide('agentTeams' as never, teams as never)
+    await tick()
+    const agent = await agentOn(ctx, 'explicit-native', 'standard', 'alpha', 'a')
+    await teams.setEnabled(agent, true)
+    expect(ctx.harness.bindingOf(agent.session)).toBeNull()
+    const lock = await ctx.harness.lockSelection(agent, { provider: 'alpha', model: 'a' })
+    expect(lock).toEqual({ selection: { provider: 'alpha', model: 'a' } })
+    expect(ctx.harness.bindingOf(agent.session)).toEqual({
+      engine: 'deepseek-harness', preset: 'standard', provider: 'alpha', model: 'a', collaboration: true,
+    })
+    expect(ctx.sessionProjections.getProjections(agent.session).values.modelSelectionLock).toEqual(lock)
+    expect(await ctx.harness.lockSelection(agent)).toEqual(lock)
+    expect(await events(agent, 'plugin:harness/bound')).toHaveLength(1)
+    // A stale request cannot silently lock another route.
+    await expect(ctx.harness.lockSelection(agent, { provider: 'beta', model: 'b' })).rejects.toThrow('invalid')
+    expect(() => agent.model.select({ provider: 'beta', model: 'b' })).toThrow('已锁定')
+    expect(ctx.bail('api-session/model-selecting', agent, { provider: 'beta', model: 'b' }))
+      .toEqual({ reason: expect.stringContaining('已锁定为 DeepSeek Harness · alpha/a') })
+    await expect(teams.setEnabled(agent, false)).rejects.toMatchObject({ code: 'HARNESS_CONFIG_LOCKED' })
+    expect(teams.isEnabled(agent)).toBe(true)
+    await send(agent, 'hello')
+    expect(assistantTexts(agent)).toEqual(['alpha/a: hello'])
+    expect(ctx.harness.bindingOf(agent.session)?.model).toBe('a')
+    expect(await events(agent, 'plugin:harness/bound')).toHaveLength(1)
+  })
+
+  it('explicitly locks an external engine route and runs its first turn on that route', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'explicit-external', 'standard', 'fake', 'm2')
+    const lock = await ctx.harness.lockSelection(agent, { provider: 'fake', model: 'm2' })
+    expect(lock).toEqual({ selection: { provider: 'fake', model: 'm2' } })
+    expect(ctx.harness.bindingOf(agent.session)).toEqual({
+      engine: 'fake', preset: 'standard', provider: 'fake', model: 'm2',
+    })
+    expect(ctx.sessionProjections.getProjections(agent.session).values.modelSelectionLock).toEqual(lock)
+    await send(agent, 'external hello')
+    expect(log.opens).toHaveLength(1)
+    expect(log.opens[0]?.model).toBe('m2')
+    expect(log.turns).toEqual([['external hello']])
+    expect(() => agent.model.select({ provider: 'fake', model: 'm1' })).toThrow('已锁定')
+    await expect(ctx.harness.lockSelection(agent, { provider: 'fake', model: 'm1' })).rejects.toThrow('invalid')
+    expect(await ctx.harness.lockSelection(agent)).toEqual(lock)
+    expect(await events(agent, 'plugin:harness/bound')).toHaveLength(1)
+  })
+
+  it('dispatches explicit lock with its requested route through the settings operation', async () => {
+    const { ctx } = await harness()
+    const agent = await agentOn(ctx, 'explicit-rpc', 'standard', 'beta', 'b')
+    const operate = (ctx.harness as unknown as {
+      operate(method: string, payload: unknown, signal: AbortSignal): Promise<unknown>
+    }).operate.bind(ctx.harness)
+    const lock = await operate('lock', {
+      sessionId: agent.id, selection: { provider: 'beta', model: 'b' },
+    }, new AbortController().signal)
+    expect(lock).toEqual({ selection: { provider: 'beta', model: 'b' } })
+    expect(ctx.harness.bindingOf(agent.session)).toMatchObject({ provider: 'beta', model: 'b' })
+    await expect(operate('lock', {
+      sessionId: agent.id, selection: { provider: 'alpha', model: 'a' },
+    }, new AbortController().signal)).rejects.toThrow('invalid')
+    expect(ctx.harness.bindingOf(agent.session)).toMatchObject({ provider: 'beta', model: 'b' })
+    await expect(operate('lock', { sessionId: 'missing-session' }, new AbortController().signal)).rejects.toThrow('no-process')
+    await expect(operate('lock', {}, new AbortController().signal)).rejects.toThrow('invalid')
+  })
+
+  it('dispatches structured probe-receipt while keeping the legacy probe string return', async () => {
+    const { ctx } = await harness()
+    const agent = await agentOn(ctx, 'probe-rpc', 'standard', 'alpha', 'a')
+    const operate = (ctx.harness as unknown as {
+      operate(method: string, payload: unknown, signal: AbortSignal): Promise<unknown>
+    }).operate.bind(ctx.harness)
+    const receipt = await operate('probe-receipt', {
+      sessionId: agent.id, provider: 'alpha', model: 'a',
+    }, new AbortController().signal)
+    expect(receipt).toMatchObject({ accepted: true, completed: true, upstreamConfirmed: false })
+    expect(receipt).toHaveProperty('message', expect.stringMatching(/^模型已回复/u))
+    const legacy = await operate('probe', {
+      sessionId: agent.id, provider: 'alpha', model: 'a',
+    }, new AbortController().signal)
+    expect(typeof legacy).toBe('string')
+    expect(legacy).toMatch(/^模型已回复/u)
+  })
+
   it('locks agent teamwork as soon as the Session binds', async () => {
     const { ctx } = await harness()
     const modes = new WeakMap<Agent, boolean>()
@@ -333,9 +460,36 @@ describe('harness binding', () => {
     expect(teams.isEnabled(agent)).toBe(true)
     await teams.setEnabled(agent, true)
     expect(calls).toHaveLength(before + 1)
+    expect(ctx.harness.bindingOf(agent.session)).toMatchObject({ collaboration: true })
   })
 
-  it('applies and locks new-session defaults before the first model step', async () => {
+  it('records the teamwork snapshot and fails closed when teamwork drifts after binding', async () => {
+    const { ctx, nativeRequests } = await harness()
+    const modes = new WeakMap<Agent, boolean>()
+    const teams = {
+      isEnabled: (agent: Agent) => modes.get(agent) === true,
+      async setEnabled(agent: Agent, enabled: boolean) { modes.set(agent, enabled) },
+    }
+    ctx.provide('agentTeams' as never, teams as never)
+    await tick()
+    const agent = await agentOn(ctx, 'team-drift', 'standard', 'alpha', 'a')
+    await teams.setEnabled(agent, true)
+    await send(agent, 'hello')
+    expect(ctx.harness.bindingOf(agent.session)).toMatchObject({ collaboration: true })
+    const requests = nativeRequests.length
+    // Simulate a direct team/mode write that bypasses the guarded service.
+    modes.set(agent, false)
+    await expect(teams.setEnabled(agent, true)).rejects.toMatchObject({ code: 'HARNESS_CONFIG_LOCKED' })
+    await send(agent, 'blocked by drift')
+    const ended = (await events(agent, 'turn/end')).at(-1)
+    expect(ended?.data).toMatchObject({
+      reason: { kind: 'error', error: { code: 'HARNESS_CONFIG_LOCKED' } },
+    })
+    expect(nativeRequests).toHaveLength(requests)
+    expect(assistantTexts(agent)).toEqual(['alpha/a: hello'])
+  })
+
+  it('applies new-session defaults as the initial selection and binds at the first model step', async () => {
     const { ctx, nativeRequests } = await harness({ config: { sessionDefaults: {
       selection: { provider: 'beta', model: 'b' }, collaboration: true,
     } } })
@@ -348,15 +502,24 @@ describe('harness binding', () => {
     await tick()
     const agent = await agentOn(ctx, 'defaults-start', 'standard', 'alpha', 'a')
     expect(agent.model.current()).toMatchObject({ provider: 'beta', model: 'b' })
-    expect(ctx.harness.bindingOf(agent.session)).toEqual({
-      engine: 'deepseek-harness', preset: 'standard', provider: 'beta', model: 'b',
-    })
+    expect(ctx.harness.bindingOf(agent.session)).toBeNull()
     expect(teams.isEnabled(agent)).toBe(true)
-    expect(() => agent.model.select({ provider: 'alpha', model: 'a' })).toThrow('已锁定')
-    await expect(teams.setEnabled(agent, false)).rejects.toMatchObject({ code: 'HARNESS_CONFIG_LOCKED' })
+    expect(() => agent.model.select({ provider: 'alpha', model: 'a' })).not.toThrow()
+    expect(agent.model.current()).toMatchObject({ provider: 'alpha', model: 'a' })
+    // Teamwork also stays editable until the Session binds.
+    await teams.setEnabled(agent, false)
+    expect(teams.isEnabled(agent)).toBe(false)
+    await teams.setEnabled(agent, true)
+    expect(teams.isEnabled(agent)).toBe(true)
+    agent.model.select({ provider: 'beta', model: 'b' })
     await send(agent, 'hello')
     expect(nativeRequests.at(-1)).toMatchObject({ provider: 'beta', model: 'b' })
     expect(assistantTexts(agent)).toEqual(['beta/b: hello'])
+    expect(ctx.harness.bindingOf(agent.session)).toEqual({
+      engine: 'deepseek-harness', preset: 'standard', provider: 'beta', model: 'b', collaboration: true,
+    })
+    expect(() => agent.model.select({ provider: 'alpha', model: 'a' })).toThrow('已锁定')
+    await expect(teams.setEnabled(agent, false)).rejects.toMatchObject({ code: 'HARNESS_CONFIG_LOCKED' })
   })
 
   it('uses an engine-owned default with a validated effort and rejects unavailable defaults', async () => {
@@ -364,9 +527,13 @@ describe('harness binding', () => {
       selection: { provider: 'fake', model: 'm1', reasoningEffort: 'max' },
     } } })
     const engineAgent = await agentOn(configured.ctx, 'defaults-engine', 'harness-fake', 'alpha', 'a')
+    expect(configured.ctx.harness.bindingOf(engineAgent.session)).toBeNull()
+    expect(engineAgent.model.current()).toMatchObject({ provider: 'fake', model: 'm1', reasoningEffort: 'max' })
+    await send(engineAgent, 'hello')
     expect(configured.ctx.harness.bindingOf(engineAgent.session)).toEqual({
       engine: 'fake', preset: 'harness-fake', provider: 'fake', model: 'm1', reasoningEffort: 'max',
     })
+    expect(configured.log.opens[0]?.model).toBe('m1')
     expect(await configured.ctx.harness.validateSessionDefaults({
       selection: { provider: 'fake', model: 'm1', reasoningEffort: 'max' },
     })).toBe(true)
@@ -381,7 +548,7 @@ describe('harness binding', () => {
     expect(open.model.current()).toMatchObject({ provider: 'alpha', model: 'a' })
   })
 
-  it('applies saved defaults to existing blank Sessions but leaves started Sessions alone', async () => {
+  it('applies saved defaults only to Sessions created later and leaves existing blank choices alone', async () => {
     const { ctx } = await harness()
     const modes = new WeakMap<Agent, boolean>()
     const teams = {
@@ -390,16 +557,36 @@ describe('harness binding', () => {
     }
     ctx.provide('agentTeams' as never, teams as never)
     await tick()
-    const blank = await agentOn(ctx, 'defaults-reconcile', 'standard', 'alpha', 'a')
-    const started = await agentOn(ctx, 'defaults-started', 'standard', 'alpha', 'a')
-    await send(started, 'hello')
-    await ctx.harness.reconcileSessionDefaults({
-      selection: { provider: 'beta', model: 'b' }, collaboration: true,
-    })
-    expect(ctx.harness.bindingOf(blank.session)).toMatchObject({ provider: 'beta', model: 'b' })
+    const blank = await agentOn(ctx, 'defaults-existing-blank', 'standard', 'alpha', 'a')
+    blank.model.select({ provider: 'beta', model: 'b' })
+    await teams.setEnabled(blank, true)
+    const defaults = { selection: { provider: 'alpha', model: 'a' }, collaboration: false }
+    const config = ctx.harness.config as unknown as { sessionDefaults: { get(): typeof defaults } }
+    config.sessionDefaults = { get: () => defaults }
+    expect('reconcileSessionDefaults' in ctx.harness).toBe(false)
+    expect(ctx.harness.bindingOf(blank.session)).toBeNull()
+    expect(blank.model.current()).toMatchObject({ provider: 'beta', model: 'b' })
     expect(teams.isEnabled(blank)).toBe(true)
-    expect(ctx.harness.bindingOf(started.session)).toMatchObject({ provider: 'alpha', model: 'a' })
-    expect(teams.isEnabled(started)).toBe(false)
+    const future = await agentOn(ctx, 'defaults-future', 'standard', 'beta', 'b')
+    expect(future.model.current()).toMatchObject({ provider: 'alpha', model: 'a' })
+    expect(teams.isEnabled(future)).toBe(false)
+  })
+
+  it('validates the model default before changing teamwork', async () => {
+    const configured = await harness({ config: { sessionDefaults: {
+      selection: { provider: 'missing', model: 'none' }, collaboration: true,
+    } } })
+    const modes = new WeakMap<Agent, boolean>()
+    const teams = {
+      isEnabled: (agent: Agent) => modes.get(agent) === true,
+      async setEnabled(agent: Agent, enabled: boolean) { modes.set(agent, enabled) },
+    }
+    configured.ctx.provide('agentTeams' as never, teams as never)
+    await tick()
+    const open = await agentOn(configured.ctx, 'defaults-invalid-team', 'standard', 'alpha', 'a')
+    expect(configured.ctx.harness.bindingOf(open.session)).toBeNull()
+    expect(open.model.current()).toMatchObject({ provider: 'alpha', model: 'a' })
+    expect(teams.isEnabled(open)).toBe(false)
   })
 })
 
@@ -993,5 +1180,138 @@ describe('harness mcp bridge', () => {
     await send(agent, 'hello')
     expect(log.opens[0]?.mcpServers).toBeUndefined()
     expect(log.opens[0]?.instructions).toContain('are not mounted in this engine')
+  })
+
+  it.each(['chat', 'plan', 'debug', 'agent'] as const)('gates external engine turns under %s answer mode', async mode => {
+    const { ctx, log } = await harness()
+    provideAnswerMode(ctx, () => mode)
+    const agent = await agentOn(ctx, `answer-gate-${mode}`, 'harness-fake', 'fake', 'm1')
+    const chunks = await streamTurn(ctx, agent, 'hello')
+    if (mode === 'chat' || mode === 'plan') {
+      expect(chunks.filter(chunk => chunk.type === 'text-delta')).toEqual([])
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish', reason: { kind: 'error', failure: { code: 'HARNESS_ANSWER_MODE_RESTRICTED' } },
+      })
+      expect(log.opens).toHaveLength(0)
+      expect(log.turns).toHaveLength(0)
+      expect(log.conversations).toHaveLength(0)
+    } else {
+      expect(streamText(chunks)).toBe('engine:m1:hello')
+      expect(log.opens).toHaveLength(1)
+      expect(log.turns).toEqual([['hello']])
+    }
+  })
+
+  it('fails closed when the answer mode service is malformed or unreadable', async () => {
+    let index = 0
+    for (const service of [
+      { effectiveMode() { throw new Error('corrupt state') } },
+      { effectiveMode: () => 'unknown' },
+      {},
+    ]) {
+      const { ctx, log } = await harness()
+      ctx.provide('answerMode' as never, service as never)
+      const agent = await agentOn(ctx, `answer-broken-${index++}`, 'harness-fake', 'fake', 'm1')
+      const chunks = await streamTurn(ctx, agent, 'hello')
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'finish', reason: { kind: 'error', failure: { code: 'HARNESS_ANSWER_MODE_RESTRICTED' } },
+      })
+      expect(log.opens).toHaveLength(0)
+      expect(log.turns).toHaveLength(0)
+    }
+  })
+
+  it.each([
+    ['chat', 'allow'],
+    ['chat', 'ask'],
+    ['plan', 'allow'],
+    ['plan', 'ask'],
+  ] as const)('denies an in-flight external permission request under %s when the preset is %s', async (mode, fallback) => {
+    const { ctx, log } = await harness({ permission: { presets: {}, fallback } })
+    let current: 'agent' | 'chat' | 'plan' = 'agent'
+    provideAnswerMode(ctx, () => current)
+    let approvals = 0
+    ctx.provide('approval' as never, {
+      async request() {
+        approvals += 1
+        return 'allowed-once' as const
+      },
+    } as never)
+    const gate = Promise.withResolvers<void>()
+    log.probePermission = { toolName: 'write', title: 'write file', before: gate.promise }
+    const agent = await agentOn(ctx, `permission-${mode}-${fallback}`, 'harness-fake', 'fake', 'm1')
+    const pending = streamTurn(ctx, agent, 'permission')
+    await waitFor(() => log.turns.length === 1)
+    current = mode
+    gate.resolve()
+    const chunks = await pending
+    expect(log.decisions).toEqual(['deny'])
+    expect(approvals).toBe(0)
+    expect(streamText(chunks)).toBe('decision:deny')
+  })
+
+  it.each(['agent', 'debug'] as const)('keeps the configured permission policy under %s answer mode', async mode => {
+    for (const [fallback, expected, approvalsExpected] of [
+      ['allow', 'allow', 0],
+      ['ask', 'allow', 1],
+      ['reject', 'deny', 0],
+    ] as const) {
+      const { ctx, log } = await harness({ permission: { presets: {}, fallback } })
+      provideAnswerMode(ctx, () => mode)
+      let approvals = 0
+      ctx.provide('approval' as never, {
+        async request() {
+          approvals += 1
+          return 'allowed-once' as const
+        },
+      } as never)
+      log.probePermission = { toolName: 'write', title: 'write file' }
+      const agent = await agentOn(ctx, `permission-${mode}-${fallback}`, 'harness-fake', 'fake', 'm1')
+      const chunks = await streamTurn(ctx, agent, 'permission')
+      expect(log.decisions).toEqual([expected])
+      expect(approvals).toBe(approvalsExpected)
+      expect(streamText(chunks)).toBe(`decision:${expected}`)
+    }
+  })
+
+  it.each(['chat', 'plan'] as const)('rejects the next turn after switching to %s and drops the old conversation', async mode => {
+    const { ctx, log } = await harness()
+    let current: 'agent' | 'chat' | 'plan' = 'agent'
+    provideAnswerMode(ctx, () => current)
+    const agent = await agentOn(ctx, `switch-${mode}`, 'harness-fake', 'fake', 'm1')
+    expect(streamText(await streamTurn(ctx, agent, 'first'))).toBe('engine:m1:first')
+    expect(log.opens).toHaveLength(1)
+    expect(log.turns).toEqual([['first']])
+    const old = log.conversations[0]!
+    current = mode
+    const blocked = await streamTurn(ctx, agent, 'second')
+    expect(blocked.at(-1)).toMatchObject({
+      type: 'finish', reason: { kind: 'error', failure: { code: 'HARNESS_ANSWER_MODE_RESTRICTED' } },
+    })
+    expect(log.opens).toHaveLength(1)
+    expect(log.turns).toEqual([['first']])
+    expect(log.decisions ?? []).toEqual([])
+    expect(log.closes).toBe(1)
+    await expect(old.closed).resolves.toBeUndefined()
+    expect(ctx.harness.processStatus(agent.id)).toBeNull()
+
+    current = 'agent'
+    expect(streamText(await streamTurn(ctx, agent, 'third'))).toBe('engine:m1:third')
+    expect(log.opens).toHaveLength(2)
+    expect(log.opens[1]?.resume).toEqual({ externalSessionId: 'conversation-1' })
+    expect(log.turns).toEqual([['first'], ['third']])
+  })
+
+  it('reports HARNESS_ANSWER_MODE_RESTRICTED for a restricted external model step without opening the engine', async () => {
+    const { ctx, log } = await harness()
+    provideAnswerMode(ctx, () => 'plan')
+    const agent = await agentOn(ctx, 'restricted-step', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'hello')
+    const ended = (await events(agent, 'turn/end')).at(-1)
+    expect(ended?.data).toMatchObject({
+      reason: { kind: 'error', error: { code: 'HARNESS_ANSWER_MODE_RESTRICTED' } },
+    })
+    expect(log.opens).toHaveLength(0)
+    expect(log.turns).toHaveLength(0)
   })
 })

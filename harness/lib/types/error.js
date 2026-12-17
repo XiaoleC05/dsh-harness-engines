@@ -28,6 +28,8 @@ export function useHostLlmError(errorClass) {
  * - `HARNESS_ENGINE_NO_INPUT` — the step carries no new Session input for the engine; send a message.
  * - `HARNESS_ENGINE_UNSUPPORTED_CONTENT` — the input carries content the engine route does not accept, such as images.
  * - `HARNESS_ENGINE_TURN_FAILED` — the engine reported a failed turn, or its process ended during the turn.
+ * - `HARNESS_ANSWER_MODE_RESTRICTED` — the Session's answer mode is Chat or Plan (or its answer-mode state is
+ *   unavailable), so external engine conversations fail closed; switch to Agent or Debug to continue.
  * - `HARNESS_AUXILIARY_UNAVAILABLE` — an auxiliary or session-less one-shot request reached an engine route, but neither an explicit `auxiliaryRoute` nor a native host model could answer it.
  */
 export const HARNESS_ERROR_CODES = [
@@ -43,6 +45,7 @@ export const HARNESS_ERROR_CODES = [
     'HARNESS_ENGINE_NO_INPUT',
     'HARNESS_ENGINE_UNSUPPORTED_CONTENT',
     'HARNESS_ENGINE_TURN_FAILED',
+    'HARNESS_ANSWER_MODE_RESTRICTED',
     'HARNESS_AUXILIARY_UNAVAILABLE',
 ];
 /** Harness failure carrying a stable {@link HarnessErrorCode}. */

@@ -170,6 +170,41 @@ function variantFor(options, modelOption, effortOption, request) {
         : item.value === variant);
     return advertised ? variant : undefined;
 }
+/** Flatten the selectable string values of a select config option. */
+function selectValues(option) {
+    if (option?.type !== 'select')
+        return undefined;
+    return option.options.flatMap(item => 'options' in item ? item.options.map(entry => entry.value) : [item.value]);
+}
+/** Check that an advertised option is a select and offers the exact target value. */
+function advertisedIssue(options, id, value) {
+    if (!Array.isArray(options))
+        return `advertised configOptions are missing; cannot verify option "${id}"`;
+    const option = options.find(item => item.id === id);
+    if (option === undefined)
+        return `option "${id}" was not advertised`;
+    if (option.type !== 'select')
+        return `option "${id}" is not a select`;
+    const values = selectValues(option);
+    if (values === undefined || !values.includes(value)) {
+        return `option "${id}" does not offer "${value}"`;
+    }
+    return undefined;
+}
+/** Check a CLI response's full snapshot echoes the exact target option value. */
+function echoIssue(options, id, value) {
+    if (!Array.isArray(options))
+        return `setting "${id}" returned no complete configOptions`;
+    const option = options.find(item => item.id === id);
+    if (option === undefined)
+        return `setting "${id}" returned configOptions without that option`;
+    if (option.type !== 'select')
+        return `setting "${id}" returned a non-select option`;
+    if (option.currentValue !== value) {
+        return `setting "${id}" returned currentValue "${String(option.currentValue)}", expected "${value}"`;
+    }
+    return undefined;
+}
 /** Bounded engine-provided text for a failure message. */
 function detailOf(error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -307,6 +342,17 @@ export async function openAcpConversation(spec, request) {
     let modes = [];
     let mode;
     let modeConfig;
+    let advertisedOptions;
+    let modelReceipt;
+    const recordModelReceipt = (receipt) => {
+        modelReceipt = receipt;
+        try {
+            spec.onModelReceipt?.(receipt);
+        }
+        catch (error) {
+            spec.warn(`${spec.displayName} model receipt observer failed`, error);
+        }
+    };
     let sessionCost = request.resume ? undefined : 0;
     const receiveModes = (options, legacy) => {
         const selector = options?.find(option => option.category === 'mode' && option.type === 'select');
@@ -364,8 +410,10 @@ export async function openAcpConversation(spec, request) {
         }
         if (update.sessionUpdate === 'current_mode_update')
             mode = update.currentModeId;
-        if (update.sessionUpdate === 'config_option_update')
+        if (update.sessionUpdate === 'config_option_update') {
+            advertisedOptions = update.configOptions;
             receiveModes(update.configOptions);
+        }
         if (update.sessionUpdate === 'usage_update') {
             // ACP reports an absolute reading. A compaction can reduce it between turns.
             if (Number.isSafeInteger(update.used) && update.used >= 0
@@ -478,6 +526,7 @@ export async function openAcpConversation(spec, request) {
             try {
                 if (method === 'resume') {
                     const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers }), 'session resume');
+                    advertisedOptions = result.configOptions ?? null;
                     receiveModes(result.configOptions, result.modes);
                     return result.configOptions;
                 }
@@ -485,6 +534,7 @@ export async function openAcpConversation(spec, request) {
                     loading = true;
                     try {
                         const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers }), 'session load');
+                        advertisedOptions = result?.configOptions ?? null;
                         receiveModes(result?.configOptions, result?.modes);
                         return result?.configOptions;
                     }
@@ -517,7 +567,6 @@ export async function openAcpConversation(spec, request) {
             clientCapabilities: { elicitation: { form: {} } },
         }), 'initialization');
         acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true;
-        let advertised;
         if (request.resume === undefined) {
             const created = await authenticated(() => agent.request(methods.agent.session.new, { cwd: request.cwd, mcpServers }), 'session creation');
             const id = Reflect.get(created, 'sessionId');
@@ -525,28 +574,100 @@ export async function openAcpConversation(spec, request) {
                 throw new AcpEngineError(`${spec.displayName} created a session without an id.`, 'HARNESS_ENGINE_START_FAILED');
             }
             sessionId = id;
-            advertised = created.configOptions;
+            advertisedOptions = created.configOptions ?? null;
             receiveModes(created.configOptions, created.modes);
         }
         else {
-            advertised = await resumeSession(initialized, request.resume.externalSessionId);
+            await resumeSession(initialized, request.resume.externalSessionId);
             sessionId = request.resume.externalSessionId;
         }
+        const selectionError = (detail) => {
+            throw new AcpEngineError(`${spec.displayName} model selection failed: ${detail}`, 'HARNESS_ENGINE_START_FAILED');
+        };
+        const advertised = advertisedOptions;
         const selector = spec.discoverModel ? advertised?.find(o => o.category === 'model' || o.id === 'model') : undefined;
         const options = spec.configOptions ?? (selector ? { model: selector.id, effort: undefined } : undefined);
         const current = sessionId;
+        const modelViaArgv = spec.modelArgs !== undefined && spec.modelArgs.model.length > 0;
+        const effortViaArgv = spec.modelArgs !== undefined && spec.modelArgs.effort.length > 0 && request.reasoningEffort !== undefined;
         const variant = options?.model === undefined ? undefined : variantFor(advertised, options.model, options.effort, request);
+        let modelPlan;
+        let effortPlan;
         if (options?.model !== undefined) {
-            const configId = options.model;
             const value = variant ?? request.model;
-            const result = await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `model selection (${value})`);
-            receiveModes(result.configOptions);
+            const issue = advertisedIssue(advertised, options.model, value);
+            if (issue !== undefined)
+                selectionError(`model: ${issue}`);
+            modelPlan = { id: options.model, value };
         }
-        if (variant === undefined && options?.effort !== undefined && request.reasoningEffort !== undefined) {
-            const configId = options.effort;
-            const value = request.reasoningEffort;
-            const result = await during(agent.request(methods.agent.session.setConfigOption, { sessionId: current, configId, value }), `effort selection (${value})`);
+        else if (spec.discoverModel) {
+            selectionError('no model selector (category "model" or id "model") was advertised');
+        }
+        else if (!modelViaArgv) {
+            selectionError('no model selector or model arguments are configured');
+        }
+        if (request.reasoningEffort !== undefined && variant === undefined) {
+            if (options?.effort !== undefined) {
+                const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort);
+                if (issue !== undefined)
+                    selectionError(`effort: ${issue}`);
+                effortPlan = { id: options.effort, value: request.reasoningEffort };
+            }
+            else if (!effortViaArgv) {
+                selectionError(`no effort selector or matching model variant was advertised for "${request.reasoningEffort}"`);
+            }
+        }
+        const acceptedPlan = {
+            transport: modelPlan === undefined ? 'argv' : 'config',
+            ...modelPlan === undefined ? { modelValue: request.model } : { modelOptionId: modelPlan.id, modelValue: modelPlan.value },
+            ...effortPlan === undefined ? {} : { effortOptionId: effortPlan.id, effortValue: effortPlan.value },
+        };
+        const baseReceipt = {
+            provider: request.provider,
+            requested: { model: request.model, ...request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort } },
+            accepted: acceptedPlan,
+            completed: null,
+            upstreamConfirmed: false,
+        };
+        recordModelReceipt(baseReceipt);
+        let completedPlan = null;
+        if (modelPlan !== undefined) {
+            const result = await during(agent.request(methods.agent.session.setConfigOption, {
+                sessionId: current, configId: modelPlan.id, value: modelPlan.value,
+            }), `model selection (${modelPlan.value})`);
+            const modelIssue = echoIssue(result.configOptions, modelPlan.id, modelPlan.value);
+            if (modelIssue !== undefined)
+                selectionError(`model: ${modelIssue}`);
+            advertisedOptions = result.configOptions;
             receiveModes(result.configOptions);
+            if (effortPlan !== undefined) {
+                const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
+                    sessionId: current, configId: effortPlan.id, value: effortPlan.value,
+                }), `effort selection (${effortPlan.value})`);
+                const modelAfterEffort = echoIssue(effortResult.configOptions, modelPlan.id, modelPlan.value);
+                if (modelAfterEffort !== undefined)
+                    selectionError(`model after effort: ${modelAfterEffort}`);
+                const effortIssue = echoIssue(effortResult.configOptions, effortPlan.id, effortPlan.value);
+                if (effortIssue !== undefined)
+                    selectionError(`effort: ${effortIssue}`);
+                advertisedOptions = effortResult.configOptions;
+                receiveModes(effortResult.configOptions);
+            }
+            completedPlan = { ...acceptedPlan, transport: 'config' };
+        }
+        else if (effortPlan !== undefined) {
+            const result = await during(agent.request(methods.agent.session.setConfigOption, {
+                sessionId: current, configId: effortPlan.id, value: effortPlan.value,
+            }), `effort selection (${effortPlan.value})`);
+            const effortIssue = echoIssue(result.configOptions, effortPlan.id, effortPlan.value);
+            if (effortIssue !== undefined)
+                selectionError(`effort: ${effortIssue}`);
+            advertisedOptions = result.configOptions;
+            receiveModes(result.configOptions);
+            completedPlan = { ...acceptedPlan, transport: 'argv' };
+        }
+        if (completedPlan !== null) {
+            recordModelReceipt({ ...baseReceipt, completed: completedPlan });
         }
     }
     catch (error) {
@@ -587,6 +708,8 @@ export async function openAcpConversation(spec, request) {
         if (modeConfig !== undefined) {
             const result = await agent.request(methods.agent.session.setConfigOption, { sessionId: externalSessionId, configId: modeConfig, value });
             mode = value;
+            if (Array.isArray(result.configOptions))
+                advertisedOptions = result.configOptions;
             receiveModes(result.configOptions);
         }
         else {
@@ -602,6 +725,7 @@ export async function openAcpConversation(spec, request) {
         get childCount() { return executions.size; },
         get contextUsed() { return occupancy?.used ?? lastPromptUsed; },
         get contextWindow() { return occupancy?.size; },
+        get modelReceipt() { return modelReceipt; },
         closed,
         close,
         turn: async (turn) => {

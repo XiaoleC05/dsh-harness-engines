@@ -17,17 +17,12 @@ const errors: Record<string, string> = {
   'no-process': '目标进程已结束，请刷新后重试。',
   'invalid-engine': '请检查引擎标识是否重复，并确认 ACP 插件已加载。',
   'unsupported-provider': '仅支持名称唯一、已配置 API 密钥和有效服务地址的供应商。',
-  'subagents-unavailable': '本机未启用 DSH 子代理。',
   'fork-selection': '已创建会话，但选择模型失败，请在新会话中重新选择。',
   readonly: '当前配置只读。', conflict: '配置已变化，请刷新再试。',
   unsupported: '该引擎在当前状态下不支持此操作。',
   unavailable: '宿主服务暂不可用，请稍后重试。',
   forbidden: '当前权限不允许这项操作。',
 }
-const states: Record<string, string> = {
-  completed: '完成', cancelled: '已取消', failed: '失败', error: '失败', 'max-tokens': '达到上限',
-}
-type Result = { provider: string; model: string; status: string; task?: string; text: string }
 
 export function Operations(props: Props) {
   if (!props.request || !props.current) return null
@@ -39,7 +34,6 @@ function Controls({ request, sessionId, current, engines, providers, snapshot, r
   request: NonNullable<EngineActions['request']>
   current: EngineView
 }) {
-  const [results, setResults] = useState<Result[]>([])
   const [pending, setPending] = useState('')
   const active = useRef<AbortController | null>(null)
   const alive = useRef(true)
@@ -47,10 +41,6 @@ function Controls({ request, sessionId, current, engines, providers, snapshot, r
   const [error, setError] = useState('')
   const [target, setTarget] = useState('')
   const [probeTarget, setProbeTarget] = useState('')
-  const [selection, setSelection] = useState<string[]>([])
-  const [roles, setRoles] = useState<Record<string, string>>({})
-  const [mode, setMode] = useState('compare')
-  const [prompt, setPrompt] = useState('')
   const [steer, setSteer] = useState('')
   const id = current.id
   const options = engines.flatMap(engine => {
@@ -72,17 +62,15 @@ function Controls({ request, sessionId, current, engines, providers, snapshot, r
   const act = async (method: string, data?: unknown, success = '') => {
     if (pending || active.current) return
     const controller = new AbortController()
-    const cancellable = ['probe', 'collaborate'].includes(method)
+    const cancellable = method === 'probe'
     if (cancellable) active.current = controller
     setError('')
     setPending(method)
     setFeedback('')
-    if (method === 'collaborate') setResults([])
     try {
       const result = cancellable ? await request(method, data, controller.signal) : await request(method, data)
       controller.signal.throwIfAborted()
       if (!alive.current) return
-      if (method === 'collaborate') setResults(result as Result[])
       if (method === 'steer') setSteer('')
       if (['provider', 'fallback', 'add-engine', 'remove-engine'].includes(method)) refresh()
       setFeedback(method === 'probe' ? String(result) : success)
@@ -114,9 +102,9 @@ function Controls({ request, sessionId, current, engines, providers, snapshot, r
   const savingDisabled = busy || editing
   const fallback = snapshot?.fallback
   return <section className={css.root} aria-label="引擎运维工具">
-    {['probe', 'collaborate'].includes(pending) && <div className={css.line}>
+    {pending === 'probe' && <div className={css.line}>
       <button type="button" onClick={() => active.current?.abort()}>
-        {pending === 'collaborate' ? '取消协作' : '取消实测'}
+        取消实测
       </button>
     </div>}
     {live?.capabilities?.includes('compact') && <div className={css.line}>
@@ -144,7 +132,7 @@ function Controls({ request, sessionId, current, engines, providers, snapshot, r
         void act('provider', { id, value: e.target.value || null }, '设置已保存，新进程生效。')
       }}>
         <option value="">跟随 CC Switch</option>
-        {providers.map((p, i) => <option key={i} value={p.name}>{p.name}</option>)}
+        {providers.map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
       </select>
     </label>}
     <details><summary>带历史切换模型与故障恢复</summary>
@@ -178,35 +166,6 @@ function Controls({ request, sessionId, current, engines, providers, snapshot, r
       <button type="button" disabled={busy || !sessionId || !probeRoute}
         onClick={() => { void act('probe', { sessionId, ...probeRoute }) }}>{pending === 'probe' ? '等待模型回复…' : '发送测试短句'}</button>
       {!sessionId && <p className={css.note}>需要先选择目标会话。</p>}
-    </details>
-    <details><summary>多模型对比与协作</summary>
-      <p>选择 2 到 4 个模型。按勾选顺序复核。各模型共用工作目录，并行任务请避免修改同一文件。离开运维分区会取消本次协作。</p>
-      {mode === 'assign' && <p>每行一个任务，可用 [代码]、[文档]、[审查] 或 [通用] 指定类型。同类按近期耗时分配。</p>}
-      <select aria-label="分工方式" disabled={busy} value={mode} onChange={e => setMode(e.target.value)}>
-        <option value="compare">同题对比</option><option value="assign">自动分配，每行一个任务</option><option value="relay">依次复核</option>
-      </select>
-      <div className={css.scroll}>{options.map(o => <div key={o.key} className={css.line}>
-        <label><input type="checkbox" disabled={busy || (selection.length >= 4 && !selection.includes(o.key))}
-          checked={selection.includes(o.key)} onChange={e => setSelection(e.target.checked ? [...selection, o.key] : selection.filter(k => k !== o.key))} />{o.label}</label>
-        {mode === 'assign' && selection.includes(o.key) && <select aria-label={o.label + ' 的任务类型'} value={roles[o.key] ?? ''}
-          onChange={e => setRoles({ ...roles, [o.key]: e.target.value })} disabled={busy}>
-          <option value="">不限</option><option value="code">代码</option><option value="review">审查</option>
-          <option value="docs">文档</option><option value="general">通用</option>
-        </select>}
-      </div>)}</div>
-      <textarea aria-label="协作任务" rows={3} value={prompt} disabled={busy} placeholder="输入任务" onChange={e => setPrompt(e.target.value)} />
-      <button type="button" disabled={!sessionId || busy || selection.length < 2 || !prompt.trim()} onClick={() => {
-        const routes = selection.flatMap(key => {
-          const option = options.find(o => o.key === key)
-          if (!option) return []
-          const prefer = mode === 'assign' ? roles[key] : undefined
-          return [{ ...option.route, ...prefer ? { prefer } : {} }]
-        })
-        void act('collaborate', { sessionId, prompt, mode, routes })
-      }}>{pending === 'collaborate' ? '协作中…' : '开始'}</button>
-      {!sessionId && <p className={css.note}>需要先选择目标会话。</p>}
-      {results.map((row, i) => <article className={css.item} key={i}><strong>{row.model} · {states[row.status] ?? row.status}</strong>
-        {mode === 'assign' && <p>{row.task}</p>}<pre>{row.text}</pre></article>)}
     </details>
     <details><summary>添加 ACP 引擎</summary>
       <form onSubmit={add} className={css.form}>

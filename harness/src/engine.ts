@@ -28,7 +28,7 @@ import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { stepFailure } from './error.ts'
+import { HarnessEngineError, stepFailure } from './error.ts'
 import type { HarnessMcpBridge } from './mcp.ts'
 import type { EngineProcessStatus, EngineTool, TurnMetrics } from './preferences.ts'
 import { formatContextWindow } from './context-window.ts'
@@ -51,6 +51,47 @@ import type {
 
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY: ResolvedRetryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy')
+
+/** Read-only Cordis service published by session-control for Host consumers. */
+const ANSWER_MODE_SERVICE = 'answerMode'
+type ExternalAnswerMode = 'agent' | 'chat' | 'plan' | 'debug'
+
+interface AnswerModePolicy {
+  /** True when external engines must not run; also covers unreadable or malformed state. */
+  readonly restricted: boolean
+  /** Current effective mode, or null when state is unavailable. */
+  readonly mode: ExternalAnswerMode | null
+}
+
+/** Resolve the Session's effective answer mode without writing anything. */
+function answerModePolicy(ctx: Context, agent: Agent): AnswerModePolicy {
+  let service: unknown
+  try {
+    service = ctx.get(ANSWER_MODE_SERVICE)
+  } catch {
+    return { restricted: true, mode: null }
+  }
+  if (service === undefined || service === null) return { restricted: false, mode: 'agent' }
+  const read = typeof service === 'object' || typeof service === 'function'
+    ? Reflect.get(service, 'effectiveMode')
+    : undefined
+  if (typeof read !== 'function') return { restricted: true, mode: null }
+  let mode: unknown
+  try {
+    mode = read.call(service, agent)
+  } catch {
+    return { restricted: true, mode: null }
+  }
+  if (mode === 'chat' || mode === 'plan') return { restricted: true, mode }
+  if (mode === 'agent' || mode === 'debug') return { restricted: false, mode }
+  return { restricted: true, mode: null }
+}
+
+function restrictedMessage(displayName: string, mode: ExternalAnswerMode | null): string {
+  return mode === null
+    ? `当前回答模式状态不可用，外部引擎 ${displayName} 已暂停；请重新选择回答模式后再继续。`
+    : `当前回答模式为 ${mode}，外部引擎 ${displayName} 在只读限制下不可用；请切换到 Agent 或 Debug 后再继续。`
+}
 
 /**
  * Trailing note of the rendered Session prompt: an engine runs its own toolset, so the note names
@@ -279,6 +320,10 @@ export class EngineRoute {
     this.adapter = new EngineRouteAdapter(this)
   }
 
+  private answerMode(agent: Agent): AnswerModePolicy {
+    return answerModePolicy(this.ctx, agent)
+  }
+
   /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
   processStatus(sessionId: string): EngineProcessStatus | null {
     const entry = this.entries.get(brandString<SessionId>(sessionId))
@@ -312,6 +357,10 @@ export class EngineRoute {
       return
     }
     if (!entry || entry.agent !== agent) throw new Error('no-process')
+    const policy = this.answerMode(agent)
+    if (policy.restricted) {
+      throw new HarnessEngineError(restrictedMessage(this.engine.displayName, policy.mode), 'HARNESS_ANSWER_MODE_RESTRICTED')
+    }
     const api = entry.conversation
     if (action === 'steer' && api.steer && this.active.has(agent) && value.trim()) return api.steer(value)
     if (action === 'compact' && api.compact && !this.active.has(agent)) {
@@ -389,6 +438,19 @@ export class EngineRoute {
 
   private async runTurn(agent: Agent, options: GenerateOptions, queue: ChunkQueue, signal: AbortSignal): Promise<void> {
     const name = this.engine.displayName
+    const policy = this.answerMode(agent)
+    if (policy.restricted) {
+      // 丢弃旧进程，避免受限模式沿用旧权限。
+      const entry = this.entries.get(agent.id)
+      if (entry !== undefined && entry.agent === agent) {
+        try {
+          await this.drop(entry)
+        } catch (error: unknown) {
+          this.ctx.logger.warn(`harness ${this.engine.id}: restricted-mode release failed: %o`, error)
+        }
+      }
+      throw stepFailure('HARNESS_ANSWER_MODE_RESTRICTED', restrictedMessage(name, policy.mode))
+    }
     const binding = this.records.bindingOf(agent.session)
     if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider
       || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort))) {
@@ -837,6 +899,7 @@ export class EngineRoute {
     request: HarnessEnginePermissionRequest,
     signal: AbortSignal,
   ): Promise<HarnessEnginePermissionDecision> {
+    if (this.answerMode(agent).restricted) return 'deny'
     const preset = this.ctx.get('permissionPresets')?.current(agent.session)
     const mode = (preset === undefined ? undefined : this.engine.permission.presets[preset]) ?? this.engine.permission.fallback
     if (mode === 'allow') return 'allow'

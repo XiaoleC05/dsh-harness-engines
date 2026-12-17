@@ -9,10 +9,46 @@ import { appendHostRecord, resolveCredentialValue } from "./host.js";
 import { beginExternalTool, waitForSnapshot } from "./native-tools.js";
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
-import { stepFailure } from "./error.js";
+import { HarnessEngineError, stepFailure } from "./error.js";
 import { formatContextWindow } from "./context-window.js";
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy');
+/** Read-only Cordis service published by session-control for Host consumers. */
+const ANSWER_MODE_SERVICE = 'answerMode';
+/** Resolve the Session's effective answer mode without writing anything. */
+function answerModePolicy(ctx, agent) {
+    let service;
+    try {
+        service = ctx.get(ANSWER_MODE_SERVICE);
+    }
+    catch {
+        return { restricted: true, mode: null };
+    }
+    if (service === undefined || service === null)
+        return { restricted: false, mode: 'agent' };
+    const read = typeof service === 'object' || typeof service === 'function'
+        ? Reflect.get(service, 'effectiveMode')
+        : undefined;
+    if (typeof read !== 'function')
+        return { restricted: true, mode: null };
+    let mode;
+    try {
+        mode = read.call(service, agent);
+    }
+    catch {
+        return { restricted: true, mode: null };
+    }
+    if (mode === 'chat' || mode === 'plan')
+        return { restricted: true, mode };
+    if (mode === 'agent' || mode === 'debug')
+        return { restricted: false, mode };
+    return { restricted: true, mode: null };
+}
+function restrictedMessage(displayName, mode) {
+    return mode === null
+        ? `当前回答模式状态不可用，外部引擎 ${displayName} 已暂停；请重新选择回答模式后再继续。`
+        : `当前回答模式为 ${mode}，外部引擎 ${displayName} 在只读限制下不可用；请切换到 Agent 或 Debug 后再继续。`;
+}
 /**
  * Trailing note of the rendered Session prompt: an engine runs its own toolset, so the note names
  * either the mounted plugin tools or the ones this engine cannot reach.
@@ -206,6 +242,9 @@ export class EngineRoute {
         this.auxiliaryFallback = auxiliaryFallback;
         this.adapter = new EngineRouteAdapter(this);
     }
+    answerMode(agent) {
+        return answerModePolicy(this.ctx, agent);
+    }
     /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
     processStatus(sessionId) {
         const entry = this.entries.get(brandString(sessionId));
@@ -241,6 +280,10 @@ export class EngineRoute {
         }
         if (!entry || entry.agent !== agent)
             throw new Error('no-process');
+        const policy = this.answerMode(agent);
+        if (policy.restricted) {
+            throw new HarnessEngineError(restrictedMessage(this.engine.displayName, policy.mode), 'HARNESS_ANSWER_MODE_RESTRICTED');
+        }
         const api = entry.conversation;
         if (action === 'steer' && api.steer && this.active.has(agent) && value.trim())
             return api.steer(value);
@@ -325,6 +368,20 @@ export class EngineRoute {
     }
     async runTurn(agent, options, queue, signal) {
         const name = this.engine.displayName;
+        const policy = this.answerMode(agent);
+        if (policy.restricted) {
+            // 丢弃旧进程，避免受限模式沿用旧权限。
+            const entry = this.entries.get(agent.id);
+            if (entry !== undefined && entry.agent === agent) {
+                try {
+                    await this.drop(entry);
+                }
+                catch (error) {
+                    this.ctx.logger.warn(`harness ${this.engine.id}: restricted-mode release failed: %o`, error);
+                }
+            }
+            throw stepFailure('HARNESS_ANSWER_MODE_RESTRICTED', restrictedMessage(name, policy.mode));
+        }
         const binding = this.records.bindingOf(agent.session);
         if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider
             || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort))) {
@@ -773,6 +830,8 @@ export class EngineRoute {
         return Object.fromEntries(answers.map(a => [a.id, a.custom ? [...a.selected, a.custom] : a.selected]));
     }
     async decide(agent, request, signal) {
+        if (this.answerMode(agent).restricted)
+            return 'deny';
         const preset = this.ctx.get('permissionPresets')?.current(agent.session);
         const mode = (preset === undefined ? undefined : this.engine.permission.presets[preset]) ?? this.engine.permission.fallback;
         if (mode === 'allow')

@@ -8,6 +8,6 @@ export interface CollaborationToggleInjected {
     setTeamMode(sessionId: SessionId, enabled: boolean): Promise<string | null>;
 }
 export type CollaborationToggleProps = PropsRuntime<'conversation.composer.dock'> & PropsLocale<typeof NS> & InjectFace<CollaborationToggleInjected>;
-/** Toggle the Session's Agent teamwork below the composer without crowding its tool row. */
+/** Switch Agent teamwork directly in the composer dock; locked Sessions stay read-only. */
 export declare function CollaborationToggle({ sessionId, useProjection, useSession, useSessions, setTeamMode, t, }: CollaborationToggleProps): ReactNode;
 //# sourceMappingURL=CollaborationToggle.d.ts.map

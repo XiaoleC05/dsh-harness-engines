@@ -44,6 +44,7 @@ export declare class EngineRoute {
         readonly provider: string;
         readonly model: string;
     } | undefined>) | undefined);
+    private answerMode;
     /** Observe only the live engine for this Session. This never opens or wakes a conversation. */
     processStatus(sessionId: string): EngineProcessStatus | null;
     control(agent: Agent, action: string, value: string): Promise<void>;

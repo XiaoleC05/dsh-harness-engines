@@ -102,6 +102,22 @@ export declare function engineChoices(value: unknown): readonly EngineChoice[] |
  * @returns close when the choice is already selected, none when no fallback model exists, or the selection to record.
  */
 export declare function pickEngine(engine: EngineChoice, engines: readonly EngineChoice[], current: RouteSelection | null, groups: readonly NamedGroup[]): EnginePick;
+/** Display-ready parts of the current route. */
+export interface RouteDetails {
+    readonly engine?: string;
+    readonly model: string;
+    readonly effort?: string;
+}
+/**
+ * Resolve the display names of the current engine, model, and effort.
+ * @param input - roster, selection, and catalog groups.
+ * @returns the parts, or undefined before a selection exists.
+ */
+export declare function routeDetails(input: {
+    readonly engines: readonly EngineChoice[] | undefined;
+    readonly selection: RouteSelection | null;
+    readonly groups: readonly NamedGroup[];
+}): RouteDetails | undefined;
 /**
  * Header text for the current engine, model, and effort.
  * @param input - roster, selection, and catalog groups.

@@ -1,0 +1,208 @@
+/**
+ * Read the Antigravity/agy effective model catalog from its local config JSON.
+ * Only model metadata leaves this module: credentials elsewhere in the same document
+ * are never returned, cached, logged, or included in derived rows.
+ * @module
+ */
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
+/** Known effort suffixes used by agy model variants. */
+const EFFORT_SUFFIXES = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+/** ACP agents also advertise an orchestrator built-in; the four CC Switch families are the catalog contract. */
+const ACP_BUILTIN_MODEL_IDS = new Set(['gemini-pro-orchestrator']);
+const MAX_CACHED_CATALOGS = 8;
+const DEFAULT_AGY_CONFIG_DIR = '.gemini';
+const AGY_ROOT_SUBDIRS = new Set(['antigravity-cli', 'antigravity', 'config']);
+/** Derived catalogs by absolute path; raw configuration documents are never retained. */
+const catalogs = new Map();
+function record(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function text(value) {
+    if (typeof value !== 'string')
+        return undefined;
+    const trimmed = value.trim();
+    return trimmed.length === 0 ? undefined : trimmed;
+}
+function positiveInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+function variantParts(raw) {
+    const cut = raw.lastIndexOf('-');
+    if (cut > 0) {
+        const suffix = raw.slice(cut + 1).toLowerCase();
+        if (EFFORT_SUFFIXES.has(suffix))
+            return { id: raw.slice(0, cut), effort: suffix };
+    }
+    return { id: raw };
+}
+function displayName(id) {
+    return id.split(/[-_]+/u).filter(Boolean).map(part => /^\d/u.test(part) ? part : part[0].toUpperCase() + part.slice(1)).join(' ');
+}
+/**
+ * Derive model families from a parsed agy config document.
+ * Variants such as `gemini-4-hydrogen-high` collapse into one family with efforts;
+ * `models.defaultModelId` selects the default family and its default effort.
+ * @param value - parsed `config.json`.
+ * @returns derived rows, or undefined when the document lists no usable model.
+ */
+export function agyModelsFromConfig(value) {
+    if (!record(value) || !record(value.models))
+        return undefined;
+    const list = value.models.list;
+    if (!Array.isArray(list))
+        return undefined;
+    const defaultId = text(value.models.defaultModelId);
+    const defaultVariant = defaultId === undefined ? undefined : variantParts(defaultId);
+    const families = new Map();
+    for (const entry of list) {
+        if (!record(entry))
+            continue;
+        const rawId = text(entry.modelId);
+        if (rawId === undefined)
+            continue;
+        const { id, effort } = variantParts(rawId);
+        if (ACP_BUILTIN_MODEL_IDS.has(id))
+            continue;
+        let family = families.get(id);
+        if (family === undefined) {
+            family = { id, efforts: [], supportsImages: false };
+            families.set(id, family);
+        }
+        const window = positiveInteger(entry.maxTokens);
+        if (window !== undefined)
+            family.contextWindow = Math.max(family.contextWindow ?? 0, window);
+        if (entry.supportsImages === true)
+            family.supportsImages = true;
+        if (effort !== undefined) {
+            if (!family.efforts.includes(effort))
+                family.efforts.push(effort);
+            if (defaultVariant?.id === id && defaultVariant.effort === effort)
+                family.defaultEffort = effort;
+        }
+    }
+    if (families.size === 0)
+        return undefined;
+    const defaultFamily = defaultVariant !== undefined && families.has(defaultVariant.id)
+        ? defaultVariant.id
+        : families.values().next().value.id;
+    return [...families.values()].map(family => {
+        const defaultEffort = family.id === defaultFamily
+            ? family.defaultEffort ?? defaultVariant?.effort
+            : defaultVariant?.effort;
+        const supportedEffort = defaultEffort !== undefined && family.efforts.includes(defaultEffort) ? defaultEffort : undefined;
+        return {
+            id: family.id,
+            name: displayName(family.id),
+            default: family.id === defaultFamily,
+            ...(family.contextWindow === undefined ? {} : { contextWindow: family.contextWindow }),
+            efforts: [...family.efforts],
+            ...(supportedEffort === undefined ? {} : { defaultEffort: supportedEffort }),
+            inputModalities: family.supportsImages ? ['text', 'image'] : ['text'],
+        };
+    });
+}
+/**
+ * Read derived models from an agy config file. The cache stores only derived rows
+ * keyed by modification time and size; unreadable or partial files return undefined.
+ * @param file - absolute or relative path to agy's `config.json`.
+ * @returns derived rows, or undefined when the file is unavailable or has no models.
+ */
+export function readAgyCatalogFile(file) {
+    try {
+        const stats = statSync(file);
+        const cached = catalogs.get(file);
+        if (cached !== undefined && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size)
+            return cached.value;
+        const parsed = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''));
+        const value = agyModelsFromConfig(parsed);
+        if (catalogs.size >= MAX_CACHED_CATALOGS) {
+            const oldest = catalogs.keys().next();
+            if (oldest.done !== true)
+                catalogs.delete(oldest.value);
+        }
+        catalogs.set(file, { mtimeMs: stats.mtimeMs, size: stats.size, value });
+        return value;
+    }
+    catch {
+        catalogs.delete(file);
+        return undefined;
+    }
+}
+/**
+ * Forget the cached derived catalog of one file, or all files.
+ * @param file - absolute path whose cache is dropped; omission drops every entry.
+ */
+export function invalidateAgyCatalog(file) {
+    if (file === undefined)
+        catalogs.clear();
+    else
+        catalogs.delete(file);
+}
+function expandHome(dir, home) {
+    if (dir === '~')
+        return home;
+    if (dir.startsWith('~/') || dir.startsWith('~\\')) {
+        return dir.slice(2).split(/[\\/]+/u).filter(Boolean).reduce((path, part) => join(path, part), home);
+    }
+    return dir;
+}
+/** CC Switch settings file holding the optional `agyConfigDir` override. */
+export function agySwitchSettingsFile(home = homedir()) {
+    return join(home, '.cc-switch', 'settings.json');
+}
+/**
+ * Normalize CC Switch's Antigravity root override like `agy_root_from_override`:
+ * trim, expand `~`, and move `antigravity-cli` / `antigravity` / `config` up to their parent.
+ * Relative paths stay unresolved: guessing them under the home directory would read the wrong file.
+ * @param dir - raw `agyConfigDir` setting value.
+ * @param home - home directory used for `~` expansion.
+ * @returns an absolute shared root, or undefined when the override is blank or relative.
+ */
+export function normalizeAgyRootDir(dir, home = homedir()) {
+    const trimmed = dir.trim();
+    if (trimmed.length === 0)
+        return undefined;
+    const expanded = expandHome(trimmed, home);
+    if (!isAbsolute(expanded))
+        return undefined;
+    const normalized = normalize(expanded);
+    if (!AGY_ROOT_SUBDIRS.has(basename(normalized)))
+        return normalized;
+    const parent = dirname(normalized);
+    return parent === normalized ? normalized : parent;
+}
+/**
+ * Resolve the local agy config path without reading any credentials.
+ * An explicit `modelCatalogFile` wins; otherwise CC Switch's normalized `agyConfigDir`
+ * is authoritative (missing or relative override does not fall back). Only an absent override
+ * uses the default `~/.gemini/config/config.json`. Private CC Switch provider dirs are never scanned.
+ * @param configured - explicit `modelCatalogFile`, when configured.
+ * @param options - home directory override for deterministic discovery.
+ * @returns an existing config file path, or undefined when none is available.
+ */
+export function resolveAgyCatalogFile(configured, options = {}) {
+    if (configured !== undefined)
+        return isAbsolute(configured) ? configured : resolve(configured);
+    const home = options.home ?? homedir();
+    let override;
+    try {
+        const parsed = JSON.parse(readFileSync(agySwitchSettingsFile(home), 'utf8').replace(/^\uFEFF/u, ''));
+        if (record(parsed))
+            override = text(parsed.agyConfigDir);
+    }
+    catch {
+        // Missing or malformed CC Switch settings mean no override; use the default agy profile.
+    }
+    if (override !== undefined) {
+        const root = normalizeAgyRootDir(override, home);
+        if (root === undefined)
+            return undefined;
+        const candidate = join(root, 'config', 'config.json');
+        return existsSync(candidate) ? candidate : undefined;
+    }
+    const fallback = join(home, DEFAULT_AGY_CONFIG_DIR, 'config', 'config.json');
+    return existsSync(fallback) ? fallback : undefined;
+}
+//# sourceMappingURL=model-catalog.js.map

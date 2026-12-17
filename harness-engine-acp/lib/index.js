@@ -1,9 +1,12 @@
+import { existsSync, readFileSync, statSync, watch } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION, client, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 import { z as z$1 } from "zod";
+import { homedir } from "node:os";
 //#region lib/types/conversation.js
 /**
 * One Session's persistent ACP conversation: a long-lived agent process, one ACP session created or resumed when the
@@ -174,6 +177,28 @@ function variantFor(options, modelOption, effortOption, request) {
 	const variant = `${request.model}-${request.reasoningEffort}`;
 	return selector.options.some((item) => "options" in item ? item.options.some((entry) => entry.value === variant) : item.value === variant) ? variant : void 0;
 }
+/** Flatten the selectable string values of a select config option. */
+function selectValues(option) {
+	if (option?.type !== "select") return void 0;
+	return option.options.flatMap((item) => "options" in item ? item.options.map((entry) => entry.value) : [item.value]);
+}
+/** Check that an advertised option is a select and offers the exact target value. */
+function advertisedIssue(options, id, value) {
+	if (!Array.isArray(options)) return `advertised configOptions are missing; cannot verify option "${id}"`;
+	const option = options.find((item) => item.id === id);
+	if (option === void 0) return `option "${id}" was not advertised`;
+	if (option.type !== "select") return `option "${id}" is not a select`;
+	const values = selectValues(option);
+	if (values === void 0 || !values.includes(value)) return `option "${id}" does not offer "${value}"`;
+}
+/** Check a CLI response's full snapshot echoes the exact target option value. */
+function echoIssue(options, id, value) {
+	if (!Array.isArray(options)) return `setting "${id}" returned no complete configOptions`;
+	const option = options.find((item) => item.id === id);
+	if (option === void 0) return `setting "${id}" returned configOptions without that option`;
+	if (option.type !== "select") return `setting "${id}" returned a non-select option`;
+	if (option.currentValue !== value) return `setting "${id}" returned currentValue "${String(option.currentValue)}", expected "${value}"`;
+}
 /** Bounded engine-provided text for a failure message. */
 function detailOf(error) {
 	const message = error instanceof Error ? error.message : String(error);
@@ -313,6 +338,16 @@ async function openAcpConversation(spec, request) {
 	let modes = [];
 	let mode;
 	let modeConfig;
+	let advertisedOptions;
+	let modelReceipt;
+	const recordModelReceipt = (receipt) => {
+		modelReceipt = receipt;
+		try {
+			spec.onModelReceipt?.(receipt);
+		} catch (error) {
+			spec.warn(`${spec.displayName} model receipt observer failed`, error);
+		}
+	};
 	let sessionCost = request.resume ? void 0 : 0;
 	const receiveModes = (options, legacy) => {
 		const selector = options?.find((option) => option.category === "mode" && option.type === "select");
@@ -360,7 +395,10 @@ async function openAcpConversation(spec, request) {
 			}) : value.type === "markdown" ? [value.content] : void 0;
 		}
 		if (update.sessionUpdate === "current_mode_update") mode = update.currentModeId;
-		if (update.sessionUpdate === "config_option_update") receiveModes(update.configOptions);
+		if (update.sessionUpdate === "config_option_update") {
+			advertisedOptions = update.configOptions;
+			receiveModes(update.configOptions);
+		}
 		if (update.sessionUpdate === "usage_update") {
 			if (Number.isSafeInteger(update.used) && update.used >= 0 && Number.isSafeInteger(update.size) && update.size > 0) occupancy = {
 				used: update.used,
@@ -463,6 +501,7 @@ async function openAcpConversation(spec, request) {
 						cwd: request.cwd,
 						mcpServers
 					}), "session resume");
+					advertisedOptions = result.configOptions ?? null;
 					receiveModes(result.configOptions, result.modes);
 					return result.configOptions;
 				} else {
@@ -473,6 +512,7 @@ async function openAcpConversation(spec, request) {
 							cwd: request.cwd,
 							mcpServers
 						}), "session load");
+						advertisedOptions = result?.configOptions ?? null;
 						receiveModes(result?.configOptions, result?.modes);
 						return result?.configOptions;
 					} finally {
@@ -507,7 +547,6 @@ async function openAcpConversation(spec, request) {
 			clientCapabilities: { elicitation: { form: {} } }
 		}), "initialization");
 		acceptsImages = initialized.agentCapabilities?.promptCapabilities?.image === true;
-		let advertised;
 		if (request.resume === void 0) {
 			const created = await authenticated(() => agent.request(methods.agent.session.new, {
 				cwd: request.cwd,
@@ -516,37 +555,116 @@ async function openAcpConversation(spec, request) {
 			const id = Reflect.get(created, "sessionId");
 			if (typeof id !== "string" || id.length === 0) throw new AcpEngineError(`${spec.displayName} created a session without an id.`, "HARNESS_ENGINE_START_FAILED");
 			sessionId = id;
-			advertised = created.configOptions;
+			advertisedOptions = created.configOptions ?? null;
 			receiveModes(created.configOptions, created.modes);
 		} else {
-			advertised = await resumeSession(initialized, request.resume.externalSessionId);
+			await resumeSession(initialized, request.resume.externalSessionId);
 			sessionId = request.resume.externalSessionId;
 		}
+		const selectionError = (detail) => {
+			throw new AcpEngineError(`${spec.displayName} model selection failed: ${detail}`, "HARNESS_ENGINE_START_FAILED");
+		};
+		const advertised = advertisedOptions;
 		const selector = spec.discoverModel ? advertised?.find((o) => o.category === "model" || o.id === "model") : void 0;
 		const options = spec.configOptions ?? (selector ? {
 			model: selector.id,
 			effort: void 0
 		} : void 0);
 		const current = sessionId;
+		const modelViaArgv = spec.modelArgs !== void 0 && spec.modelArgs.model.length > 0;
+		const effortViaArgv = spec.modelArgs !== void 0 && spec.modelArgs.effort.length > 0 && request.reasoningEffort !== void 0;
 		const variant = options?.model === void 0 ? void 0 : variantFor(advertised, options.model, options.effort, request);
+		let modelPlan;
+		let effortPlan;
 		if (options?.model !== void 0) {
-			const configId = options.model;
 			const value = variant ?? request.model;
-			receiveModes((await during(agent.request(methods.agent.session.setConfigOption, {
-				sessionId: current,
-				configId,
+			const issue = advertisedIssue(advertised, options.model, value);
+			if (issue !== void 0) selectionError(`model: ${issue}`);
+			modelPlan = {
+				id: options.model,
 				value
-			}), `model selection (${value})`)).configOptions);
+			};
+		} else if (spec.discoverModel) selectionError("no model selector (category \"model\" or id \"model\") was advertised");
+		else if (!modelViaArgv) selectionError("no model selector or model arguments are configured");
+		if (request.reasoningEffort !== void 0 && variant === void 0) {
+			if (options?.effort !== void 0) {
+				const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort);
+				if (issue !== void 0) selectionError(`effort: ${issue}`);
+				effortPlan = {
+					id: options.effort,
+					value: request.reasoningEffort
+				};
+			} else if (!effortViaArgv) selectionError(`no effort selector or matching model variant was advertised for "${request.reasoningEffort}"`);
 		}
-		if (variant === void 0 && options?.effort !== void 0 && request.reasoningEffort !== void 0) {
-			const configId = options.effort;
-			const value = request.reasoningEffort;
-			receiveModes((await during(agent.request(methods.agent.session.setConfigOption, {
+		const acceptedPlan = {
+			transport: modelPlan === void 0 ? "argv" : "config",
+			...modelPlan === void 0 ? { modelValue: request.model } : {
+				modelOptionId: modelPlan.id,
+				modelValue: modelPlan.value
+			},
+			...effortPlan === void 0 ? {} : {
+				effortOptionId: effortPlan.id,
+				effortValue: effortPlan.value
+			}
+		};
+		const baseReceipt = {
+			provider: request.provider,
+			requested: {
+				model: request.model,
+				...request.reasoningEffort === void 0 ? {} : { reasoningEffort: request.reasoningEffort }
+			},
+			accepted: acceptedPlan,
+			completed: null,
+			upstreamConfirmed: false
+		};
+		recordModelReceipt(baseReceipt);
+		let completedPlan = null;
+		if (modelPlan !== void 0) {
+			const result = await during(agent.request(methods.agent.session.setConfigOption, {
 				sessionId: current,
-				configId,
-				value
-			}), `effort selection (${value})`)).configOptions);
+				configId: modelPlan.id,
+				value: modelPlan.value
+			}), `model selection (${modelPlan.value})`);
+			const modelIssue = echoIssue(result.configOptions, modelPlan.id, modelPlan.value);
+			if (modelIssue !== void 0) selectionError(`model: ${modelIssue}`);
+			advertisedOptions = result.configOptions;
+			receiveModes(result.configOptions);
+			if (effortPlan !== void 0) {
+				const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
+					sessionId: current,
+					configId: effortPlan.id,
+					value: effortPlan.value
+				}), `effort selection (${effortPlan.value})`);
+				const modelAfterEffort = echoIssue(effortResult.configOptions, modelPlan.id, modelPlan.value);
+				if (modelAfterEffort !== void 0) selectionError(`model after effort: ${modelAfterEffort}`);
+				const effortIssue = echoIssue(effortResult.configOptions, effortPlan.id, effortPlan.value);
+				if (effortIssue !== void 0) selectionError(`effort: ${effortIssue}`);
+				advertisedOptions = effortResult.configOptions;
+				receiveModes(effortResult.configOptions);
+			}
+			completedPlan = {
+				...acceptedPlan,
+				transport: "config"
+			};
+		} else if (effortPlan !== void 0) {
+			const result = await during(agent.request(methods.agent.session.setConfigOption, {
+				sessionId: current,
+				configId: effortPlan.id,
+				value: effortPlan.value
+			}), `effort selection (${effortPlan.value})`);
+			const effortIssue = echoIssue(result.configOptions, effortPlan.id, effortPlan.value);
+			if (effortIssue !== void 0) selectionError(`effort: ${effortIssue}`);
+			advertisedOptions = result.configOptions;
+			receiveModes(result.configOptions);
+			completedPlan = {
+				...acceptedPlan,
+				transport: "argv"
+			};
 		}
+		if (completedPlan !== null) recordModelReceipt({
+			...baseReceipt,
+			completed: completedPlan
+		});
 	} catch (error) {
 		try {
 			await close();
@@ -590,6 +708,7 @@ async function openAcpConversation(spec, request) {
 				value
 			});
 			mode = value;
+			if (Array.isArray(result.configOptions)) advertisedOptions = result.configOptions;
 			receiveModes(result.configOptions);
 		} else {
 			await agent.request(methods.agent.session.setMode, {
@@ -618,6 +737,9 @@ async function openAcpConversation(spec, request) {
 		},
 		get contextWindow() {
 			return occupancy?.size;
+		},
+		get modelReceipt() {
+			return modelReceipt;
 		},
 		closed,
 		close,
@@ -754,6 +876,201 @@ async function openAcpConversation(spec, request) {
 	});
 }
 //#endregion
+//#region lib/types/model-catalog.js
+/**
+* Read the Antigravity/agy effective model catalog from its local config JSON.
+* Only model metadata leaves this module: credentials elsewhere in the same document
+* are never returned, cached, logged, or included in derived rows.
+* @module
+*/
+/** Known effort suffixes used by agy model variants. */
+const EFFORT_SUFFIXES = new Set([
+	"off",
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max"
+]);
+/** ACP agents also advertise an orchestrator built-in; the four CC Switch families are the catalog contract. */
+const ACP_BUILTIN_MODEL_IDS = new Set(["gemini-pro-orchestrator"]);
+const MAX_CACHED_CATALOGS = 8;
+const DEFAULT_AGY_CONFIG_DIR = ".gemini";
+const AGY_ROOT_SUBDIRS = new Set([
+	"antigravity-cli",
+	"antigravity",
+	"config"
+]);
+/** Derived catalogs by absolute path; raw configuration documents are never retained. */
+const catalogs = /* @__PURE__ */ new Map();
+function record(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function text(value) {
+	if (typeof value !== "string") return void 0;
+	const trimmed = value.trim();
+	return trimmed.length === 0 ? void 0 : trimmed;
+}
+function positiveInteger(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : void 0;
+}
+function variantParts(raw) {
+	const cut = raw.lastIndexOf("-");
+	if (cut > 0) {
+		const suffix = raw.slice(cut + 1).toLowerCase();
+		if (EFFORT_SUFFIXES.has(suffix)) return {
+			id: raw.slice(0, cut),
+			effort: suffix
+		};
+	}
+	return { id: raw };
+}
+function displayName(id) {
+	return id.split(/[-_]+/u).filter(Boolean).map((part) => /^\d/u.test(part) ? part : part[0].toUpperCase() + part.slice(1)).join(" ");
+}
+/**
+* Derive model families from a parsed agy config document.
+* Variants such as `gemini-4-hydrogen-high` collapse into one family with efforts;
+* `models.defaultModelId` selects the default family and its default effort.
+* @param value - parsed `config.json`.
+* @returns derived rows, or undefined when the document lists no usable model.
+*/
+function agyModelsFromConfig(value) {
+	if (!record(value) || !record(value.models)) return void 0;
+	const list = value.models.list;
+	if (!Array.isArray(list)) return void 0;
+	const defaultId = text(value.models.defaultModelId);
+	const defaultVariant = defaultId === void 0 ? void 0 : variantParts(defaultId);
+	const families = /* @__PURE__ */ new Map();
+	for (const entry of list) {
+		if (!record(entry)) continue;
+		const rawId = text(entry.modelId);
+		if (rawId === void 0) continue;
+		const { id, effort } = variantParts(rawId);
+		if (ACP_BUILTIN_MODEL_IDS.has(id)) continue;
+		let family = families.get(id);
+		if (family === void 0) {
+			family = {
+				id,
+				efforts: [],
+				supportsImages: false
+			};
+			families.set(id, family);
+		}
+		const window = positiveInteger(entry.maxTokens);
+		if (window !== void 0) family.contextWindow = Math.max(family.contextWindow ?? 0, window);
+		if (entry.supportsImages === true) family.supportsImages = true;
+		if (effort !== void 0) {
+			if (!family.efforts.includes(effort)) family.efforts.push(effort);
+			if (defaultVariant?.id === id && defaultVariant.effort === effort) family.defaultEffort = effort;
+		}
+	}
+	if (families.size === 0) return void 0;
+	const defaultFamily = defaultVariant !== void 0 && families.has(defaultVariant.id) ? defaultVariant.id : families.values().next().value.id;
+	return [...families.values()].map((family) => {
+		const defaultEffort = family.id === defaultFamily ? family.defaultEffort ?? defaultVariant?.effort : defaultVariant?.effort;
+		const supportedEffort = defaultEffort !== void 0 && family.efforts.includes(defaultEffort) ? defaultEffort : void 0;
+		return {
+			id: family.id,
+			name: displayName(family.id),
+			default: family.id === defaultFamily,
+			...family.contextWindow === void 0 ? {} : { contextWindow: family.contextWindow },
+			efforts: [...family.efforts],
+			...supportedEffort === void 0 ? {} : { defaultEffort: supportedEffort },
+			inputModalities: family.supportsImages ? ["text", "image"] : ["text"]
+		};
+	});
+}
+/**
+* Read derived models from an agy config file. The cache stores only derived rows
+* keyed by modification time and size; unreadable or partial files return undefined.
+* @param file - absolute or relative path to agy's `config.json`.
+* @returns derived rows, or undefined when the file is unavailable or has no models.
+*/
+function readAgyCatalogFile(file) {
+	try {
+		const stats = statSync(file);
+		const cached = catalogs.get(file);
+		if (cached !== void 0 && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) return cached.value;
+		const value = agyModelsFromConfig(JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/u, "")));
+		if (catalogs.size >= MAX_CACHED_CATALOGS) {
+			const oldest = catalogs.keys().next();
+			if (oldest.done !== true) catalogs.delete(oldest.value);
+		}
+		catalogs.set(file, {
+			mtimeMs: stats.mtimeMs,
+			size: stats.size,
+			value
+		});
+		return value;
+	} catch {
+		catalogs.delete(file);
+		return;
+	}
+}
+/**
+* Forget the cached derived catalog of one file, or all files.
+* @param file - absolute path whose cache is dropped; omission drops every entry.
+*/
+function invalidateAgyCatalog(file) {
+	if (file === void 0) catalogs.clear();
+	else catalogs.delete(file);
+}
+function expandHome(dir, home) {
+	if (dir === "~") return home;
+	if (dir.startsWith("~/") || dir.startsWith("~\\")) return dir.slice(2).split(/[\\/]+/u).filter(Boolean).reduce((path, part) => join(path, part), home);
+	return dir;
+}
+/** CC Switch settings file holding the optional `agyConfigDir` override. */
+function agySwitchSettingsFile(home = homedir()) {
+	return join(home, ".cc-switch", "settings.json");
+}
+/**
+* Normalize CC Switch's Antigravity root override like `agy_root_from_override`:
+* trim, expand `~`, and move `antigravity-cli` / `antigravity` / `config` up to their parent.
+* Relative paths stay unresolved: guessing them under the home directory would read the wrong file.
+* @param dir - raw `agyConfigDir` setting value.
+* @param home - home directory used for `~` expansion.
+* @returns an absolute shared root, or undefined when the override is blank or relative.
+*/
+function normalizeAgyRootDir(dir, home = homedir()) {
+	const trimmed = dir.trim();
+	if (trimmed.length === 0) return void 0;
+	const expanded = expandHome(trimmed, home);
+	if (!isAbsolute(expanded)) return void 0;
+	const normalized = normalize(expanded);
+	if (!AGY_ROOT_SUBDIRS.has(basename(normalized))) return normalized;
+	const parent = dirname(normalized);
+	return parent === normalized ? normalized : parent;
+}
+/**
+* Resolve the local agy config path without reading any credentials.
+* An explicit `modelCatalogFile` wins; otherwise CC Switch's normalized `agyConfigDir`
+* is authoritative (missing or relative override does not fall back). Only an absent override
+* uses the default `~/.gemini/config/config.json`. Private CC Switch provider dirs are never scanned.
+* @param configured - explicit `modelCatalogFile`, when configured.
+* @param options - home directory override for deterministic discovery.
+* @returns an existing config file path, or undefined when none is available.
+*/
+function resolveAgyCatalogFile(configured, options = {}) {
+	if (configured !== void 0) return isAbsolute(configured) ? configured : resolve(configured);
+	const home = options.home ?? homedir();
+	let override;
+	try {
+		const parsed = JSON.parse(readFileSync(agySwitchSettingsFile(home), "utf8").replace(/^\uFEFF/u, ""));
+		if (record(parsed)) override = text(parsed.agyConfigDir);
+	} catch {}
+	if (override !== void 0) {
+		const root = normalizeAgyRootDir(override, home);
+		if (root === void 0) return void 0;
+		const candidate = join(root, "config", "config.json");
+		return existsSync(candidate) ? candidate : void 0;
+	}
+	const fallback = join(home, DEFAULT_AGY_CONFIG_DIR, "config", "config.json");
+	return existsSync(fallback) ? fallback : void 0;
+}
+//#endregion
 //#region lib/types/index.js
 /**
 * Generic ACP engine for the harness: each Session bound to this engine's preset keeps one long-lived ACP agent
@@ -763,6 +1080,8 @@ async function openAcpConversation(spec, request) {
 */
 const name = "harness-engine-acp";
 const inject = ["harness", "subprocess"];
+/** Deprecated gateway model excluded unless a config explicitly overrides the list. */
+const DEFAULT_UNAVAILABLE_MODELS = ["gemini-4-argon"];
 const permissionMode = z.union([
 	"allow",
 	"ask",
@@ -788,6 +1107,8 @@ const Config = z.object({
 	displayName: z.string().min(1).required().description("Display name in lock and failure messages."),
 	preset: z.string().min(1).required().description("Agent preset whose sessions this engine serves."),
 	command: z.string().min(1).required().description("Executable started for each session's conversation."),
+	modelCatalogFile: z.string().min(1).description("Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback."),
+	unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description("Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route."),
 	args: z.array(z.string()).default([]).description("Arguments of the executable."),
 	modelArgs: z.union([z.object({
 		insertAt: z.natural().required(),
@@ -824,35 +1145,61 @@ const Config = z.object({
 * @param routes - validated route configuration.
 * @returns harness route descriptions.
 */
-function harnessRoutes(routes) {
+function harnessRoutes(routes, read) {
 	return Object.fromEntries(Object.entries(routes).map(([provider, route]) => [provider, {
 		displayName: route.displayName,
 		env: route.env ?? {},
 		credentialEnv: route.credentialEnv ?? {},
-		models: route.models.map((model) => ({
-			id: model.id,
-			name: model.name ?? model.id,
-			...model.contextWindow === void 0 ? {} : { contextWindow: model.contextWindow },
-			...model.efforts === void 0 || model.efforts.length === 0 ? {} : { efforts: model.efforts },
-			...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort },
-			inputModalities: model.inputModalities ?? ["text"]
-		}))
+		get models() {
+			return listedModels(read(route));
+		}
 	}]));
+}
+function listedModels(models) {
+	return models.map((model) => ({
+		id: model.id,
+		name: model.name ?? model.id,
+		...model.contextWindow === void 0 ? {} : { contextWindow: model.contextWindow },
+		...model.efforts === void 0 || model.efforts.length === 0 ? {} : { efforts: model.efforts },
+		...model.defaultEffort === void 0 ? {} : { defaultEffort: model.defaultEffort },
+		inputModalities: model.inputModalities ?? ["text"]
+	}));
+}
+/** Map derived agy families onto route rows, retaining configured names and effort defaults. */
+function withPolicy(derived, fallback) {
+	const policy = fallback.find((model) => model.default === true) ?? fallback[0];
+	return derived.map((row) => {
+		const known = fallback.find((entry) => entry.id === row.id);
+		const efforts = [...row.efforts.length > 0 ? row.efforts : known?.efforts ?? policy?.efforts ?? []];
+		const preferredEffort = row.defaultEffort ?? known?.defaultEffort ?? policy?.defaultEffort;
+		const defaultEffort = preferredEffort !== void 0 && efforts.includes(preferredEffort) ? preferredEffort : void 0;
+		const contextWindow = row.contextWindow ?? known?.contextWindow ?? policy?.contextWindow;
+		const inputModalities = row.inputModalities.length > 0 ? [...row.inputModalities] : known?.inputModalities ?? policy?.inputModalities ?? ["text"];
+		return {
+			id: row.id,
+			name: known?.name ?? row.name,
+			default: row.default,
+			...contextWindow === void 0 ? {} : { contextWindow },
+			...efforts.length === 0 ? {} : { efforts },
+			...defaultEffort === void 0 ? {} : { defaultEffort },
+			inputModalities
+		};
+	});
 }
 /**
 * The model a blank Session records when it switches to this engine: the first model marked `default`, else the
 * first model of the first route.
 */
-function defaultModel(engine, routes) {
+function selectionOf(engine, routes, read) {
 	for (const [provider, route] of Object.entries(routes)) {
-		const marked = route.models.find((model) => model.default === true);
+		const marked = read(route).find((model) => model.default === true);
 		if (marked !== void 0) return {
 			provider,
 			model: marked.id
 		};
 	}
 	for (const [provider, route] of Object.entries(routes)) {
-		const first = route.models[0];
+		const first = read(route)[0];
 		if (first !== void 0) return {
 			provider,
 			model: first.id
@@ -868,6 +1215,40 @@ function defaultModel(engine, routes) {
 function apply(ctx, config) {
 	const resolved = config;
 	const permission = resolved.permission;
+	const explicitCatalog = resolved.modelCatalogFile !== void 0;
+	const autoCatalog = !explicitCatalog && resolved.engine === "antigravity";
+	let catalogFile = explicitCatalog ? resolveAgyCatalogFile(resolved.modelCatalogFile) : autoCatalog ? resolveAgyCatalogFile(void 0) : void 0;
+	const refreshCatalogFile = () => {
+		if (!autoCatalog) return false;
+		let next;
+		try {
+			next = resolveAgyCatalogFile(void 0);
+		} catch {
+			next = void 0;
+		}
+		if (next === catalogFile) return false;
+		invalidateAgyCatalog(catalogFile);
+		invalidateAgyCatalog(next);
+		catalogFile = next;
+		return true;
+	};
+	let reportedFallback = false;
+	const unavailable = new Set((resolved.unavailableModels ?? DEFAULT_UNAVAILABLE_MODELS).map((id) => id.trim()).filter((id) => id.length > 0));
+	const visible = (models) => unavailable.size === 0 ? models : models.filter((model) => !unavailable.has(model.id));
+	const read = (route) => {
+		refreshCatalogFile();
+		if (catalogFile === void 0) return visible(route.models);
+		const derived = readAgyCatalogFile(catalogFile);
+		if (derived === void 0) {
+			if (!reportedFallback) {
+				reportedFallback = true;
+				ctx.logger.warn(`harness-engine-acp "${resolved.engine}": ${catalogFile} has no usable agy models; using configured models`);
+			}
+			return visible(route.models);
+		}
+		reportedFallback = false;
+		return visible(withPolicy(derived, route.models));
+	};
 	const spec = {
 		displayName: resolved.displayName,
 		command: resolved.command,
@@ -887,8 +1268,12 @@ function apply(ctx, config) {
 		spawn: (request) => ctx.subprocess.spawn(request),
 		warn: (message, error) => {
 			ctx.logger.warn(`harness-engine-acp "${resolved.engine}": ${message}: %o`, error);
+		},
+		onModelReceipt: (receipt) => {
+			ctx.logger.info(`harness-engine-acp "${resolved.engine}": model selection ${receipt.completed === null ? "accepted" : "completed"} %o`, receipt);
 		}
 	};
+	const routes = harnessRoutes(resolved.routes, read);
 	ctx.harness.registerEngine({
 		id: resolved.engine,
 		launch: {
@@ -897,8 +1282,10 @@ function apply(ctx, config) {
 		},
 		displayName: resolved.displayName,
 		preset: resolved.preset,
-		routes: harnessRoutes(resolved.routes),
-		defaultModel: defaultModel(resolved.engine, resolved.routes),
+		routes,
+		get defaultModel() {
+			return selectionOf(resolved.engine, resolved.routes, read);
+		},
 		...resolved.auxiliaryRoute === void 0 ? {} : { auxiliaryRoute: resolved.auxiliaryRoute },
 		permission: {
 			presets: permission.presets,
@@ -908,6 +1295,7 @@ function apply(ctx, config) {
 		...resolved.approvalTimeoutMs === void 0 ? {} : { approvalTimeoutMs: resolved.approvalTimeoutMs },
 		open: (request) => openAcpConversation(spec, request)
 	});
+	if (catalogFile !== void 0 || autoCatalog) watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes);
 	if (typeof ctx.harness.registerAcpFactory === "function") ctx.effect(() => ctx.harness.registerAcpFactory(({ id, name, command, args, model }) => {
 		const custom = {
 			displayName: name,
@@ -935,7 +1323,7 @@ function apply(ctx, config) {
 			routes: harnessRoutes({ [id]: {
 				displayName: name,
 				models: [{ id: model }]
-			} }),
+			} }, (route) => route.models),
 			defaultModel: {
 				provider: id,
 				model
@@ -948,6 +1336,98 @@ function apply(ctx, config) {
 			open: (request) => openAcpConversation(custom, request)
 		};
 	}), "harness-engine-acp factory");
+}
+/** Reload the composer catalog when agy rewrites its config or CC Switch changes `agyConfigDir`. */
+function watchCatalog(ctx, engine, fileOf, refresh, watchSwitchSettings, routes) {
+	let previous = catalogKey(routes);
+	let timer;
+	let fileWatcher;
+	let fileDir;
+	let fileBase;
+	let settingsWatcher;
+	function closeFileWatcher() {
+		try {
+			fileWatcher?.close();
+		} catch {}
+		fileWatcher = void 0;
+		fileDir = void 0;
+		fileBase = void 0;
+	}
+	function schedule() {
+		if (timer !== void 0) clearTimeout(timer);
+		timer = setTimeout(() => {
+			timer = void 0;
+			invalidateAgyCatalog();
+			refresh();
+			attachFileWatcher();
+			const next = catalogKey(routes);
+			if (next === previous) return;
+			previous = next;
+			for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
+		}, 200);
+	}
+	function attachFileWatcher() {
+		const file = fileOf();
+		if (file === void 0) {
+			closeFileWatcher();
+			return;
+		}
+		const dir = dirname(file);
+		const base = basename(file);
+		if (fileWatcher !== void 0 && dir === fileDir && base === fileBase) return;
+		closeFileWatcher();
+		try {
+			const watcher = watch(dir, { persistent: false }, (_event, filename) => {
+				if (filename != null && basename(filename.toString()) !== base) return;
+				schedule();
+			});
+			watcher.on("error", (error) => {
+				ctx.logger.warn(`harness-engine-acp "${engine}": stopped watching ${file}: %o`, error);
+				if (fileWatcher === watcher) closeFileWatcher();
+			});
+			fileWatcher = watcher;
+			fileDir = dir;
+			fileBase = base;
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : "watch failed";
+			ctx.logger.warn(`harness-engine-acp "${engine}": not watching ${file}: ${detail}`);
+		}
+	}
+	attachFileWatcher();
+	if (watchSwitchSettings) {
+		const settingsFile = agySwitchSettingsFile();
+		const settingsDir = dirname(settingsFile);
+		const settingsBase = basename(settingsFile);
+		try {
+			if (existsSync(settingsDir)) {
+				settingsWatcher = watch(settingsDir, { persistent: false }, (_event, filename) => {
+					if (filename != null && basename(filename.toString()) !== settingsBase) return;
+					schedule();
+				});
+				settingsWatcher.on("error", (error) => {
+					ctx.logger.warn(`harness-engine-acp "${engine}": stopped watching CC Switch settings: %o`, error);
+					try {
+						settingsWatcher?.close();
+					} catch {}
+					settingsWatcher = void 0;
+				});
+			}
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : "watch failed";
+			ctx.logger.warn(`harness-engine-acp "${engine}": not watching CC Switch settings: ${detail}`);
+		}
+	}
+	ctx.effect(() => () => {
+		if (timer !== void 0) clearTimeout(timer);
+		closeFileWatcher();
+		try {
+			settingsWatcher?.close();
+		} catch {}
+		settingsWatcher = void 0;
+	}, `harness-engine-acp "${engine}": catalog watch`);
+}
+function catalogKey(routes) {
+	return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map((model) => `${model.id}\t${model.name}\t${model.contextWindow ?? ""}\t${model.defaultEffort ?? ""}\t${(model.efforts ?? []).join(",")}\t${(model.inputModalities ?? ["text"]).join(",")}`).join("\n")}`).join("\n");
 }
 //#endregion
 export { Config, apply, inject, name };

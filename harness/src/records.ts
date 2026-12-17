@@ -65,6 +65,7 @@ const bindingSchema: z.ZodType<HarnessBinding> = z.object({
   provider: z.string().min(1),
   model: z.string().min(1),
   reasoningEffort: z.string().min(1).exactOptional(),
+  collaboration: z.boolean().exactOptional(),
 }).strict()
 
 const engineSessionRecordSchema: z.ZodType<HarnessEngineSessionRecord> = z.object({

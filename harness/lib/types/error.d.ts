@@ -24,9 +24,11 @@ export declare function useHostLlmError(errorClass: typeof LlmError): void;
  * - `HARNESS_ENGINE_NO_INPUT` — the step carries no new Session input for the engine; send a message.
  * - `HARNESS_ENGINE_UNSUPPORTED_CONTENT` — the input carries content the engine route does not accept, such as images.
  * - `HARNESS_ENGINE_TURN_FAILED` — the engine reported a failed turn, or its process ended during the turn.
+ * - `HARNESS_ANSWER_MODE_RESTRICTED` — the Session's answer mode is Chat or Plan (or its answer-mode state is
+ *   unavailable), so external engine conversations fail closed; switch to Agent or Debug to continue.
  * - `HARNESS_AUXILIARY_UNAVAILABLE` — an auxiliary or session-less one-shot request reached an engine route, but neither an explicit `auxiliaryRoute` nor a native host model could answer it.
  */
-export declare const HARNESS_ERROR_CODES: readonly ["HARNESS_MODEL_LOCKED", "HARNESS_CONFIG_LOCKED", "HARNESS_COMPOSITION_MISMATCH", "HARNESS_ENGINE_INVALID", "HARNESS_ENGINE_UNAVAILABLE", "HARNESS_ENGINE_START_FAILED", "HARNESS_ENGINE_AUTH_REQUIRED", "HARNESS_ENGINE_SESSION_LOST", "HARNESS_ENGINE_FORK_UNSUPPORTED", "HARNESS_ENGINE_NO_INPUT", "HARNESS_ENGINE_UNSUPPORTED_CONTENT", "HARNESS_ENGINE_TURN_FAILED", "HARNESS_AUXILIARY_UNAVAILABLE"];
+export declare const HARNESS_ERROR_CODES: readonly ["HARNESS_MODEL_LOCKED", "HARNESS_CONFIG_LOCKED", "HARNESS_COMPOSITION_MISMATCH", "HARNESS_ENGINE_INVALID", "HARNESS_ENGINE_UNAVAILABLE", "HARNESS_ENGINE_START_FAILED", "HARNESS_ENGINE_AUTH_REQUIRED", "HARNESS_ENGINE_SESSION_LOST", "HARNESS_ENGINE_FORK_UNSUPPORTED", "HARNESS_ENGINE_NO_INPUT", "HARNESS_ENGINE_UNSUPPORTED_CONTENT", "HARNESS_ENGINE_TURN_FAILED", "HARNESS_ANSWER_MODE_RESTRICTED", "HARNESS_AUXILIARY_UNAVAILABLE"];
 /** One code from {@link HARNESS_ERROR_CODES}. */
 export type HarnessErrorCode = typeof HARNESS_ERROR_CODES[number];
 /** Harness failure carrying a stable {@link HarnessErrorCode}. */

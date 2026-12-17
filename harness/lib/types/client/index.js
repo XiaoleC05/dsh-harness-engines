@@ -1,6 +1,7 @@
 import { SETTINGS_CHANNEL } from "../preferences.js";
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { EnginePane, EngineRow } from "./EngineMenu.js";
+import { EngineCenter } from "./EngineCenter.js";
 import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID } from "./EnginePanel.js";
 import { CollaborationToggle } from "./CollaborationToggle.js";
 import { SessionRouteLabel } from "./SessionRouteLabel.js";
@@ -14,6 +15,7 @@ import { engineChoices, visibleProviderIds } from "./route.js";
 export const inject = [
     'slots',
     'connection',
+    'layout',
     'locale',
     'remote',
     'remote.session',
@@ -80,6 +82,25 @@ export function apply(ctx) {
         const response = await ctx.remote.agentTeams.setEnabled(sessionId, enabled);
         return response.ok ? null : response.error.message;
     };
+    const lockSelection = async (sessionId, selection) => {
+        try {
+            const result = await connection.rpc.call(SETTINGS_CHANNEL, 'lock', { sessionId, selection });
+            if (result.ok)
+                return null;
+            const code = result.error?.code ?? 'unavailable';
+            const message = result.error?.message;
+            if (typeof message === 'string' && message.length > 0 && message !== code)
+                return message;
+            if (code === 'invalid')
+                return ctx.locale.bind(NS)('error.lockInvalid');
+            if (code === 'no-process')
+                return ctx.locale.bind(NS)('error.lockNoProcess');
+            return ctx.locale.bind(NS)('error.lockUnavailable');
+        }
+        catch (error) {
+            return error instanceof Error ? error.message : String(error);
+        }
+    };
     ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
         name: 'conversation.input.model.options',
         id: 'harness-engine',
@@ -93,8 +114,16 @@ export function apply(ctx) {
         inject: (sessionId) => ({
             hooks: { catalog },
             selectEngine: selection => selectEngine(sessionId, selection),
+            lockSelection: selection => lockSelection(sessionId, selection),
         }),
     }, EnginePane));
+    // 菜单入口由外部按钮取代；隐藏宿主同名入口。
+    ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+        name: 'conversation.input.model.options',
+        id: 'agent-team',
+        priority: -1,
+        locale: NS,
+    }, () => null));
     const sessionStatus = () => ({ hooks: { catalog } });
     ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
         name: 'conversation.session.header.actions',
@@ -114,6 +143,20 @@ export function apply(ctx) {
     }, CollaborationToggle));
     // Sidebar entry opens a root-scoped global console; it never injects a session.
     const panelLabel = () => ctx.locale.bind(NS)('panel.title');
+    // The Plugins page owns the native tab bar and detail crumb; this tab only chooses its own page key.
+    const engineCenterLabel = () => ctx.locale.bind(NS)('center.tab');
+    ctx.slots.inject('plugins.tab', () => ctx.slots.register({
+        name: 'plugins.tab',
+        id: 'engines',
+        order: 10,
+        label: engineCenterLabel,
+        locale: NS,
+        inject: () => ({
+            request: actions.request,
+            catalog,
+            openConfig: () => { ctx.layout.selectPanel(PANEL_ID); },
+        }),
+    }, EngineCenter));
     ctx.slots.inject('main', () => ctx.slots.register({
         name: 'main',
         key: PANEL_ID,
@@ -125,13 +168,46 @@ export function apply(ctx) {
         locale: NS,
         inject: () => ({ hooks: { catalog }, actions }),
     }, EnginePanelBody));
-    ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-        name: 'sidebar.panellist',
-        id: PANEL_ID,
-        order: 5,
-        locale: NS,
-        label: panelLabel,
-    }, EnginePanelIcon));
+    // Workbench owns the sidebar entry while present; standalone installs keep this one.
+    ctx.slots.inject('sidebar.panellist', () => {
+        let dispose = null;
+        const sync = () => {
+            const managed = typeof window !== 'undefined' && window.__DSH_WORKBENCH_ACTIVE__ === true;
+            if (managed) {
+                if (dispose) {
+                    try {
+                        dispose();
+                    }
+                    catch { }
+                    dispose = null;
+                }
+            }
+            else if (dispose === null) {
+                dispose = ctx.slots.register({
+                    name: 'sidebar.panellist',
+                    id: PANEL_ID,
+                    order: 5,
+                    locale: NS,
+                    label: panelLabel,
+                }, EnginePanelIcon);
+            }
+        };
+        const onPresence = () => sync();
+        if (typeof window !== 'undefined')
+            window.addEventListener('dsh-workbench:presence', onPresence);
+        sync();
+        return () => {
+            if (typeof window !== 'undefined')
+                window.removeEventListener('dsh-workbench:presence', onPresence);
+            if (dispose) {
+                try {
+                    dispose();
+                }
+                catch { }
+                dispose = null;
+            }
+        };
+    });
     const roster = (id) => catalog.getSnapshot()?.engines
         ?? engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot());
     registerCatalogScope(ctx, roster, {

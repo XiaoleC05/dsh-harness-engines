@@ -39,7 +39,7 @@ const baseDoc: EngineDocument = {
     },
   ],
   revision: 4, canOpenSwitch: true,
-  providers: [{ engine: 'claude-code', name: 'Local vendor', current: true }],
+  providers: [{ id: 'claude-local', appType: 'claude', engine: 'claude-code', name: 'Local vendor', current: true }],
 }
 
 const emptySnapshot: RunSnapshot = { tasks: [], metrics: [], current: null, isCustom: false, selected: 'deepseek-harness' }
@@ -272,6 +272,42 @@ it('edits global defaults and opens CC Switch without a session-bound selection 
     id: 'claude-code', models: [], idleTimeoutMs: 300000, preferred: { provider: 'claude-code', model: 'MiniMax-M4[1m]' },
   }, 4)
   expect(screen.getByText(zh['settings.defaultBadge'])).toBeTruthy()
+})
+
+it('renders duplicate provider names by stable id and keeps a single current marker', async () => {
+  const doc: EngineDocument = {
+    ...baseDoc,
+    providers: [
+      { id: 'vendor-1', appType: 'claude', engine: 'claude-code', name: 'Same vendor', current: false },
+      { id: 'vendor-2', appType: 'claude', engine: 'claude-code', name: 'Same vendor', current: true },
+    ],
+  }
+  const { props } = makeProps({ doc })
+  render(<EnginePanelBody {...props} />)
+  await openEngines()
+  fireEvent.click(screen.getByRole('button', { name: /Claude Code/u }))
+  await screen.findAllByText('Same vendor')
+  const rows = screen.getAllByText('Same vendor').map(element => element.closest('li')!)
+  expect(rows).toHaveLength(2)
+  expect(rows.filter(row => row.dataset.active === 'true')).toHaveLength(1)
+  expect(rows.filter(row => row.dataset.active === 'false')).toHaveLength(1)
+})
+
+it('shows CC Switch providers for the newly mapped OpenCode engine', async () => {
+  const doc: EngineDocument = {
+    ...baseDoc,
+    engines: [...baseDoc.engines, {
+      id: 'opencode', name: 'OpenCode', provider: 'opencode', model: 'default', providers: ['opencode'],
+      preferences: { id: 'opencode', models: [] }, models: [],
+    }],
+    providers: [{ id: 'oc-1', appType: 'opencode', engine: 'opencode', name: 'OpenCode Local', current: true }],
+  }
+  const { props } = makeProps({ doc })
+  render(<EnginePanelBody {...props} />)
+  await openEngines()
+  fireEvent.click(screen.getByRole('button', { name: /OpenCode/u }))
+  expect(await screen.findByText('OpenCode Local')).toBeTruthy()
+  expect(screen.getByText(zh['settings.current'])).toBeTruthy()
 })
 
 it('validates duplicate and invalid custom models without touching a session', async () => {

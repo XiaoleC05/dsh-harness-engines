@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-每个会话在第一次模型调用时锁定引擎与模型。提供方决定使用哪个引擎，Agent preset 独立决定会话模式。外部引擎在 `ctx.harness` 上注册，并为每个会话保持一个持久对话。
+每个会话在第一次模型调用或手动确认时锁定引擎与模型。提供方决定使用哪个引擎，Agent preset 独立决定会话模式。外部引擎在 `ctx.harness` 上注册，并为每个会话保持一个持久对话。
 
 ## 目录
 
@@ -38,30 +38,42 @@ kind: "package-reference"
 |---|---|---|
 | `nativeDefault` | 无 | 引擎按钮切回 DeepSeek Harness 时的默认模型；在未配置显式 `auxiliaryRoute` 的引擎上，它是已保存原生偏好之后的首个辅助候选。省略时，菜单与辅助调用选择目录中不属于任何引擎的原生模型 |
 | `mcp` | `{ enabled: true }` | 提供给引擎会话的工具端点。`tools` 替换默认名单；`enabled: false` 时不提供端点 |
-| `sessionDefaults` | 无 | 新会话默认值：`selection`（provider、model、可选 reasoningEffort）与 `collaboration`。由控制台保存，在空白根会话创建、复用或恢复时应用一次 |
+| `sessionDefaults` | 无 | 新会话默认值：`selection`（provider、model、可选 reasoningEffort）与 `collaboration`。由控制台保存，仅新建的空白根会话应用一次；已有的、复用的、恢复的与已绑定会话均不修改 |
 
 ### 选择 Harness 与模型
 
-新会话的模式仍由 preset 选择器决定。本包的客户端插件在 composer 模型菜单的模型行之前加入引擎行，并在会话标题旁显示「引擎 · 模型 · 推理强度」。该行列出 DeepSeek Harness 以及 Antigravity、Grok Build、Claude Code、Codex 等已注册引擎。选择引擎时，若该引擎列出了当前模型则保持该模型，否则记录该引擎的默认模型。随后 composer 模型列表和 /model 菜单只显示该引擎的提供方分组；DeepSeek Harness 显示不属于任何引擎的分组。每个列出的模型只提供它声明的推理强度。模式保持为会话的 preset。
+新会话的模式仍由 preset 选择器决定。本包的客户端插件在 composer 模型菜单的选项区加入引擎行，并在会话标题旁显示「引擎 · 模型 · 推理强度」。该行列出 DeepSeek Harness 以及 Antigravity、Grok Build、OpenCode、Kimi Code、ZCode、Claude Code、Codex 等已注册引擎。选择引擎时，若该引擎列出了当前模型则保持该模型，否则记录该引擎的默认模型。随后 composer 模型列表和 /model 菜单只显示该引擎的提供方分组；DeepSeek Harness 显示不属于任何引擎的分组。每个列出的模型只提供它声明的推理强度。模式保持为会话的 preset。引擎行标出「已选择」或「未选择」；打开后的引擎面板展示当前引擎、模型与推理档位，并提供「锁定当前选择」。锁定前可继续切换；锁定后引擎列表的每一项保持可见且只读，尾部显示锁图标和「已锁定」。
+
+### 引擎中心
+
+**引擎中心**通过公开的 `plugins.tab` 插槽（`id: engines`、`order: 10`）贡献为 DSH 插件页的标签。它用插槽 owner 的 `openPage` / `closePage` 绘制自己的详情页；插件页负责原生标签栏和详情面包屑，本插件不使用宿主内部 UI 组件。标签列出 DeepSeek Harness、Claude Code、Codex、Pi、Antigravity、Grok Build、OpenCode、Oh My Pi、Kimi Code CLI、MiniMax Code 与 ZCode。所有条目的初始状态都是**未检测**；打开介绍页不会启动 CLI、联网、发送模型请求或消耗额度，也不会在挂载时自动运行诊断。
+
+介绍页展示引擎介绍、核心特点、适用场景、能力、限制与彼此独立的操作区。**浏览**可用。**安装 CLI** 只展开静态的官方命令或说明，不会执行安装，也不会调用宿主插件安装来冒充 CLI 安装。**检测环境**通过注入的 `actions.request('check')` 复用现有 Harness `check` 诊断，且只在显式点击后调用并传入 `AbortSignal`；结果按诊断名称匹配引擎，显示返回的 `installed`、`auth`、`network`、`models` 四项、检测时间，并处理加载、取消、错误和缺少返回行的情况。它只检查 CLI 安装、登录、网络可达性与模型配置，不发送 prompt，不改变设置或绑定，也不把“已配置模型”写成实测成功。**配置引擎**会先关闭插件详情页，再通过注入的公开 `layout.selectPanel('harness-engines')` 导航打开现有 Harness 引擎/模型控制台；配置由该控制台负责，本标签页不写 profile、不触发检测、不发模型请求。**实测模型**仅在已注册引擎可用：必须从宿主公开会话列表显式选择会话（未选时按钮禁用并解释），可另选目标引擎/模型（默认当前引擎），点击后只发送固定短句。页面调用注入的 `actions.request('probe-receipt', { sessionId, provider, model }, signal)`；旧 `probe` 操作仍返回字符串，供原控制台使用。回执分别报告 `accepted`（会话/CLI 已接受探针输入）、`completed`（收到完成的非空回复）与 `upstreamConfirmed`（没有独立上游证据时保持 false）；成功回执会写明“请求成功，模型身份未独立验证”，不把前两阶段当成上游确认。打开页面或选择会话不会自动实测；进行中不能重复提交，可取消，超时/错误/取消会保留上一次完成回执。探针不写配置或绑定，也不发送固定模型探针之外的请求；仅介绍引擎的实测模型按钮保持禁用并说明尚未接入。DeepSeek Harness 与十个已注册外部引擎（Claude Code、Codex、Pi、Antigravity、Grok Build、OpenCode、Oh My Pi、Kimi Code、MiniMax Code、ZCode）对应当前 bundle 已有的运行行；没有 catalog-only 条目。宿主没有注入面板导航回调时，配置引擎也保持禁用并单独说明原因。
+
+环境检测只复用现有宿主 `check` 诊断；模型实测使用独立的 `probe-receipt` 操作、固定探针短句、显式会话选择和显式点击，两者都不写设置或绑定。配置导航使用宿主公开 layout 面板 API，本标签页不写 profile。bundle 的 Kimi Code 行按本地配置预列 3 个模型并用根级 `-m` 预选，但 ACP `session/new` 需要先通过 `kimi login` 或 `kimi acp --login` 登录；当前不映射 `configOptions` 或 efforts。bundle 的 Oh My Pi 行（OMP 19.7.1）使用 `command: omp`、`args: [--mode, acp, --approval-mode, always-ask]`、`configOptions` `model`/`thinking`、`resume: [load]`；42 个模型默认 `cc-switch-aicode-with/gpt-6.2-sol`，thinking 为 `off/auto/low/medium/high/xhigh/max`，默认 `high`。always-ask 下写工具发出 ACP `session/request_permission`，由 DSH 权限预设应答；探针中取消请求后返回 `end_turn` 且文件未写入，纯读 `read-probe.txt` 不发权限请求，读工具直接允许。现有本地凭据经 `authMethods` id `agent` 自动使用，默认模型真实 ACP prompt 返回 `end_turn`；其他模型/thinking 组合与 `resume: [load]` 尚未验证。bundle 的 MiniMax Code 行（0.8.9）用 `node` 启动 `@minimax-ai/code` 的 `cli.js acp` 入口（不是 `mcode.cmd`）；`configOptions` `model`/`thinkingEffort` 列出 5 个模型，默认 `minimax/MiniMax-M3.1-Flash`，thinkingEffort 为 `default/low/medium/high/xhigh/max`，默认 `default`。握手不广告 `authMethods`，默认模型真实 prompt 返回 `end_turn`；`resume: [load]`、其他模型/thinking 组合与工具权限审批尚未验证。MiniMax 的 `permissionMode`（`default/auto/bypassPermissions`）是它自己的 configOption，不由 DSH 权限预设控制：当前本机 config 设为 `default`（Ask），但工作区内写入仍自动完成、未发权限请求，需要上游开放控制或改用其它限制；广告的 `contextWindow` 选项未映射，因此不声明模型窗口。两行都未映射 `mode`。bundle 的 ZCode 行用 Node 运行独立的第三方 Apache-2.0 `acp-extension-zcode` 0.91.0 适配器，驱动从 ZCode 4.0.0 桌面安装包抽出的独立 `zcode-cli`（`zcode.cjs` 0.18.0），无需安装或运行桌面程序/TUI；它映射 `model` 与 `thought` 配置项（GLM-5.3，effort low/high/max），登录用 `zcode login`。它不是 ZCode 官方 ACP，登录后的 prompt 与权限行为尚未验证。
 
 ### 新会话默认配置
 
-侧栏「引擎」→「引擎与模型」顶部的「新会话默认配置」将默认引擎、模型、推理档位和协作模式保存到 `harness.config.sessionDefaults`。普通根会话在创建、复用或恢复为空白会话时应用一次这些默认值：先设置协作模式，再写入模型选择并立即追加绑定。因此配置了默认模型的会话从创建起就按该路由锁定；保存默认配置时也会同步当前存活的空白会话。未配置默认模型时仍在首轮模型步骤绑定。带历史的会话、fork 与子代理不套用默认值；模型不可用时跳过默认模型并记录警告。
+侧栏「引擎」→「引擎与模型」顶部的「新会话默认配置」将默认引擎、模型、推理档位和协作模式保存到 `harness.config.sessionDefaults`。只有新建的空白根会话会应用一次这些默认值：先校验默认模型可用，再设置协作模式并把模型选择记录为会话的初始选择。若默认模型不可用，则两种默认都不应用并记录警告。保存默认配置只影响之后新建的会话，不会同步现有存活或已持久化的空白会话，已有、复用、恢复与已绑定会话均保持不变。默认值不会绑定会话：绑定仍发生在首轮模型步骤或显式点击「锁定当前选择」时，因此带默认值的空白会话仍可修改，完整的作用域内模型目录保持可选。带历史的会话、fork 与子代理不套用默认值。
 
-输入框下方 dock 状态栏提供轻量「协作模式」控件，并调用 `remote.agentTeams.setEnabled` 切换当前会话的智能体团队协作。未开启且未锁定时只显示图标按钮；开启后显示「已开启」；锁定时变成带小锁的只读徽章（不再使用低对比度禁用样式），未开启且锁定时隐藏。保存失败时单行显示错误（超长以省略号截断），完整错误在 `role="alert"` 文本和 `title` 中。它不占用输入框工具行，避免把原生模型 seat 挤成纯图标。
+输入框下方 dock 只保留一个无文字的「协作模式」图标按钮，调用 `remote.agentTeams.setEnabled` 直接切换当前会话的智能体团队协作。它不占用输入框工具行；开启时以主题强调色标示。模型菜单中宿主原生的「智能体团队协作」入口由本插件隐藏。协作投影尚未到达时保留同高占位，协作投影短暂缺失时保留最近有效状态；`modelSelectionLock` 投影尚未加载时，dock 按钮与引擎行/面板一律等待禁用，绝不显示为未锁定。会话锁定后按钮禁用。保存失败时单行显示错误（超长以省略号截断），完整错误在 `role="alert"` 文本和 `title` 中，下一次点击会重试。底部不再显示引擎/模型/档位摘要、已锁定、新建会话或进程状态文字。
+
+外部引擎绑定的会话仍会读取进程状态用于上下文读数与活动列表；该状态不再写入输入框下方的 dock。读取失败期间上下文占用读数沿用最近有效值，成功读到无进程时回退到宿主读数。
 
 ### 绑定与锁定
 
-每个会话的第一个模型步骤追加一条 `plugin:harness/bound` 记录，包含引擎、preset、提供方、模型和显式推理强度。preset 注册表本身已在首轮之后拒绝更换 preset。本服务增加模型锁定：
+每个会话的第一个模型步骤，或用户通过引擎面板的「锁定当前选择」显式确认，都会追加同一条 `plugin:harness/bound` 记录，包含引擎、preset、提供方、模型和显式推理强度；宿主提供可读的 Agent Teams 状态时，还会记录可选的 `collaboration` 快照。快照出现前写入的旧记录仍有效；它们保留旧守卫行为，但无法校验后续协作漂移。显式锁定通过 `/harness-settings` 的 `lock` 操作提交，要求请求路由与 `agent.model.current()` 一致且可用；重复锁定同一路由保持幂等。preset 注册表本身已在首轮之后拒绝更换 preset。本服务增加模型锁定：
 
 - provider、model 或推理强度与绑定不同的模型步骤会在 `step/start` 之前以 `HARNESS_MODEL_LOCKED` 失败；Agent 循环把已领取的输入退回 inbox，因此消息保留下来，可在绑定的模型下重试。
 - Host 直接调用 `agent.model.select` 时由插件守卫拒绝不同的选择并抛出 `HARNESS_MODEL_LOCKED`；旧版 Host 的 `api-session/model-selecting` 事件也保留拒绝逻辑。原生 Web 模型菜单仍可打开，但不会记录不同的路由。
-- 绑定后协作模式也锁定：`agentTeams.setEnabled` 的修改会以 `HARNESS_CONFIG_LOCKED` 拒绝，不追加新的 `team/mode`。
-- `modelSelectionLock` 投影携带已绑定的选择；本插件的引擎行、引擎面板与协作按钮读取该投影并禁用修改。DSH 0.3.0-rc.3 的原生 Web 菜单不读取该投影，因此不要通过改写 `app.asar` 禁用原生菜单：宿主升级会覆盖补丁，且不同版本通常不兼容。
+- 绑定后协作模式也锁定：`agentTeams.setEnabled` 对与 `collaboration` 快照不同（旧记录则与当前实际状态不同）的目标以 `HARNESS_CONFIG_LOCKED` 拒绝，不追加新的 `team/mode`。绑定后每个被接纳的 pre-step 都会比较实际协作状态与快照；发现漂移时在任何模型请求运行前以 `HARNESS_CONFIG_LOCKED` 失败，读不到状态也 fail-closed。这能捕获绕过受守卫服务的直接 `team/mode` 写入。
+- `modelSelectionLock` 投影携带已绑定的选择；本插件的引擎行、引擎面板与协作按钮读取该投影并禁用修改。该投影为 undefined 时这些控件显示等待状态且不允许操作；只有明确加载出的 `null` 选择才表示未锁定。模型菜单与 /model 在锁定时仍显示完整的作用域内目录，把绑定路由标为当前选择，同时拒绝切换。DSH 0.3.0-rc.3 的原生 Web 菜单不读取该投影，因此不要通过改写 `app.asar` 禁用原生菜单：宿主升级会覆盖补丁，且不同版本通常不兼容。要把宿主原生选择器也完全锁定，需要宿主公开 per-session model-lock provider。
 
 未配置新会话默认模型时，请在首轮之前于输入框旁的模型菜单选择本会话的模型。侧栏「引擎」打开独立的全局控制台，可查看全部会话的活跃任务、引擎健康与最近调用，并保存全局引擎默认模型、空闲释放时间和外部模型设置到当前 profile；它不会改动任何当前会话。「诊断与运维」必须先显式选择目标会话。恢复会话时会从日志中还原绑定，编辑默认值不会改变已有绑定。控制台显示本机 CC Switch 供应商，可打开桌面应用切换。
 
-对话输入框右下角会在数据可用时显示上下文用量和上限，悬停数字可查看剩余量，宿主提供明细时可点击占用环展开。
+CC Switch 供应商条目除向后兼容的 `engine`、`name`、`current` 外，还携带稳定的 `id` 与 `appType`。当前项按映射应用分别判定：`codex`、`claude`、`agy`、`grokbuild` 分别对应引擎 id `codex`、`claude-code`、`antigravity`、`grok-build`；另有 `opencode`、`omp`、`kimi`、`mcode` 映射。只有 `opencode` 有设置指针（`settings.currentProviderOpencode`）；`omp`、`kimi`、`mcode` 没有设置指针，只能依靠唯一的 `is_current = 1` 行。带指针的映射中有效 provider id 优先，否则只在 `is_current = 1` 唯一时成为当前。设置指向不存在的 id、存在多个 `is_current` 行或选择为空时，不会标记任何当前项，也不会猜测第一行。这些 CC Switch 映射本身不新增假模型；OpenCode、Oh My Pi 与 MiniMax Code 的运行行分别由 bundle 的 `harness-engine-opencode`、`harness-engine-oh-my-pi` 与 `harness-engine-minimax-code` 提供。`settings_config`、`meta` 与凭据不会跨出边界；`switchEnvironment` 仍只支持 Codex 与 Claude，并按唯一供应商名称匹配。
+
+对话输入框右下角会在数据可用时显示上下文用量和上限，悬停数字可查看剩余量，宿主提供明细时可点击占用环展开。外部引擎进程状态读取失败期间沿用最近有效占用，避免读数突然消失。
 
 会话顶栏的「子代理」显示活跃数和列表总数，点开可查看名称和状态。启动中、运行中和等待中的代理计入活跃数。列表包含宿主已加载的本会话子代理，以及 Codex 或 Claude Code 当前进程上报的活跃代理和最近 8 个已结束的代理。进程释放后会清除该进程的记录。
 
@@ -77,7 +89,8 @@ kind: "package-reference"
 - 上下文占用取最近一次模型请求的输入侧（未缓存输入 + 缓存读取 + 缓存写入），不含尚未进入下一次请求的输出；单轮累计计费另计。若引擎只给出多调用轮次的累计值，该值只记入计费，不冒充最近一次占用，由宿主按会话估算补位。容量优先取引擎上报的有效窗口，否则取路由配置。
 - 引擎路由从不重试失败的请求，因为重试会重新发送引擎可能已经执行过的输入。
 - 辅助请求（如会话标题、压缩、时间线或插件的 `pro-prompt`）与没有存活会话的一次性模型调用不启动引擎对话。显式 `auxiliaryRoute` 优先；否则依次使用 `enginePreferences` 中 `deepseek-harness` 的已保存原生 `preferred` 模型、`nativeDefault`、宿主 `agentDefaultModel` 当前默认模型、目录中第一个不属于外部引擎的原生模型，并核对候选的提供方与模型仍在目录中。请求保留系统提示、消息、采样参数、工具、取消信号、`sessionId` 与 `purpose`，只移除外部引擎的 `reasoningEffort`。没有任何可用原生路由时以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。显式辅助路由不得指向自己或经其他引擎成环。
-- 权限请求使用为会话当前权限预设配置的模式：`allow`、`reject` 或 `ask`；`ask` 通过 `ctx.approval` 询问用户，没有组合应答方时拒绝。
+- 已绑定会话的外部引擎轮次开始前，路由读取 Host 可选的只读回答模式服务（`ctx.get('answerMode').effectiveMode(agent)`）。服务报告 `chat` 或 `plan`，或状态缺失/不可读时，该步骤以 `HARNESS_ANSWER_MODE_RESTRICTED` 失败关闭：不启动新进程、不运行已缓存对话，并丢弃该会话已有的对话，后续轮次无法复用旧权限。没有该服务时保持原行为；`agent` 与 `debug` 保持现有权限预设与引擎行为。
+- 权限请求先检查回答模式服务：受限或状态不可读时，所有外部权限请求直接拒绝，不查询权限预设也不询问 `ctx.approval`。这同样覆盖引擎轮次已在运行时切换回答模式的情况。否则使用为会话当前权限预设配置的模式：`allow`、`reject` 或 `ask`；`ask` 通过 `ctx.approval` 询问用户，没有组合应答方时拒绝。
 
 ### 引擎会话里的插件工具
 
@@ -87,7 +100,7 @@ kind: "package-reference"
 
 ### 失败与恢复
 
-每个失败都携带 [`src/error.ts`](src/error.ts) 中 `HARNESS_ERROR_CODES` 的一个代码，该文件逐条说明各个条件。启动与登录失败以 `HARNESS_ENGINE_START_FAILED` 或 `HARNESS_ENGINE_AUTH_REQUIRED` 结束该轮；无法恢复已记录对话的引擎以 `HARNESS_ENGINE_SESSION_LOST` 结束该轮，而不会悄悄开启新对话。
+每个失败都携带 [`src/error.ts`](src/error.ts) 中 `HARNESS_ERROR_CODES` 的一个代码，该文件逐条说明各个条件。启动与登录失败以 `HARNESS_ENGINE_START_FAILED` 或 `HARNESS_ENGINE_AUTH_REQUIRED` 结束该轮；无法恢复已记录对话的引擎以 `HARNESS_ENGINE_SESSION_LOST` 结束该轮，而不会悄悄开启新对话；回答模式为 Chat/Plan 或状态不可读时，外部引擎以 `HARNESS_ANSWER_MODE_RESTRICTED` 拒绝新一轮且不启动或复用旧对话。
 
 -----
 
@@ -102,7 +115,8 @@ kind: "package-reference"
 | 文件 | 职责 |
 |---|---|
 | [`src/index.ts`](src/index.ts) | `HarnessService`：引擎注册表、绑定守卫、模型选择拒绝、引擎名册 |
-| [`src/client/index.ts`](src/client/index.ts) | 客户端插件：引擎行、全局引擎控制台和会话标题 |
+| [`src/client/index.ts`](src/client/index.ts) | 客户端插件：引擎行与面板、外部协作按钮、全局引擎控制台和会话标题 |
+| [`src/client/processes.ts`](src/client/processes.ts) | 外部进程观测：保留最近有效快照、有限退避重试并驱动上下文读数与活动列表 |
 | [`src/engine.ts`](src/engine.ts) | 引擎路由适配器、按会话的对话池、轮次输入、chunk 组装、权限桥接 |
 | [`src/records.ts`](src/records.ts) | 插件记录以及 `modelSelectionLock` 与 `harnessEngineSessions` 投影 |
 | [`src/error.ts`](src/error.ts) | 失败代码 |
@@ -124,7 +138,7 @@ kind: "package-reference"
 <a id="further-exploration"></a>
 ## 进一步探索
 
-- [ACP 引擎](../harness-engine-acp/README.zh.md)——基于 ACP 的 Antigravity 与 Grok Build 对话。
+- [ACP 引擎](../harness-engine-acp/README.zh.md)——基于 ACP 的 Antigravity、Grok Build、OpenCode、Kimi Code 与 ZCode 对话。
 - [Claude Code 引擎](../harness-engine-claude/README.zh.md)——持久的 `claude -p` stream-json 对话。
 - [Codex 引擎](../harness-engine-codex/README.zh.md)——持久的 `codex app-server` 线程。
 - [Harness bundle](../harness-bundle/README.zh.md)——包含引擎与 preset 的 profile 层。
@@ -156,7 +170,7 @@ kind: "package-reference"
 
 #### 模型看到的内容
 
-引擎模型按顺序原样收到会话新用户消息的文本，以及文件句柄和受支持的图片。打开对话时，Harness 还会发送会话渲染后的系统提示——原生循环组装的各段内容，外加一段说明：宿主提供端点时写明已挂载的插件工具，否则写明本引擎无法访问的工具——使引擎遵循会话模式。接受系统提示的引擎将其追加在自身提示之后；不接受系统提示的引擎在首轮之前收到这段文本。工具 schema 与运行时上下文仍由引擎对话自己持有；已挂载的工具改由端点提供。
+引擎模型按顺序原样收到会话新用户消息的文本，以及文件句柄和受支持的图片。打开对话时，Harness 还会发送会话渲染后的系统提示——原生循环组装的各段内容，外加一段说明：宿主提供端点时写明已挂载的插件工具，否则写明本引擎无法访问的工具。接受系统提示的引擎将其追加在自身提示之后；不接受系统提示的引擎在首轮之前收到这段文本。Chat/Plan 不会打开外部引擎对话，因此这些模式不靠软提示约束外部引擎；只有 Agent/Debug（或没有提供回答模式服务的旧组合）会走该提示路径。工具 schema 与运行时上下文仍由引擎对话自己持有；已挂载的工具改由端点提供。
 
 #### Token 影响
 
@@ -177,6 +191,7 @@ kind: "package-reference"
 - **外部工具卡片不还原完整参数** —— 引擎自有的工具调用以原生卡片显示状态和标题（`harness_external`），`dsh.*` 桥接工具保留自己的结构化卡片；各引擎未上报的参数与输出不会补写。工具卡锚定在记录时的事件位置，与原生 step 内逐个工具调用完全相同的交错排版需宿主提供分段投影。
 - **Harness 压缩不作用于引擎会话** —— 引擎自己管理上下文；引擎 preset 不挂载压缩。
 - **在空白引擎会话中选择的模型会成为全局默认** —— `session.selectModel` 会保存它；对齐会把之后新建的会话切换到匹配的 Harness 或 `nativeDefault`。
+- **宿主最外层模型选择器不感知本锁定** —— 它的 `conversation.input.model` owner `locked` 只来自宿主会话存活/移除状态，`/model` 也没有锁输入；插件插槽无法禁用宿主模型/档位行。选择请求虽会被服务端拒绝，但要让 UI 也完全禁用，需要宿主提供由 composer 选择器与 `/model` 共同消费的公开 per-session model-lock provider/observable。
 - **对话属于单个进程** —— 对话池属于一个 Host 进程；跨重启时由引擎自己的存储保存对话。
 
 <a id="dev-note"></a>

@@ -144,10 +144,15 @@ async function untilAborted(signal, run) {
 		signal.removeEventListener("abort", stop);
 	}
 }
-/** 只发送固定短句，不附带用户会话或工具。 */
-async function probeModel(ctx, agent, route, signal, external) {
+/**
+* 只发送固定短句，不附带用户会话或工具。
+* accepted 来自会话/CLI 的交付或首个模型事件；completed 仅表示收到完成的非空回复；
+* upstreamConfirmed 永远为 false，没有独立上游证据时不能由前两阶段推出。
+*/
+async function probeModelReceipt(ctx, agent, route, signal, external) {
 	const bounded = AbortSignal.any([signal, AbortSignal.timeout(45e3)]);
 	const started = Date.now();
+	let accepted = false;
 	let answered = false;
 	let errorCode;
 	try {
@@ -169,12 +174,16 @@ async function probeModel(ctx, agent, route, signal, external) {
 						content: [sample],
 						images: [],
 						signal: bounded,
-						delivered: () => {},
+						delivered: () => {
+							accepted = true;
+						},
 						decide: async () => "deny",
 						emit: (event) => {
+							accepted = true;
 							if (event.kind === "text" && event.text.trim()) answered = true;
 						}
 					}));
+					if (outcome.kind === "completed" || outcome.kind === "max-tokens") accepted = true;
 					if (outcome.kind === "failed") errorCode = outcome.code;
 					if (outcome.kind !== "completed") answered = false;
 				} finally {
@@ -200,6 +209,7 @@ async function probeModel(ctx, agent, route, signal, external) {
 				maxTokens: 64,
 				signal: bounded
 			})) {
+				accepted = true;
 				if (chunk.type === "text-delta" && chunk.text.trim()) answered = true;
 				if (chunk.type === "block-end" && chunk.block.type === "text" && chunk.block.text.trim()) answered = true;
 				if (chunk.type === "finish") {
@@ -218,11 +228,17 @@ async function probeModel(ctx, agent, route, signal, external) {
 		if (error instanceof Error) errorCode = String(Reflect.get(error, "code") ?? "");
 	}
 	signal.throwIfAborted();
-	if (bounded.aborted) return "等待超过 45 秒，请检查网络或引擎启动状态。";
-	if (answered) return "模型已回复，用时 " + (Date.now() - started) + " ms。";
-	if (/AUTH|CREDENTIAL|401|403/iu.test(errorCode ?? "")) return "认证失败，请重新登录或检查供应商配置。";
-	if (/START_FAILED|ENOENT/iu.test(errorCode ?? "")) return "启动失败，请检查程序路径、版本和模型 ID。";
-	return "模型未正常回复，请检查登录状态、模型权限、额度和网络。";
+	const receipt = (completed, message) => ({
+		accepted: accepted || completed,
+		completed,
+		upstreamConfirmed: false,
+		message
+	});
+	if (bounded.aborted) return receipt(false, "等待超过 45 秒，请检查网络或引擎启动状态。");
+	if (answered) return receipt(true, "模型已回复，用时 " + (Date.now() - started) + " ms。");
+	if (/AUTH|CREDENTIAL|401|403/iu.test(errorCode ?? "")) return receipt(false, "认证失败，请重新登录或检查供应商配置。");
+	if (/START_FAILED|ENOENT/iu.test(errorCode ?? "")) return receipt(false, "启动失败，请检查程序路径、版本和模型 ID。");
+	return receipt(false, "模型未正常回复，请检查登录状态、模型权限、额度和网络。");
 }
 //#endregion
 //#region lib/types/switch.js
@@ -231,8 +247,17 @@ const applications = new Map([
 	["codex", ["codex", "currentProviderCodex"]],
 	["claude", ["claude-code", "currentProviderClaude"]],
 	["agy", ["antigravity", "currentProviderAgy"]],
-	["grokbuild", ["grok-build", "currentProviderGrokbuild"]]
+	["grokbuild", ["grok-build", "currentProviderGrokbuild"]],
+	["opencode", ["opencode", "currentProviderOpencode"]],
+	["omp", ["omp", void 0]],
+	["kimi", ["kimi", void 0]],
+	["mcode", ["mcode", void 0]]
 ]);
+function settingsProviderId(settings, field) {
+	if (field === void 0 || settings === null || typeof settings !== "object") return void 0;
+	const value = Reflect.get(settings, field);
+	return typeof value === "string" && value.trim().length > 0 ? value : void 0;
+}
 async function readSwitch(directory = join(homedir(), ".cc-switch")) {
 	const file = join(directory, "cc-switch.db");
 	if (!existsSync(file)) return [];
@@ -244,16 +269,29 @@ async function readSwitch(directory = join(homedir(), ".cc-switch")) {
 		const { DatabaseSync } = await import("node:sqlite");
 		const db = new DatabaseSync(file, { readOnly: true });
 		try {
-			const rows = db.prepare("SELECT app_type, id, name, is_current FROM providers ORDER BY name").all();
+			const rows = db.prepare("SELECT app_type, id, name, is_current FROM providers ORDER BY name, id").all();
 			const result = [];
 			for (const [app, [engine, field]] of applications) {
-				const candidates = rows.filter((row) => row.app_type === app && typeof row.name === "string");
-				const selected = settings && typeof settings === "object" ? Reflect.get(settings, field) : void 0;
-				const active = candidates.find((row) => row.id === selected) ?? candidates.find((row) => row.is_current === 1);
+				const appType = app;
+				const candidates = rows.flatMap((row) => row.app_type === app && typeof row.id === "string" && row.id.length > 0 && typeof row.name === "string" ? [{
+					id: row.id,
+					name: row.name,
+					is_current: row.is_current
+				}] : []);
+				const selected = settingsProviderId(settings, field);
+				let activeId;
+				if (selected !== void 0) {
+					if (candidates.some((row) => row.id === selected)) activeId = selected;
+				} else {
+					const marked = candidates.filter((row) => row.is_current === 1);
+					if (marked.length === 1) activeId = marked[0].id;
+				}
 				for (const row of candidates) result.push({
+					id: row.id,
+					appType,
 					engine,
-					name: String(row.name),
-					current: row === active
+					name: row.name,
+					current: row.id === activeId
 				});
 			}
 			return result;
@@ -886,6 +924,53 @@ const NO_RETRY = resolveRetryPolicy({
 	mode: "normal",
 	maxRetries: 0
 }, "harness engine route retryPolicy");
+/** Read-only Cordis service published by session-control for Host consumers. */
+const ANSWER_MODE_SERVICE = "answerMode";
+/** Resolve the Session's effective answer mode without writing anything. */
+function answerModePolicy(ctx, agent) {
+	let service;
+	try {
+		service = ctx.get(ANSWER_MODE_SERVICE);
+	} catch {
+		return {
+			restricted: true,
+			mode: null
+		};
+	}
+	if (service === void 0 || service === null) return {
+		restricted: false,
+		mode: "agent"
+	};
+	const read = typeof service === "object" || typeof service === "function" ? Reflect.get(service, "effectiveMode") : void 0;
+	if (typeof read !== "function") return {
+		restricted: true,
+		mode: null
+	};
+	let mode;
+	try {
+		mode = read.call(service, agent);
+	} catch {
+		return {
+			restricted: true,
+			mode: null
+		};
+	}
+	if (mode === "chat" || mode === "plan") return {
+		restricted: true,
+		mode
+	};
+	if (mode === "agent" || mode === "debug") return {
+		restricted: false,
+		mode
+	};
+	return {
+		restricted: true,
+		mode: null
+	};
+}
+function restrictedMessage(displayName, mode) {
+	return mode === null ? `当前回答模式状态不可用，外部引擎 ${displayName} 已暂停；请重新选择回答模式后再继续。` : `当前回答模式为 ${mode}，外部引擎 ${displayName} 在只读限制下不可用；请切换到 Agent 或 Debug 后再继续。`;
+}
 /**
 * Trailing note of the rendered Session prompt: an engine runs its own toolset, so the note names
 * either the mounted plugin tools or the ones this engine cannot reach.
@@ -1114,6 +1199,9 @@ var EngineRoute = class {
 		this.auxiliaryFallback = auxiliaryFallback;
 		this.adapter = new EngineRouteAdapter(this);
 	}
+	answerMode(agent) {
+		return answerModePolicy(this.ctx, agent);
+	}
 	/** Observe only the live engine for this Session. This never opens or wakes a conversation. */
 	processStatus(sessionId) {
 		const entry = this.entries.get(brandString(sessionId));
@@ -1152,6 +1240,8 @@ var EngineRoute = class {
 			return;
 		}
 		if (!entry || entry.agent !== agent) throw new Error("no-process");
+		const policy = this.answerMode(agent);
+		if (policy.restricted) throw new HarnessEngineError(restrictedMessage(this.engine.displayName, policy.mode), "HARNESS_ANSWER_MODE_RESTRICTED");
 		const api = entry.conversation;
 		if (action === "steer" && api.steer && this.active.has(agent) && value.trim()) return api.steer(value);
 		if (action === "compact" && api.compact && !this.active.has(agent)) {
@@ -1218,6 +1308,16 @@ var EngineRoute = class {
 	}
 	async runTurn(agent, options, queue, signal) {
 		const name = this.engine.displayName;
+		const policy = this.answerMode(agent);
+		if (policy.restricted) {
+			const entry = this.entries.get(agent.id);
+			if (entry !== void 0 && entry.agent === agent) try {
+				await this.drop(entry);
+			} catch (error) {
+				this.ctx.logger.warn(`harness ${this.engine.id}: restricted-mode release failed: %o`, error);
+			}
+			throw stepFailure("HARNESS_ANSWER_MODE_RESTRICTED", restrictedMessage(name, policy.mode));
+		}
 		const binding = this.records.bindingOf(agent.session);
 		if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider || binding.model !== options.model || binding.reasoningEffort !== void 0 && binding.reasoningEffort !== options.reasoningEffort)) throw stepFailure("HARNESS_MODEL_LOCKED", `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
 		const recorded = this.records.conversationOf(agent.session, this.engine.id);
@@ -1641,6 +1741,7 @@ var EngineRoute = class {
 		return Object.fromEntries(answers.map((a) => [a.id, a.custom ? [...a.selected, a.custom] : a.selected]));
 	}
 	async decide(agent, request, signal) {
+		if (this.answerMode(agent).restricted) return "deny";
 		const preset = this.ctx.get("permissionPresets")?.current(agent.session);
 		const mode = (preset === void 0 ? void 0 : this.engine.permission.presets[preset]) ?? this.engine.permission.fallback;
 		if (mode === "allow") return "allow";
@@ -1993,7 +2094,6 @@ function mountEngineSettings(ctx, source) {
 					if (!await source.validateSessionDefaults(parsed.data.sessionDefaults)) return fail("invalid");
 					signal.throwIfAborted();
 					await forms.update(ns, { sessionDefaults: parsed.data.sessionDefaults }, parsed.data.revision);
-					await source.reconcileSessionDefaults(parsed.data.sessionDefaults);
 				} else if (method !== "load") return {
 					ok: true,
 					value: await source.operate(method, payload, signal)
@@ -2011,6 +2111,14 @@ function mountEngineSettings(ctx, source) {
 			} catch (error) {
 				if (signal.aborted) throw error;
 				if (error instanceof z.ZodError) return fail("invalid");
+				if (error instanceof HarnessEngineError) return {
+					ok: false,
+					error: {
+						code: error.code,
+						message: error.message,
+						details: {}
+					}
+				};
 				if (error instanceof Error && [
 					"no-process",
 					"unsupported",
@@ -2042,7 +2150,8 @@ const bindingSchema = z.object({
 	preset: z.string().min(1).exactOptional(),
 	provider: z.string().min(1),
 	model: z.string().min(1),
-	reasoningEffort: z.string().min(1).exactOptional()
+	reasoningEffort: z.string().min(1).exactOptional(),
+	collaboration: z.boolean().exactOptional()
 }).strict();
 const engineSessionRecordSchema = z.object({
 	engine: z.string().min(1),
@@ -2471,6 +2580,14 @@ function sameSelection(binding, selection) {
 function routeText(route) {
 	return route.reasoningEffort === void 0 ? `${route.provider}/${route.model}` : `${route.provider}/${route.model} (${route.reasoningEffort})`;
 }
+/** The lock view published for a recorded binding. */
+function selectionLock(binding) {
+	return { selection: {
+		provider: binding.provider,
+		model: binding.model,
+		...binding.reasoningEffort === void 0 ? {} : { reasoningEffort: binding.reasoningEffort }
+	} };
+}
 /**
 * The `ctx.harness` service: engine registry, Session binding, and the model-route lock. Every Session binds at its
 * first admitted model step; the binding then refuses Session model selections and fails model steps that name
@@ -2543,7 +2660,6 @@ var HarnessService = class extends Service {
 			preferences: () => this.config.enginePreferences.get(),
 			sessionDefaults: () => this.sessionDefaults(),
 			validateSessionDefaults: (value) => this.validateSessionDefaults(value),
-			reconcileSessionDefaults: (value) => this.reconcileSessionDefaults(value),
 			read: () => ({ engines: this.roster().engines.map((choice) => {
 				const source = this.engines.get(choice.id)?.source;
 				return {
@@ -2639,6 +2755,59 @@ var HarnessService = class extends Service {
 	*/
 	bindingOf(session) {
 		return this.bindingHandle.stateOf(session)?.binding ?? null;
+	}
+	/** Read the live teamwork state when the Host exposes a readable team service. */
+	collaborationSnapshot(agent) {
+		const teams = this.owner.get("agentTeams");
+		if (teams === void 0 || typeof teams.isEnabled !== "function") return void 0;
+		try {
+			const enabled = teams.isEnabled(agent);
+			return typeof enabled === "boolean" ? enabled : void 0;
+		} catch {
+			return;
+		}
+	}
+	/** Refuse an admitted step when the live teamwork state drifted from the binding snapshot. */
+	assertCollaborationMatches(agent, binding) {
+		if (binding.collaboration === void 0) return;
+		if (this.collaborationSnapshot(agent) !== binding.collaboration) throw stepFailure("HARNESS_CONFIG_LOCKED", `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，协作模式与绑定时不一致，无法继续。请新建会话。`);
+	}
+	/**
+	* Explicitly lock an unbound Session to its currently selected route before the first model step.
+	* The durable binding is the same record the first step writes, so the step guard, the `model.select`
+	* wrapper and the Agent teamwork guard keep applying without another lock path.
+	* @param agent - live Agent whose Session should be bound.
+	* @param requested - route shown by the caller; when given it must match the Agent's current selection.
+	* @returns the recorded binding in the client `modelSelectionLock` shape.
+	*/
+	async lockSelection(agent, requested) {
+		const current = agent.model.current();
+		if (!current) throw new Error("invalid");
+		const desired = requested === void 0 ? {
+			provider: String(current.provider),
+			model: String(current.model),
+			...current.reasoningEffort === void 0 ? {} : { reasoningEffort: String(current.reasoningEffort) }
+		} : {
+			provider: requested.provider,
+			model: requested.model,
+			...requested.reasoningEffort === void 0 ? {} : { reasoningEffort: requested.reasoningEffort }
+		};
+		if (!sameSelection(current, desired)) throw new Error("invalid");
+		const existing = this.bindingOf(agent.session);
+		if (existing !== null) {
+			if (!sameSelection(existing, desired)) throw new HarnessEngineError(this.refusal(agent, desired)?.reason ?? "当前会话已锁定。请带历史新建会话来切换。", "HARNESS_MODEL_LOCKED");
+			return selectionLock(existing);
+		}
+		if (!await this.selectionAvailable(desired)) throw new Error("invalid");
+		const settled = this.bindingOf(agent.session);
+		if (settled !== null) {
+			if (!sameSelection(settled, desired)) throw new HarnessEngineError(this.refusal(agent, desired)?.reason ?? "当前会话已锁定。请带历史新建会话来切换。", "HARNESS_MODEL_LOCKED");
+			return selectionLock(settled);
+		}
+		const latest = agent.model.current();
+		if (!latest || !sameSelection(latest, desired)) throw new Error("invalid");
+		this.bind(agent, desired);
+		return selectionLock(desired);
 	}
 	/**
 	* Register one external engine for the calling plugin's lifetime: its provider routes join `ctx.llm`, and its
@@ -2787,7 +2956,12 @@ var HarnessService = class extends Service {
 		const data = z.object({
 			sessionId: z.string().min(1).max(512).optional(),
 			id: z.string().min(1).max(256).optional(),
-			value: z.string().trim().max(16e3).optional()
+			value: z.string().trim().max(16e3).optional(),
+			selection: z.object({
+				provider: z.string().min(1).max(512),
+				model: z.string().min(1).max(512),
+				reasoningEffort: z.string().min(1).max(256).optional()
+			}).optional()
 		}).parse(typeof payload === "string" ? { sessionId: payload } : payload);
 		if (method === "overview") {
 			const tasks = ctx.agents.list().flatMap((agent) => {
@@ -2816,7 +2990,8 @@ var HarnessService = class extends Service {
 		if (!data.sessionId) throw new Error("invalid");
 		const agent = ctx.agents.get(brandString(data.sessionId));
 		if (!agent) throw new Error("no-process");
-		if (method === "probe") {
+		if (method === "lock") return await this.lockSelection(agent, data.selection);
+		if (method === "probe" || method === "probe-receipt") {
 			const label = z.string().trim().min(1).max(256);
 			const target = z.object({
 				provider: label,
@@ -2825,10 +3000,11 @@ var HarnessService = class extends Service {
 			if (!(await ctx.llm.listModels(target.provider)).some((row) => row.id === target.model)) throw new Error("invalid");
 			const engine = this.engineForProvider(target.provider);
 			const route = engine && this.engines.get(engine.id)?.route;
-			return probeModel(ctx, agent, target, signal, route && engine ? {
+			const receipt = await probeModelReceipt(ctx, agent, target, signal, route && engine ? {
 				engine,
 				env: await route.environment(route.route(target.provider))
 			} : void 0);
+			return method === "probe" ? receipt.message : receipt;
 		}
 		if (method === "collaborate") return collaborate(ctx, agent, payload, signal, this.metrics);
 		const binding = this.bindingOf(agent.session);
@@ -2961,6 +3137,7 @@ var HarnessService = class extends Service {
 		if (decision.messages.length === 0 && (payload.step === 1 || payload.messages.length > 0)) return decision;
 		const { agent, modelSelection } = payload;
 		const binding = this.bindingOf(agent.session);
+		if (binding !== null) this.assertCollaborationMatches(agent, binding);
 		if (binding === null) {
 			this.bind(agent, modelSelection);
 			const current = agent.model.current();
@@ -2972,12 +3149,15 @@ var HarnessService = class extends Service {
 	}
 	bind(agent, selection) {
 		const preset = this.owner.get("agentPresets")?.presetForSession(agent.session) ?? null;
+		const modelEngine = this.engineForProvider(selection.provider);
+		const collaboration = this.collaborationSnapshot(agent);
 		const binding = {
-			engine: this.engineForProvider(selection.provider)?.id ?? NATIVE_ENGINE_ID,
+			engine: modelEngine?.id ?? NATIVE_ENGINE_ID,
 			...preset === null ? {} : { preset },
 			provider: selection.provider,
 			model: selection.model,
-			...selection.reasoningEffort === void 0 ? {} : { reasoningEffort: selection.reasoningEffort }
+			...selection.reasoningEffort === void 0 ? {} : { reasoningEffort: selection.reasoningEffort },
+			...collaboration === void 0 ? {} : { collaboration }
 		};
 		appendHostRecord(agent.session, BOUND_RECORD, binding);
 	}
@@ -3008,44 +3188,31 @@ var HarnessService = class extends Service {
 		const boundary = this.owner.agents.turnBoundaryOf(agent.session);
 		return boundary.openTurnStartSeq === null && boundary.lastTurn === 0;
 	}
-	/** Re-apply defaults to live blank Sessions after the console saves them, including reused blanks. */
-	async reconcileSessionDefaults(defaults) {
-		if (defaults.selection === void 0 && defaults.collaboration === void 0) return;
-		for (const agent of this.owner.agents.list()) {
-			if (this.bindingOf(agent.session) !== null || !this.isBlankRoot(agent)) continue;
-			try {
-				await this.applyDefaults(agent, defaults);
-			} catch (error) {
-				this.owner.logger.warn("harness: applying new-session defaults to %s failed: %o", agent.id, error);
-			}
-		}
-	}
-	/** Apply configured defaults to a fresh or resumed blank ordinary Session and bind it before its first turn. */
+	/** Apply configured defaults once to a newly created blank ordinary Session. */
 	async applySessionDefaults(agent, source, signal) {
 		const defaults = this.sessionDefaults();
-		if (defaults === void 0 || source !== "startup" && source !== "resume") return;
+		if (defaults === void 0 || source !== "startup") return;
 		if (this.bindingOf(agent.session) !== null || !this.isBlankRoot(agent)) return;
 		await this.applyDefaults(agent, defaults, signal);
 	}
 	async applyDefaults(agent, defaults, signal) {
 		const teams = this.owner.get("agentTeams");
+		if (defaults.selection !== void 0 && !await this.selectionAvailable(defaults.selection)) {
+			this.owner.logger.warn("harness: new-session default %s/%s is unavailable; leaving this Session unchanged", defaults.selection.provider, defaults.selection.model);
+			return;
+		}
 		if (teams !== void 0 && defaults.collaboration !== void 0) try {
 			if ((typeof teams.isEnabled === "function" ? teams.isEnabled(agent) : false) !== defaults.collaboration) await teams.setEnabled(agent, defaults.collaboration, signal);
 		} catch (error) {
 			this.owner.logger.warn("harness: applying the new-session teamwork default failed: %o", error);
 		}
 		if (defaults.selection === void 0) return;
-		if (!await this.selectionAvailable(defaults.selection)) {
-			this.owner.logger.warn("harness: new-session default %s/%s is unavailable; leaving this Session unbound", defaults.selection.provider, defaults.selection.model);
-			return;
-		}
 		const selection = {
 			provider: defaults.selection.provider,
 			model: defaults.selection.model,
 			...defaults.selection.reasoningEffort === void 0 ? {} : { reasoningEffort: defaults.selection.reasoningEffort }
 		};
 		agent.model.select(selection);
-		this.bind(agent, selection);
 	}
 	/** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */
 	guardTeamChanges(ctx) {
@@ -3058,8 +3225,9 @@ var HarnessService = class extends Service {
 			const guarded = async (agent, enabled, signal) => {
 				const binding = this.bindingOf(agent.session);
 				if (binding !== null) {
-					const current = typeof team.isEnabled === "function" ? team.isEnabled(agent) : void 0;
-					if (current === void 0 || current !== enabled) throw new HarnessEngineError(`当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法切换协作模式。请新建会话。`, "HARNESS_CONFIG_LOCKED");
+					const current = this.collaborationSnapshot(agent);
+					const expected = binding.collaboration;
+					if (expected === void 0 ? current === void 0 || current !== enabled : enabled !== expected || current === void 0 || current !== expected) throw new HarnessEngineError(`当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法切换协作模式。请新建会话。`, "HARNESS_CONFIG_LOCKED");
 				}
 				return await original.call(team, agent, enabled, signal);
 			};

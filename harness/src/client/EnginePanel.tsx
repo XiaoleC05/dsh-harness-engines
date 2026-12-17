@@ -797,8 +797,8 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
                 </div>
                 {providers.length > 0 && <>
                   <ul className={ui.providers}>
-                    {providers.map((row, index) => (
-                      <li key={index} data-active={row.current}>
+                    {providers.map(row => (
+                      <li key={row.id} data-active={row.current}>
                         {row.current && <IconCheckOutlineRegular size={14} aria-hidden />}
                         <span>{row.name}</span>
                         {row.current && <span className={ui.providerCurrent}>{t('settings.current')}</span>}

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Harness binding",
-    "description": "Lock each session to one harness and model after its first message, and run external agent engines as session harnesses."
+    "description": "Lock each session to one harness and model after its first message or an explicit confirmation, and run external agent engines as session harnesses."
   }
 }

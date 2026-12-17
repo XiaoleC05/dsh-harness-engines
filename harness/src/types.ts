@@ -20,6 +20,8 @@ export interface HarnessBinding {
   readonly model: string
   /** Explicit reasoning effort; absent when the adapter default applies. */
   readonly reasoningEffort?: string
+  /** Agent teamwork state at binding; absent on records written before this snapshot existed. */
+  readonly collaboration?: boolean
 }
 
 /** One external engine conversation that holds a Session's engine-side context. */

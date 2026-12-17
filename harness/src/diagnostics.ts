@@ -120,13 +120,26 @@ async function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>): Prom
   finally { signal.removeEventListener('abort', stop) }
 }
 
-/** 只发送固定短句，不附带用户会话或工具。 */
-export async function probeModel(
+/** Structured probe receipt; accepted/completed never imply upstream identity confirmation. */
+export interface ProbeReceipt {
+  readonly accepted: boolean
+  readonly completed: boolean
+  readonly upstreamConfirmed: false
+  readonly message: string
+}
+
+/**
+ * 只发送固定短句，不附带用户会话或工具。
+ * accepted 来自会话/CLI 的交付或首个模型事件；completed 仅表示收到完成的非空回复；
+ * upstreamConfirmed 永远为 false，没有独立上游证据时不能由前两阶段推出。
+ */
+export async function probeModelReceipt(
   ctx: Context, agent: Agent, route: { provider: string; model: string }, signal: AbortSignal,
   external?: { engine: HarnessEngine; env: Record<string, string> },
-): Promise<string> {
+): Promise<ProbeReceipt> {
   const bounded = AbortSignal.any([signal, AbortSignal.timeout(45_000)])
   const started = Date.now()
+  let accepted = false
   let answered = false
   let errorCode: string | undefined
   try {
@@ -139,9 +152,13 @@ export async function probeModel(
         try {
           const outcome = await untilAborted(bounded, () => conversation.turn({
             text: [sample], content: [sample], images: [], signal: bounded,
-            delivered: () => {}, decide: async () => 'deny',
-            emit: event => { if (event.kind === 'text' && event.text.trim()) answered = true },
+            delivered: () => { accepted = true }, decide: async () => 'deny',
+            emit: event => {
+              accepted = true
+              if (event.kind === 'text' && event.text.trim()) answered = true
+            },
           }))
+          if (outcome.kind === 'completed' || outcome.kind === 'max-tokens') accepted = true
           if (outcome.kind === 'failed') errorCode = outcome.code
           if (outcome.kind !== 'completed') answered = false
         } finally { await conversation.close() }
@@ -152,6 +169,7 @@ export async function probeModel(
           ...route, messages: [{ role: 'user', content: [{ type: 'text', text: sample }] }],
           maxTokens: 64, signal: bounded,
         })) {
+          accepted = true
           if (chunk.type === 'text-delta' && chunk.text.trim()) answered = true
           if (chunk.type === 'block-end' && chunk.block.type === 'text' && chunk.block.text.trim()) answered = true
           if (chunk.type === 'finish') {
@@ -171,9 +189,20 @@ export async function probeModel(
     if (error instanceof Error) errorCode = String(Reflect.get(error, 'code') ?? '')
   }
   signal.throwIfAborted()
-  if (bounded.aborted) return '等待超过 45 秒，请检查网络或引擎启动状态。'
-  if (answered) return '模型已回复，用时 ' + (Date.now() - started) + ' ms。'
-  if (/AUTH|CREDENTIAL|401|403/iu.test(errorCode ?? '')) return '认证失败，请重新登录或检查供应商配置。'
-  if (/START_FAILED|ENOENT/iu.test(errorCode ?? '')) return '启动失败，请检查程序路径、版本和模型 ID。'
-  return '模型未正常回复，请检查登录状态、模型权限、额度和网络。'
+  const receipt = (completed: boolean, message: string): ProbeReceipt => ({
+    accepted: accepted || completed, completed, upstreamConfirmed: false, message,
+  })
+  if (bounded.aborted) return receipt(false, '等待超过 45 秒，请检查网络或引擎启动状态。')
+  if (answered) return receipt(true, '模型已回复，用时 ' + (Date.now() - started) + ' ms。')
+  if (/AUTH|CREDENTIAL|401|403/iu.test(errorCode ?? '')) return receipt(false, '认证失败，请重新登录或检查供应商配置。')
+  if (/START_FAILED|ENOENT/iu.test(errorCode ?? '')) return receipt(false, '启动失败，请检查程序路径、版本和模型 ID。')
+  return receipt(false, '模型未正常回复，请检查登录状态、模型权限、额度和网络。')
+}
+
+/** 旧控制台的兼容返回：保持原有的字符串结果。 */
+export async function probeModel(
+  ctx: Context, agent: Agent, route: { provider: string; model: string }, signal: AbortSignal,
+  external?: { engine: HarnessEngine; env: Record<string, string> },
+): Promise<string> {
+  return (await probeModelReceipt(ctx, agent, route, signal, external)).message
 }

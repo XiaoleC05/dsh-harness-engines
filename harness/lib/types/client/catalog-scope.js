@@ -20,26 +20,20 @@ export function registerCatalogScope(ctx, roster, scope) {
                 const getSnapshot = () => {
                     const state = source.getSnapshot();
                     const selected = lock()?.getSnapshot()?.selection;
-                    const ids = visibleProviderIds(roster(sessionId), state.current?.provider, state.groups);
+                    const ids = visibleProviderIds(roster(sessionId), selected?.provider ?? state.current?.provider, state.groups);
                     const next = JSON.stringify([selected ?? null, ids]);
                     if (previous === state && next === key)
                         return snapshot;
                     previous = state;
                     key = next;
+                    const groups = ids ? state.groups.filter(group => ids.includes(group.id)) : state.groups;
                     if (!selected) {
-                        snapshot = ids ? { ...state, groups: state.groups.filter(group => ids.includes(group.id)) } : state;
+                        snapshot = ids ? { ...state, groups } : state;
                         return snapshot;
                     }
-                    const group = state.groups.find(row => row.id === selected.provider);
-                    const model = group?.models.find(row => row.id === selected.model);
-                    const reasoning = model?.reasoning;
-                    const effort = selected.reasoningEffort ?? reasoning?.defaultEffort;
-                    const label = reasoning?.efforts.find(row => row.id === effort)?.name ?? effort;
-                    const { reasoning: _reasoning, ...selectedModel } = model ?? { id: selected.model, name: selected.model };
+                    // Keep the full scoped catalog visible while locked; only report the bound route as current.
                     snapshot = {
-                        ...state, current: selected, groups: group ? [{ ...group, models: [selectedModel] }] : [],
-                        ...label === undefined ? {} : { retainedEffort: label },
-                        failures: [], pending: null, status: 'ready',
+                        ...state, current: selected, groups,
                     };
                     return snapshot;
                 };

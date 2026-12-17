@@ -7,8 +7,10 @@
  */
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { EnginePreferences, CustomEngine, NewSessionDefaults } from './preferences.ts';
+import { type SelectionLock } from './records.ts';
 import type { HarnessBinding, HarnessEngine } from './types.ts';
 export { HarnessEngineError } from './error.ts';
 export type { HarnessErrorCode } from './error.ts';
@@ -49,6 +51,12 @@ export interface Config {
         /** Candidate tool names; a name no tool registers for the Session is skipped. */
         tools?: readonly string[];
     } | undefined;
+}
+/** A provider, model, and optional effort, whether branded by the Agent model API or plain from a Remote request. */
+interface RouteChoice {
+    readonly provider: string;
+    readonly model: string;
+    readonly reasoningEffort?: string | undefined;
 }
 /**
  * The `ctx.harness` service: engine registry, Session binding, and the model-route lock. Every Session binds at its
@@ -272,6 +280,19 @@ export declare class HarnessService extends Service {
      * @returns the binding, or null before the first model step.
      */
     bindingOf(session: Session): HarnessBinding | null;
+    /** Read the live teamwork state when the Host exposes a readable team service. */
+    private collaborationSnapshot;
+    /** Refuse an admitted step when the live teamwork state drifted from the binding snapshot. */
+    private assertCollaborationMatches;
+    /**
+     * Explicitly lock an unbound Session to its currently selected route before the first model step.
+     * The durable binding is the same record the first step writes, so the step guard, the `model.select`
+     * wrapper and the Agent teamwork guard keep applying without another lock path.
+     * @param agent - live Agent whose Session should be bound.
+     * @param requested - route shown by the caller; when given it must match the Agent's current selection.
+     * @returns the recorded binding in the client `modelSelectionLock` shape.
+     */
+    lockSelection(agent: Agent, requested?: RouteChoice): Promise<SelectionLock>;
     /**
      * Register one external engine for the calling plugin's lifetime: its provider routes join `ctx.llm`, and its
      * preset's Sessions run their model steps as engine turns. Disposal releases the routes and closes every
@@ -314,9 +335,7 @@ export declare class HarnessService extends Service {
     /** Validate a defaults document saved from the engine console. */
     validateSessionDefaults(value: NewSessionDefaults): Promise<boolean>;
     private isBlankRoot;
-    /** Re-apply defaults to live blank Sessions after the console saves them, including reused blanks. */
-    reconcileSessionDefaults(defaults: NewSessionDefaults): Promise<void>;
-    /** Apply configured defaults to a fresh or resumed blank ordinary Session and bind it before its first turn. */
+    /** Apply configured defaults once to a newly created blank ordinary Session. */
     private applySessionDefaults;
     private applyDefaults;
     /** Reject post-binding Team-mode changes even when the Host's Team pane stays clickable. */

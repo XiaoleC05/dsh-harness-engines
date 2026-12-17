@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
+import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session-panel/client'
@@ -19,6 +20,7 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneInjected } from './EngineMenu.tsx'
+import { EngineCenter, type EngineCenterInjected } from './EngineCenter.tsx'
 import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID, type EnginePanelInjected } from './EnginePanel.tsx'
 import { CollaborationToggle, type CollaborationToggleInjected } from './CollaborationToggle.tsx'
 import { SessionRouteLabel, type SessionStatusInjected } from './SessionRouteLabel.tsx'
@@ -34,6 +36,7 @@ import { engineChoices, visibleProviderIds, type ModelCatalogSnapshot, type Rout
 export const inject = [
   'slots',
   'connection',
+  'layout',
   'locale',
   'remote',
   'remote.session',
@@ -100,7 +103,20 @@ export function apply(ctx: Context): void {
     const response = await ctx.remote.agentTeams.setEnabled(sessionId, enabled)
     return response.ok ? null : response.error.message
   }
-
+  const lockSelection = async (sessionId: SessionId, selection: RouteSelection): Promise<string | null> => {
+    try {
+      const result = await connection.rpc.call(SETTINGS_CHANNEL, 'lock', { sessionId, selection })
+      if (result.ok) return null
+      const code = result.error?.code ?? 'unavailable'
+      const message: unknown = result.error?.message
+      if (typeof message === 'string' && message.length > 0 && message !== code) return message
+      if (code === 'invalid') return ctx.locale.bind(NS)('error.lockInvalid')
+      if (code === 'no-process') return ctx.locale.bind(NS)('error.lockNoProcess')
+      return ctx.locale.bind(NS)('error.lockUnavailable')
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }
   ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
     name: 'conversation.input.model.options',
     id: 'harness-engine',
@@ -114,8 +130,16 @@ export function apply(ctx: Context): void {
     inject: (sessionId): EnginePaneInjected => ({
       hooks: { catalog },
       selectEngine: selection => selectEngine(sessionId, selection),
+      lockSelection: selection => lockSelection(sessionId, selection),
     }),
   }, EnginePane))
+  // 菜单入口由外部按钮取代；隐藏宿主同名入口。
+  ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
+    name: 'conversation.input.model.options',
+    id: 'agent-team',
+    priority: -1,
+    locale: NS,
+  }, () => null))
   const sessionStatus = (): SessionStatusInjected => ({ hooks: { catalog } })
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
@@ -136,6 +160,21 @@ export function apply(ctx: Context): void {
 
   // Sidebar entry opens a root-scoped global console; it never injects a session.
   const panelLabel = (): string => ctx.locale.bind(NS)('panel.title')
+
+  // The Plugins page owns the native tab bar and detail crumb; this tab only chooses its own page key.
+  const engineCenterLabel = (): string => ctx.locale.bind(NS)('center.tab')
+  ctx.slots.inject('plugins.tab', () => ctx.slots.register({
+    name: 'plugins.tab',
+    id: 'engines',
+    order: 10,
+    label: engineCenterLabel,
+    locale: NS,
+  inject: (): EngineCenterInjected => ({
+    request: actions.request,
+    catalog,
+    openConfig: () => { ctx.layout.selectPanel(PANEL_ID) },
+  }),
+  }, EngineCenter))
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
     key: PANEL_ID,
@@ -147,13 +186,31 @@ export function apply(ctx: Context): void {
     locale: NS,
     inject: (): EnginePanelInjected => ({ hooks: { catalog }, actions }),
   }, EnginePanelBody))
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-    name: 'sidebar.panellist',
-    id: PANEL_ID,
-    order: 5,
-    locale: NS,
-    label: panelLabel,
-  }, EnginePanelIcon))
+  // Workbench owns the sidebar entry while present; standalone installs keep this one.
+  ctx.slots.inject('sidebar.panellist', () => {
+    let dispose: (() => void) | null = null
+    const sync = () => {
+      const managed = typeof window !== 'undefined' && (window as unknown as { __DSH_WORKBENCH_ACTIVE__?: boolean }).__DSH_WORKBENCH_ACTIVE__ === true
+      if (managed) {
+        if (dispose) { try { dispose() } catch {} dispose = null }
+      } else if (dispose === null) {
+        dispose = ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: PANEL_ID,
+          order: 5,
+          locale: NS,
+          label: panelLabel,
+        }, EnginePanelIcon)
+      }
+    }
+    const onPresence = () => sync()
+    if (typeof window !== 'undefined') window.addEventListener('dsh-workbench:presence', onPresence)
+    sync()
+    return () => {
+      if (typeof window !== 'undefined') window.removeEventListener('dsh-workbench:presence', onPresence)
+      if (dispose) { try { dispose() } catch {} dispose = null }
+    }
+  })
 
   const roster = (id: SessionId) => catalog.getSnapshot()?.engines
     ?? engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot())

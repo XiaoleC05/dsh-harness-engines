@@ -1,0 +1,99 @@
+# 变更日志
+
+六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
+
+## 0.3.0-alpha.16 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.16`（版本与发布资产同步；兼容声明与许可保持）。
+- OMP 的 `harness-engine-oh-my-pi` 行 `args` 新增 `--approval-mode always-ask`（`omp --mode acp --approval-mode always-ask`）：写工具会发出 ACP `session/request_permission`，取消请求后文件不落盘；读工具仍直接允许、不发权限请求。
+- MiniMax Code 的 `permissionMode` 文案更正：该 configOption 不由 DSH 权限预设控制，当前本机 config 设为 `default(Ask)`，但工作区内写入仍自动完成、无需 ACP 权限请求；不再把“当前 auto”写成固定事实。本次仅改文案，不改本地配置。
+
+## 0.3.0-alpha.15 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.15`（版本与发布资产同步；兼容声明与许可保持）。
+- 接入 Oh My Pi 19.7.1：`harness-engine-oh-my-pi` 以 `command: omp`、`args: [--mode, acp]` 启动，`configOptions: { model: model, effort: thinking }`、`resume: [load]`，route env 无；42 个模型默认 `cc-switch-aicode-with/gpt-6.2-sol`，`efforts: [off, auto, low, medium, high, xhigh, max]`、`defaultEffort: high`、`inputModalities: [text, image]`。
+- 接入 MiniMax Code 0.8.9：`harness-engine-minimax-code` 以 `command: node`、`args: ['D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js', acp]` 启动（不用 `mcode.cmd`），`configOptions: { model: model, effort: thinkingEffort }`、`resume: [load]`，route env 无；5 个模型默认 `minimax/MiniMax-M3.1-Flash`，`efforts: [default, low, medium, high, xhigh, max]`、`defaultEffort: default`、`inputModalities: [text, image]`；`permissionMode` 当前 `auto` 是 MiniMax 自己的 configOption，不受 DSH 权限预设控制。
+- 两者的默认模型真实 ACP prompt 已验证 OK（`end_turn`）；`resume: [load]` 尚未实测。引擎中心两项改为 integrated。
+
+## 0.3.0-alpha.14 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.14`（版本与发布资产同步；兼容声明与许可保持）。
+- ZCode 改指向独立 `zcode-cli`：`routes.zcode.env` 的 `ZCODE_BIN` 改为 `D:/01_DevTools/dsh-engine-clis/zcode-cli/glm/zcode.cjs`，`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 改为 `D:/01_DevTools/dsh-engine-clis/zcode-cli/config/provider/zcode-builtin.json`；`ZCODE_NODE` 及其他配置不变。
+- 该独立 headless CLI（`zcode.cjs` 0.18.0）及 config provider 文件从 ZCode 4.0.0 安装包抽出，不再依赖 ZCode Desktop 或 TUI 安装；中英文引擎中心文案与 README 同步改为 `zcode-cli`，无需安装或运行桌面程序/TUI。
+
+## 0.3.0-alpha.13 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.13`（版本与发布资产同步；兼容声明与许可保持）。
+- 新增 `harness-engine-zcode`：通过第三方 Apache-2.0 适配器 `acp-extension-zcode` 0.91.0 接入，`command: node` 直接运行适配器 `dist/cli.js`。route env 提供 `ZCODE_BIN`（ZCode Desktop 4.0.0 的 `resources/glm/zcode.cjs`，headless CLI 0.18.0）、`ZCODE_NODE`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`；`configOptions: { model: model, effort: thought }`、`resume: [load]`。
+- `routes.zcode.models` 使用 YAML 单引号保留反斜杠的模型 id `account:bigmodel-individual-coding-plan\GLM-5.3`（默认），name `GLM-5.3`；`efforts: [low, high, max]`、`defaultEffort: max`、`inputModalities: [text, image]`。引擎中心 ZCode 改为 integrated，提供适配器/桌面依赖安装与 `zcode login` 引导。
+- 注明该适配器不是 ZCode 官方 ACP；未登录时真实 DSH open 能到 initialize/session new，但在 `session/set_config_option` 模型选择阶段失败（`Cannot read Desktop credential configuration` / `no registry snapshot`），需登录后验证。
+
+## 0.3.0-alpha.12 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.12`（版本与发布资产同步；兼容声明与许可保持）。
+- 修复 OpenCode 工具权限：`routes.opencode.env` 增加 `OPENCODE_CONFIG_CONTENT`，将 OpenCode 自身 `permission` 的 `edit`、`write`、`bash`、`webfetch` 设为 `ask`（`read` 保持默认允许）；其他引擎 route 不变。原始 ACP 探针中写工具会发出 `session/request_permission`，客户端拒绝后 `stopReason=cancelled` 且文件未落盘。
+- 现有 DSH `AcpConversation` 按会话权限预设应答 OpenCode 的权限请求：`workspace-write` 询问（ask）、`danger-full-access` 允许（allow）、兜底拒绝（reject）。该配置是 OpenCode 自身的工具 permission 策略，不是 build/plan mode 语义。
+- 说明：未在真实 DSH UI 中实际触发并确认审批提示，UI 交互待实机验证。
+
+## 0.3.0-alpha.11 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.11`（版本与发布资产同步；兼容声明与许可保持）。
+- 新增 `harness-engine-kimi-code` 运行行：`engine: kimi-code`、`displayName: Kimi Code`、`preset: harness-kimi-code`、`command: kimi`、`args: [acp]`、`modelArgs: { insertAt: 0, model: ['-m', '{model}'] }`、`resume: [load]`；不声明 `configOptions`、`efforts` 或 `authenticate`。`routes.kimi-code` 按本地配置列出 3 个模型：`kimi-code/k3`（默认）、`kimi-code/kimi-for-coding`、`kimi-code/kimi-for-coding-highspeed`；`contextWindow: 1048576`、`inputModalities: [text, image]`、不声明 efforts。
+- 引擎中心 Kimi Code 改为 integrated（`checkName: Kimi Code`），配置/检测/实测入口启用；安装指引含官方脚本、`kimi --version`、`kimi login`，文案说明未登录时 `session/new` 要求认证，先运行 `kimi login` 或 `kimi acp --login`，并注明 3 个模型由根级 `-m` 预选。Oh My Pi 与 MiniMax Code 仍为 catalog-only，但新增真实官方安装/验证/登录引导；ZCode 仍为 catalog-only；OpenCode 行为不变。
+- 说明：本轮未登录，未验证登录后的 `session/new`、真实模型调用，以及 Kimi ACP 是否实际接受根级 `-m`；这些需登录后验证。
+
+## 0.3.0-alpha.10 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.10`（版本与发布资产同步；兼容声明与许可保持）。
+- 新增 `harness-engine-opencode` 运行行：`engine: opencode`、`displayName: OpenCode`、`preset: harness-opencode`、`command: opencode`、`args: [acp]`、`configOptions: { model: model }`（不映射 effort）、`resume: [load]`。
+- `routes.opencode` 按 OpenCode 2.6.1 ACP 实测广告列出 11 个模型，默认 `opencode/big-pickle`，输入模态 `[text, image]`，未知的 `contextWindow` 省略且不声明 `efforts`/`defaultEffort`。
+- 引擎中心 OpenCode 改为 integrated 并启用配置、检测、实测入口，安装命令为 `npm install -g @opencode/cli`、`opencode --version`，文案提示用 `opencode auth login` 登录并说明未验证登录后的模型可用性；Oh My Pi、Kimi Code CLI、MiniMax Code、ZCode 仍为 catalog 并保持禁用。
+
+## 0.3.0-alpha.9 — 2026-12-18
+
+- 六个发布包统一到 `0.3.0-alpha.9`（版本与发布资产同步；兼容声明与许可保持）。
+- 引擎中心为已注册的 6 个引擎提供显式会话选择与模型实测：打开页面不调用，未选会话时按钮禁用并解释；默认当前引擎，可选目标引擎/模型，仅显式点击后发送固定短句。新增宿主 `probe-receipt` RPC，返回 `accepted`、`completed`、`upstreamConfirmed`、`message`：`accepted` 表示会话/CLI 接受选择意图，`completed` 表示收到完成回复，`upstreamConfirmed` 恒为 false；没有独立上游证据时提示“请求成功，模型身份未独立验证”，不把前两阶段当成上游确认。加载、取消、错误/超时保留上一次结果并防重复提交；旧 `probe`/`Operations` 兼容；仅介绍 5 个引擎保持禁用。不写 profile/配置或会话绑定，不调用模型测试以外的网络。
+
+## 0.3.0-alpha.8 — 2026-12-17
+
+- 六个发布包统一到 `0.3.0-alpha.8`（版本与发布资产同步；兼容声明与许可保持）。
+- 引擎中心配置动作：已注册的 6 个引擎在详情页点击「配置引擎」时，先关闭插件详情页，再通过注入的宿主公开 `layout.selectPanel` 打开现有 Harness 引擎/模型控制台；配置由现有控制台负责，本页不写 profile、不触发检测、不发送 prompt 或模型请求。未接入的 5 个仅介绍引擎保持禁用并说明尚未接入；实测模型仍禁用；宿主未提供导航回调时禁用并说明原因。
+
+## 0.3.0-alpha.7 — 2026-12-17
+
+- 六个发布包统一到 `0.3.0-alpha.7`（版本与发布资产同步；兼容声明与许可保持）。
+- 引擎中心接入显式环境检测：仅已注册的 6 个引擎（DeepSeek Harness、Claude Code、Codex、Pi、Antigravity、Grok Build）在显式点击后复用 `actions.request('check')`，传入 `AbortSignal`，按引擎显示 `installed`、`auth`、`network`、`models` 与检测时间，并处理加载、取消、错误及缺少返回行；未接入的 OpenCode、Oh My Pi、Kimi Code CLI、MiniMax Code、ZCode 保持禁用并说明仅介绍；配置引擎与实测模型仍禁用；不发送 prompt、不调用 `probeModel` 或主模型请求、不改设置或绑定。
+
+## 0.3.0-alpha.6 — 2026-12-17
+
+- 六个发布包统一到 `0.3.0-alpha.6`（版本与发布资产同步；兼容声明与许可保持）。
+- 插件页新增「引擎」中心标签：通过公开 `plugins.tab` 与 `openPage` / `closePage` 提供 11 种引擎（DeepSeek Harness、Claude Code、Codex、Pi、Antigravity、Grok Build、OpenCode、Oh My Pi、Kimi Code CLI、MiniMax Code、ZCode）的介绍、核心特点、适用场景、能力与限制；所有条目默认「未检测」，打开介绍不启动 CLI、不联网、不发模型请求。支持宿主原生详情与返回；浏览、CLI 安装、配置引擎、检测环境、实测模型相互分离；配置/检测/实测首版禁用并说明原因，CLI 安装仅展示静态官方命令或说明，不执行安装或调用宿主插件安装。
+- CC Switch 映射扩展 `opencode`、`omp`、`kimi`、`mcode`：`opencode` 使用 `settings.currentProviderOpencode` 设置指针，`omp`/`kimi`/`mcode` 仅按唯一 `is_current` 判定当前供应商；未新增可运行引擎行或假模型。
+
+## 0.3.0-alpha.5 — 2026-12-17
+
+- 六个发布包统一到 `0.3.0-alpha.5`（版本与发布资产同步；兼容声明与许可保持）。
+- 锁定与默认同步加固：`modelSelectionLock` 未加载时引擎与协作控件显示等待并禁用；绑定记录可选 `collaboration` 快照，团队切换与 pre-step 在快照漂移时 fail-closed；新会话默认只应用到新建的空白根会话，并先校验模型再修改协作。
+- ACP：规范化 CC Switch 的 `agy` 配置根目录，显式覆盖不再被回退；创建、恢复与加载路径严格校验 model/effort 的 `set_config_option` 回执，缺失、未声明或不匹配时 fail-closed，并记录 accepted/completed 回执。
+- CC Switch：供应商列表返回稳定 provider id 与 appType（保留旧 switch 字段兼容）；当前供应商只从有效 settings 指针或唯一 `is_current` 行判定；UI 使用 provider id 作键，并覆盖四种应用、歧义及凭据边界测试。
+
+## 0.3.0-alpha.4 — 2026-12-17
+
+- 六个发布包统一到 `0.3.0-alpha.4`（版本与发布资产同步；兼容声明与许可保持）。
+- ACP `unavailableModels` 默认排除 `gemini-4-argon`，在动态派生目录与静态回退上统一过滤；字段缺失时补齐默认值，显式 `[]` 可恢复，覆盖默认模型晋升、监听刷新与旧绑定会话路径。
+- 外部引擎遵守回答模式边界：Chat/Plan 或回答模式状态不可读时 fail-closed，不启动新进程、不复用已有旧会话，拒绝权限请求并丢弃旧会话；Agent/Debug 保持原有权限预设与引擎行为。
+
+## 0.3.0-alpha.3 — 2026-12-17
+
+- 六个包统一升至 `0.3.0-alpha.3`，补齐各包 MIT `LICENSE` 与 `engines.dsh: ^0.3.0-rc.3` 兼容声明，并把 repository 元数据指向 `XiaoleC05/dsh-workbench` 的 `packages/harness-engines`。
+- 显式锁定引擎与模型；锁定后引擎列表只读，底部 Dock 仅保留协作图标，协作状态在投影缺失时保留最近有效值。
+- Antigravity 模型目录从生效的 `config.json` 动态推导，支持四个模型族并提供静态目录回退。
+- 多模型协作拆分后，Harness 提供外部模型目录与协作 RPC 接线。
+
+### 已知限制与验证
+
+- 2026-12-17 直接用 `D:\02_AI_Tools\agy\cli\agy.exe acp` 执行 `initialize`、`session/new`、`set_config_option(model, thought_level=low)` 与 `session/prompt("只回复 OK")`；无 DSH、无工具、无附件。
+- `gemini-4-hydrogen`、`gemini-4-neon`、`gemini-4-carbon` 返回 `stopReason=end_turn` 且回复 `OK`；usage 分别为 hydrogen `6920/30`（total `6950`）、neon/carbon `11273/1`（total `11274`）。
+- `gemini-4-argon` 返回 `400 model_deprecated`：`The requested model has been deprecated and is no longer available`，无 usage。
+- agy ACP 日志显示每次 prompt 都会发出两个 Gateway 请求：一个固定为默认 `gemini-4-hydrogen`，另一个为所选 family；argon 同样先发 hydrogen，再发 argon 并失败。
+- 因此四个 family 并非全部有效，且 ACP 内部还有一次固定默认模型请求。这是 agy ACP 的直接调用证据，**不是 DSH 端完整真实调用回归**（DSH UI 未点测），也不表示上游模型身份已独立验证。

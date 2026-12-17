@@ -6,6 +6,8 @@
  * - `MOCK_STATE_DIR` — required directory for session history and process starts.
  * - `MOCK_CAPABILITIES` — `resume` (default), `load`, or `none`: the session resumption it advertises.
  * - `MOCK_AUTH_METHOD` — when set, session requests fail with `auth_required` until `authenticate` names this method.
+ * - `MOCK_MODELS`, `MOCK_EFFORTS` — advertised select values; `MOCK_NO_MODEL_OPTION` drops the model selector.
+ * - `MOCK_MODEL_ECHO`, `MOCK_EFFORT_ECHO`, `MOCK_SET_EMPTY`, `MOCK_MODEL_RESET_ON_EFFORT`, `MOCK_RESUME_CONFIG` — receipt fault injection.
  *
  * A prompt containing `needs-permission` asks for permission before answering and reports the decision; a prompt
  * containing `hang` waits for `session/cancel`. Every answer reports the turn number, the session history, and the
@@ -43,11 +45,38 @@ const argValue = (flag: string): string | undefined => {
   const at = process.argv.indexOf(flag)
   return at === -1 ? undefined : process.argv[at + 1]
 }
-const options: Record<string, string | undefined> = { model: argValue('-m'), effort: argValue('--reasoning-effort') }
-const configOptions: SessionConfigOption[] = stateArg >= 0 || process.env.MOCK_VARIANTS === '1' ? [{
-  id: 'model', name: 'Model', type: 'select' as const, currentValue: 'm1-low',
-  options: [{ value: 'm1-low', name: 'Low' }, { value: 'm1-high', name: 'High' }],
-}] : []
+const envList = (name: string): string[] | undefined => process.env[name]?.split(',').map(value => value.trim()).filter(Boolean)
+const variantMode = process.env.MOCK_VARIANTS === '1'
+const modelValues = envList('MOCK_MODELS') ?? (variantMode ? ['m1-low', 'm1-high'] : ['m1', 'm1-high'])
+const initialModel = argValue('-m') ?? process.env.MOCK_INITIAL_MODEL ?? (modelValues.includes('m1') ? 'm1' : modelValues[0])
+const effortValues = envList('MOCK_EFFORTS')
+const effortOptionId = effortValues === undefined ? undefined : process.env.MOCK_EFFORT_OPTION ?? 'thought_level'
+const initialEffort = effortValues === undefined ? undefined : argValue('--reasoning-effort') ?? process.env.MOCK_INITIAL_EFFORT ?? effortValues[0]
+const options: Record<string, string | undefined> = { model: initialModel, effort: argValue('--reasoning-effort') ?? initialEffort }
+const configOptions: SessionConfigOption[] = []
+if (process.env.MOCK_NO_MODEL_OPTION !== '1') {
+  configOptions.push({
+    id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: initialModel!,
+    options: modelValues.map(value => ({ value, name: value })),
+  })
+}
+if (effortValues !== undefined && effortOptionId !== undefined) {
+  configOptions.push({
+    id: effortOptionId, name: 'Effort', category: 'thought_level', type: 'select', currentValue: initialEffort!,
+    options: effortValues.map(value => ({ value, name: value })),
+  })
+}
+function currentConfigOptions(): SessionConfigOption[] {
+  return configOptions.map(option => option.type === 'select'
+    ? { ...option, currentValue: options[option.id] ?? option.currentValue }
+    : option)
+}
+function resumedConfigOptions(): SessionConfigOption[] {
+  const current = currentConfigOptions()
+  if (process.env.MOCK_RESUME_CONFIG === 'empty') return []
+  if (process.env.MOCK_RESUME_CONFIG === 'missing-model') return current.filter(option => option.id !== 'model')
+  return current
+}
 
 const historyFile = (sessionId: string): string => join(stateDir, `${sessionId}.json`)
 const readHistory = (sessionId: string): string[] => existsSync(historyFile(sessionId))
@@ -167,7 +196,7 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
       })
     }
     const modes = { currentModeId: 'ask', availableModes: [{ id: 'ask', name: '问答' }, { id: 'plan', name: '计划' }] }
-    return Promise.resolve({ sessionId, configOptions, ...process.env.MOCK_MODES === '1' ? { modes } : {} })
+    return Promise.resolve({ sessionId, configOptions: currentConfigOptions(), ...process.env.MOCK_MODES === '1' ? { modes } : {} })
   })
   .onRequest(methods.agent.session.setMode, ({ params }) => {
     writeFileSync(join(stateDir, 'mode'), params.modeId)
@@ -176,7 +205,7 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
   .onRequest(methods.agent.session.resume, ({ params }) => {
     requireAuth()
     if (!existsSync(historyFile(params.sessionId))) throw RequestError.resourceNotFound(params.sessionId)
-    return Promise.resolve({ configOptions })
+    return Promise.resolve({ configOptions: resumedConfigOptions() })
   })
   .onRequest(methods.agent.session.load, async ({ params, client }) => {
     requireAuth()
@@ -187,15 +216,31 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `replayed ${text}` } },
       })
     }
-    return {}
+    return { configOptions: resumedConfigOptions() }
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
+    const previous = { ...options }
     if ('value' in params && typeof params.value === 'string') options[params.configId] = params.value
+    if (effortOptionId !== undefined && params.configId === effortOptionId && 'value' in params && typeof params.value === 'string') options.effort = params.value
     if (params.configId === 'session-type') writeFileSync(join(stateDir, 'mode'), String(options[params.configId]))
-    return Promise.resolve({ configOptions: configOptions.map(o => o.type === 'select' ? { ...o, currentValue: options[o.id] ?? o.currentValue } : o) })
+    if (process.env.MOCK_SET_EMPTY === '1') return Promise.resolve({ configOptions: [] })
+    let response = currentConfigOptions()
+    if (params.configId === 'model') {
+      const fault = process.env.MOCK_MODEL_ECHO
+      if (fault === 'old' && previous.model !== undefined) response = response.map(o => o.id === 'model' ? { ...o, currentValue: previous.model! } : o)
+      if (fault === 'drop') response = response.filter(o => o.id !== 'model')
+    }
+    if (effortOptionId !== undefined && params.configId === effortOptionId) {
+      const fault = process.env.MOCK_EFFORT_ECHO
+      if (fault === 'old' && previous.effort !== undefined) response = response.map(o => o.id === effortOptionId ? { ...o, currentValue: previous.effort! } : o)
+      if (fault === 'drop') response = response.filter(o => o.id !== effortOptionId)
+      if (process.env.MOCK_MODEL_RESET_ON_EFFORT === '1') response = response.map(o => o.id === 'model' ? { ...o, currentValue: initialModel! } : o)
+    }
+    return Promise.resolve({ configOptions: response })
   })
   .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     const text = params.prompt.flatMap(block => block.type === 'text' ? [block.text] : []).join(' ')
+    appendFileSync(join(stateDir, 'prompts.log'), JSON.stringify(text) + '\n')
     const images = params.prompt.filter(block => block.type === 'image')
     if (images.length > 0) writeFileSync(join(stateDir, 'input.json'), JSON.stringify(params.prompt))
     const note = images.length === 0

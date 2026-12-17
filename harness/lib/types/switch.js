@@ -9,7 +9,17 @@ const applications = new Map([
     ['claude', ['claude-code', 'currentProviderClaude']],
     ['agy', ['antigravity', 'currentProviderAgy']],
     ['grokbuild', ['grok-build', 'currentProviderGrokbuild']],
+    ['opencode', ['opencode', 'currentProviderOpencode']],
+    ['omp', ['omp', undefined]],
+    ['kimi', ['kimi', undefined]],
+    ['mcode', ['mcode', undefined]],
 ]);
+function settingsProviderId(settings, field) {
+    if (field === undefined || settings === null || typeof settings !== 'object')
+        return undefined;
+    const value = Reflect.get(settings, field);
+    return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
+}
 export async function readSwitch(directory = join(homedir(), '.cc-switch')) {
     const file = join(directory, 'cc-switch.db');
     if (!existsSync(file))
@@ -23,14 +33,27 @@ export async function readSwitch(directory = join(homedir(), '.cc-switch')) {
         const { DatabaseSync } = await import('node:sqlite');
         const db = new DatabaseSync(file, { readOnly: true });
         try {
-            const rows = db.prepare('SELECT app_type, id, name, is_current FROM providers ORDER BY name').all();
+            const rows = db.prepare('SELECT app_type, id, name, is_current FROM providers ORDER BY name, id').all();
             const result = [];
             for (const [app, [engine, field]] of applications) {
-                const candidates = rows.filter(row => row.app_type === app && typeof row.name === 'string');
-                const selected = settings && typeof settings === 'object' ? Reflect.get(settings, field) : undefined;
-                const active = candidates.find(row => row.id === selected) ?? candidates.find(row => row.is_current === 1);
-                for (const row of candidates)
-                    result.push({ engine, name: String(row.name), current: row === active });
+                const appType = app;
+                const candidates = rows.flatMap(row => row.app_type === app && typeof row.id === 'string' && row.id.length > 0 && typeof row.name === 'string'
+                    ? [{ id: row.id, name: row.name, is_current: row.is_current }]
+                    : []);
+                const selected = settingsProviderId(settings, field);
+                let activeId;
+                if (selected !== undefined) {
+                    if (candidates.some(row => row.id === selected))
+                        activeId = selected;
+                }
+                else {
+                    const marked = candidates.filter(row => row.is_current === 1);
+                    if (marked.length === 1)
+                        activeId = marked[0].id;
+                }
+                for (const row of candidates) {
+                    result.push({ id: row.id, appType, engine, name: row.name, current: row.id === activeId });
+                }
             }
             return result;
         }

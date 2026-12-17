@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeEngine, engineChoices, pickEngine, routeSummary, visibleProviderIds, type EngineChoice, type NamedGroup } from '../src/client/route.ts'
+import { activeEngine, engineChoices, pickEngine, routeDetails, routeSummary, visibleProviderIds, type EngineChoice, type NamedGroup } from '../src/client/route.ts'
 
 const native: EngineChoice = { id: 'deepseek-harness', name: 'DeepSeek Harness', provider: '', model: '' }
 const claude: EngineChoice = {
@@ -101,5 +101,24 @@ describe('harness engine route', () => {
       groups,
     })).toBe('DeepSeek Harness · DeepSeek Chat · High')
     expect(routeSummary({ engines: [], selection: null, groups })).toBeUndefined()
+  })
+
+  it('resolves display parts for the engine, model, and default or explicit effort', () => {
+    expect(routeDetails({
+      engines: [native, claude],
+      selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]' },
+      groups,
+    })).toEqual({ engine: 'Claude Code', model: 'MiniMax-M4' })
+    expect(routeDetails({
+      engines: [native],
+      selection: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'max' },
+      groups,
+    })).toEqual({ engine: 'DeepSeek Harness', model: 'DeepSeek Chat', effort: 'Max' })
+    expect(routeDetails({
+      engines: [],
+      selection: { provider: 'missing', model: 'raw-id' },
+      groups,
+    })).toEqual({ model: 'raw-id' })
+    expect(routeDetails({ engines: [native, claude], selection: null, groups })).toBeUndefined()
   })
 })

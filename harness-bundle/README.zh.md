@@ -1,5 +1,5 @@
 ---
-description: "面向按会话选择 Harness 与模型的用户的会话 Harness profile 层：Harness 绑定，以及 Antigravity、Grok Build、Claude Code 与 Codex 引擎。"
+description: "面向按会话选择 Harness 与模型的用户的会话 Harness profile 层：Harness 绑定，以及 Antigravity、Grok Build、OpenCode、Oh My Pi、Kimi Code、MiniMax Code、ZCode、Claude Code 与 Codex 引擎。"
 kind: "package-bundle"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-bundle"
 
 ## 概述
 
-把本 bundle 安装到 profile 中，即可为每个新会话选择 Harness 与模型，并在整个会话中保持不变。它挂载 [`dsh-harness`](../harness/README.zh.md)（在每个会话的第一条消息之后锁定其模型）、两个 [ACP 引擎](../harness-engine-acp/README.zh.md) 行（Antigravity `agy acp` 与 Grok Build `grok agent stdio`）、一个 [Claude Code](../harness-engine-claude/README.zh.md) 行（`claude -p` stream-json）和一个 [Codex](../harness-engine-codex/README.zh.md) 行（`codex app-server --stdio`）。Standard 等 agent preset 保留原有工具；每个引擎的模型出现在模型选择器里，会话顶栏同步显示当前路由。每个引擎 CLI 保留自己的登录与设置。
+把本 bundle 安装到 profile 中，即可为每个新会话选择 Harness 与模型，并在整个会话中保持不变。它挂载 [`dsh-harness`](../harness/README.zh.md)（在每个会话的第一条消息之后锁定其模型）、七个 [ACP 引擎](../harness-engine-acp/README.zh.md) 行（Antigravity `agy acp`、Grok Build `grok agent stdio`、OpenCode `opencode acp`、Oh My Pi `omp --mode acp --approval-mode always-ask`、Kimi Code `kimi acp`、MiniMax Code `node .../@minimax-ai/code/cli.js acp`，以及经第三方 `acp-extension-zcode` 适配器接入的 ZCode）、一个 [Claude Code](../harness-engine-claude/README.zh.md) 行（`claude -p` stream-json）和一个 [Codex](../harness-engine-codex/README.zh.md) 行（`codex app-server --stdio`）。Standard 等 agent preset 保留原有工具；每个引擎的模型出现在模型选择器里，会话顶栏同步显示当前路由。每个引擎 CLI 保留自己的登录与设置。
 
 ## 目录
 
@@ -32,15 +32,28 @@ kind: "package-bundle"
 | `harness` | `dsh-harness` | 绑定、锁定与引擎路由 |
 | `harness-engine-antigravity` | `dsh-harness-engine-acp` | `agy acp`；通过 ACP 配置项 `model` 与 `thought_level` 设置模型与推理强度 |
 | `harness-engine-grok-build` | `dsh-harness-engine-acp` | `grok agent stdio`；模型用 `-m`，推理强度通过运行时 ACP 选项 `reasoning_effort` 设置，登录方式为 `grok.com` |
+| `harness-engine-opencode` | `dsh-harness-engine-acp` | `opencode acp`；仅通过 ACP 的 `model` 选项选模，用 `opencode auth login` 登录，恢复使用 `load` |
+| `harness-engine-oh-my-pi` | `dsh-harness-engine-acp` | `omp --mode acp --approval-mode always-ask`；ACP `model`/`thinking`，42 个模型，默认 `cc-switch-aicode-with/gpt-6.2-sol`，thinking `off/auto/low/medium/high/xhigh/max` 默认 `high`；复用现有本地凭据，恢复使用 `load` |
+| `harness-engine-minimax-code` | `dsh-harness-engine-acp` | `node D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js acp`（不是 `mcode.cmd`）；ACP `model`/`thinkingEffort`，5 个模型，默认 `minimax/MiniMax-M3.1-Flash`，thinkingEffort `default/low/medium/high/xhigh/max` 默认 `default`；恢复使用 `load` |
+| `harness-engine-kimi-code` | `dsh-harness-engine-acp` | `kimi acp`；通过根级 `-m` 选模，不映射 configOptions/efforts，用 `kimi login` 或 `kimi acp --login` 登录，恢复使用 `load` |
+| `harness-engine-zcode` | `dsh-harness-engine-acp` | `node` 运行另行安装的第三方 Apache-2.0 `acp-extension-zcode` 0.91.0 适配器，驱动从 ZCode 4.0.0 桌面安装包抽出的独立 `zcode-cli`（`zcode.cjs` 0.18.0）；ACP `model`/`thought` 映射模型/推理强度，用 `zcode login` 登录，恢复使用 `load` |
 | `harness-engine-claude-code` | `dsh-harness-engine-claude` | `claude -p` stream-json；模型与推理强度通过 `--model` 与 `--effort` 传入 |
 | `harness-engine-codex` | `dsh-harness-engine-codex` | `codex app-server --stdio`；模型写在线程上，推理强度写在 `turn/start` |
 | `harness-engine-pi` | `dsh-harness-engine-pi` | `pi --mode rpc --offline`；从 Pi 的 agent 目录和配置的路由读取模型 |
 
-引擎行从 `PATH` 启动 `agy`、`grok`、`claude`、`codex` 与 `pi`。以行 id 为键的 profile 补丁可以替换某行的配置，例如指定可执行文件的绝对路径、其他模型，或源码开发时指向已构建的 `lib/index.js`。在每个 CLI 的第一个会话之前先用该 CLI 登录。Grok Build 在运行 `grok login` 前会返回 `auth_required`。
+CLI 引擎行从 `PATH` 启动 `agy`、`grok`、`claude`、`codex`、`pi`、`opencode`、`kimi` 与 `omp`；ZCode 则用 `node` 启动下文所述的第三方适配器，MiniMax Code 用 `node` 运行 `@minimax-ai/code` 的 `cli.js acp` 入口（不是 `mcode.cmd`）。以行 id 为键的 profile 补丁可以替换某行的配置，例如指定可执行文件的绝对路径、其他模型，或源码开发时指向已构建的 `lib/index.js`。在每个 CLI 的第一个会话之前先用该 CLI 登录，另有说明的除外：Oh My Pi 自动复用现有本地凭据（`authMethods` id `agent`），MiniMax Code 不广告 `authMethods`。Grok Build 在运行 `grok login` 前会返回 `auth_required`；OpenCode 需要先运行 `opencode auth login`，恢复会话使用其声明的 `load`。Kimi Code 的 ACP 初始化可用，但未运行 `kimi login` 或 `kimi acp --login` 时 `session/new` 会返回需要认证；恢复会话使用 `load`。
+
+OpenCode 权限：bundle 的 `routes.opencode.env.OPENCODE_CONFIG_CONTENT` 把 OpenCode 自身的 `permission` 策略中 `edit`、`write`、`bash`、`webfetch` 设为 `ask`，`read` 保持默认允许。把该值放在 route 的 env 里，作为 OpenCode 子进程的字面环境项注入，不依赖外部 shell 的同名值，也不影响其他引擎行。这些 ask 会让 OpenCode 发出 ACP `session/request_permission`；现有 ACP 处理器按会话权限预设应答：`workspace-write` 询问、`danger-full-access` 允许、兜底拒绝。这是 OpenCode 的工具权限策略，不是它的 build/plan mode。
+
+ZCode 使用独立的第三方 ACP 适配器，不是 ZCode 官方 ACP：该行用 `node` 直接运行 `acp-extension-zcode` 0.91.0 的绝对路径 `dist/cli.js`（不是 `.cmd` 包装器），route env 中 `ZCODE_BIN` 指向独立的 `zcode-cli/glm/zcode.cjs`，`ZCODE_NODE` 指向 Node.js 22+，`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 指向 `zcode-cli/config/provider/zcode-builtin.json`。这些文件是从 ZCode 4.0.0 桌面安装包抽出的独立 headless CLI（`zcode.cjs` 0.18.0）及配套 config provider JSON，放在独立的 `zcode-cli` 目录（默认 `D:/01_DevTools/dsh-engine-clis/zcode-cli`）。安装 `npm install -g acp-extension-zcode`，再用 `zcode login` 登录（已有会话 credentials 时可自动复用）。无需安装 ZCode 桌面程序或 TUI；本行只使用抽出的 headless CLI。该行实测仅列出 `account:bigmodel-individual-coding-plan\GLM-5.3` 一个模型（GLM-5.3，推理强度 low/high/max，默认 max，text/image）。登录前的 DSH 冒烟能到 initialize / session/new，但适配器因没有 provider registry snapshot 而拒绝选模；使用前先登录。登录后的 prompt 与权限行为尚未验证。
+
+Oh My Pi（OMP 19.7.1）配置为 `command: omp`、`args: [--mode, acp, --approval-mode, always-ask]`、`configOptions: { model: model, effort: thinking }`、`resume: [load]`。42 个模型来自本地 OMP 目录，默认 `cc-switch-aicode-with/gpt-6.2-sol`，thinking 为 `off/auto/low/medium/high/xhigh/max`、默认 `high`，均声明 text/image 输入。always-ask 下写工具发出 ACP `session/request_permission`（allow_once/allow_always/reject_once），由 DSH 权限预设应答；探针中取消请求后 `stopReason=end_turn` 且文件未写入，纯读 `read-probe.txt` 不发权限请求，读工具直接允许。现有本地凭据经 `authMethods` id `agent` 自动使用；默认模型真实 ACP prompt 返回 `end_turn`。其他模型/thinking 组合与 `resume: [load]` 未逐一实测；`mode` 选项未映射。
+
+MiniMax Code（0.8.9）以 `command: node`、`args: ['D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js', acp]` 启动（不使用 `mcode.cmd`），`configOptions: { model: model, effort: thinkingEffort }`、`resume: [load]`。5 个模型默认 `minimax/MiniMax-M3.1-Flash`，thinkingEffort 为 `default/low/medium/high/xhigh/max`、默认 `default`，均声明 text/image 输入。握手不广告 `authMethods`，默认模型真实 prompt 返回 `end_turn`。其他模型/thinking 组合、`resume: [load]` 与工具权限审批未逐一实测。`permissionMode`（`default/auto/bypassPermissions`）是 MiniMax 自己的 configOption，不由 DSH 权限预设控制：当前本机 config 设为 `default`（Ask），但工作区内写入仍自动完成、未发权限请求，需要上游开放控制或改用其它限制；广告的 `contextWindow` 选项未映射，不声明模型窗口；`mode` 选项也未映射。
 
 会话标题、压缩、时间线与插件的辅助模型调用不会发给这些外部 CLI。它们优先使用引擎行的 `auxiliaryRoute: { provider, model }`；未配置时由 Harness 选用宿主当前的原生默认模型。因此无需在 bundle 中写入账号、提供方或模型 ID。
 
-在新会话中，在第一条消息之前打开模型选择器，分别选择**引擎**、**模型**或**推理强度**。选择引擎会记录该引擎的默认模型；在引擎的模型列表里选一项会在引擎行上选中对应引擎。agent preset 仍为你选定的模式（例如 Standard）。第一条消息之后，会话保持该 Harness 与模型。
+在新会话中，在第一条消息之前打开模型选择器，分别选择**引擎**、**模型**或**推理强度**。选择引擎会记录该引擎的默认模型；在引擎的模型列表里选一项会在引擎行上选中对应引擎。引擎面板展示当前引擎、模型与推理档位（已选择/未选择），可点「锁定当前选择」提前锁定；锁定后引擎列表每一项只读显示锁图标与「已锁定」。agent preset 仍为你选定的模式（例如 Standard）。第一条消息之后，会话同样保持该 Harness 与模型。
 
 -----
 

@@ -45,6 +45,34 @@ export interface AcpConversationSpec {
     readonly spawn: (spec: SubprocessSpawnSpec) => SubprocessHandle;
     /** Host diagnostic sink. */
     readonly warn: (message: string, error: unknown) => void;
+    /** Optional observer for the model selection receipt stages (`accepted`, then `completed`). */
+    readonly onModelReceipt?: (receipt: AcpModelSelectionReceipt) => void;
+}
+/** Evidence recorded for one model selection attempt; `upstreamConfirmed` is never inferred from ACP RPC success. */
+export interface AcpModelPlan {
+    /** `config` means an ACP config option was echoed; `argv` means the value only reached process arguments. */
+    readonly transport: 'config' | 'argv';
+    readonly modelOptionId?: string;
+    readonly modelValue?: string;
+    readonly effortOptionId?: string;
+    readonly effortValue?: string;
+}
+export interface AcpModelSelectionReceipt {
+    readonly provider: string;
+    readonly requested: {
+        readonly model: string;
+        readonly reasoningEffort?: string;
+    };
+    /** The validated plan before sending `session/set_config_option`. */
+    readonly accepted: AcpModelPlan;
+    /** Set only after the CLI response (or an allowed argv-only admission) has been checked. */
+    readonly completed: AcpModelPlan | null;
+    /** No ACP config echo can prove the upstream provider used this model. */
+    readonly upstreamConfirmed: false;
+}
+/** ACP conversation handle exposing its startup model receipt for diagnostics/tests. */
+export interface AcpConversation extends HarnessEngineConversation {
+    readonly modelReceipt: AcpModelSelectionReceipt | undefined;
 }
 export declare function turnUsage(usage: Usage | null | undefined): TokenUsage | undefined;
 /**
@@ -98,5 +126,5 @@ export declare function forwardUpdate(update: SessionUpdate, request: HarnessEng
  * @param request - Session, model, directory, environment, recorded conversation, and cancellation.
  * @returns the live conversation.
  */
-export declare function openAcpConversation(spec: AcpConversationSpec, request: HarnessEngineOpenRequest): Promise<HarnessEngineConversation>;
+export declare function openAcpConversation(spec: AcpConversationSpec, request: HarnessEngineOpenRequest): Promise<AcpConversation>;
 //# sourceMappingURL=conversation.d.ts.map

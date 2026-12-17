@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Harness 绑定",
-    "description": "每个会话在首条消息后锁定一个 Harness 与模型，并把外部 Agent 引擎作为会话的 Harness 运行。"
+    "description": "每个会话在首条消息后或手动确认时锁定一个 Harness 与模型，并把外部 Agent 引擎作为会话的 Harness 运行。"
   }
 }

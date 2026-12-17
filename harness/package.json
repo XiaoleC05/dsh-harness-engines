@@ -1,11 +1,11 @@
 {
   "name": "dsh-harness",
   "description": "Per-Session harness binding: lock each Session's engine and model, and answer external agent engine routes",
-  "version": "0.3.0-alpha.2",
+  "version": "0.3.0-alpha.16",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",
-    "directory": "harness"
+    "url": "git+https://github.com/XiaoleC05/dsh-workbench.git",
+    "directory": "packages/harness-engines/harness"
   },
   "type": "module",
   "main": "lib/index.js",
@@ -37,6 +37,7 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-layout",
         "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-session-panel",
@@ -59,6 +60,10 @@
     "src"
   ],
   "license": "MIT",
+  "engines": {
+    "node": ">=22",
+    "dsh": "^0.3.0-rc.3"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
     "@deepseek-ai/dsh-agent": "workspace:*",
@@ -114,6 +119,7 @@
     "@deepseek-ai/dsh-client-ui-conversation": "workspace:*",
     "@deepseek-ai/dsh-client-ui-layout": "workspace:*",
     "@deepseek-ai/dsh-client-ui-model-selection": "workspace:*",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "workspace:*",
     "@deepseek-ai/dsh-client-ui-primitives": "workspace:*",
     "@deepseek-ai/dsh-client-ui-renderer": "workspace:*",
     "@deepseek-ai/dsh-client-ui-session": "workspace:*",
