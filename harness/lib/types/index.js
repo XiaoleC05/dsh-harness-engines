@@ -137,6 +137,7 @@ export class HarnessService extends Service {
                     ctx.emit('llm/models-updated', provider);
             }
         });
+        ctx.on('llm/models-updated', (provider) => { void this.clearStaleEffortSelection(provider); });
         ctx.on('agent/pre-step', async (payload, next) => this.guardStep(payload, next), { prepend: true });
         ctx.on('api-session/model-selecting', (agent, selection) => this.refusal(agent, selection));
         // 新版宿主直接调用 select，旧版仍走事件。
@@ -164,7 +165,7 @@ export class HarnessService extends Service {
             });
             const binding = this.bindingOf(agent.session);
             const current = model.current();
-            if (binding && (!current || !sameSelection(binding, current))) {
+            if (binding && (!current || (!sameSelection(binding, current) && !this.isStaleEffortClear(binding, current)))) {
                 original.call(model, {
                     provider: binding.provider, model: binding.model,
                     ...binding.reasoningEffort ? { reasoningEffort: binding.reasoningEffort } : {},
@@ -656,7 +657,7 @@ export class HarnessService extends Service {
                 agent.model.select(modelSelection);
             return decision;
         }
-        if (!sameSelection(binding, modelSelection)) {
+        if (!sameSelection(binding, modelSelection) && !this.isStaleEffortClear(binding, modelSelection)) {
             throw stepFailure('HARNESS_MODEL_LOCKED', `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法改为 ${routeText(modelSelection)}。请带历史新建会话。`);
         }
         return decision;
@@ -678,11 +679,45 @@ export class HarnessService extends Service {
     }
     refusal(agent, selection) {
         const binding = this.bindingOf(agent.session);
-        if (binding === null || sameSelection(binding, selection))
+        if (binding === null || sameSelection(binding, selection) || this.isStaleEffortClear(binding, selection))
             return undefined;
         return {
             reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。`,
         };
+    }
+    /** A bound effort may be dropped once the live catalog no longer advertises it. */
+    isStaleEffortClear(binding, selection) {
+        if (binding.provider !== selection.provider || binding.model !== selection.model)
+            return false;
+        if (binding.reasoningEffort === undefined || selection.reasoningEffort !== undefined)
+            return false;
+        const listed = this.engineForProvider(binding.provider)?.routes[binding.provider]?.models.find(model => model.id === binding.model);
+        return listed !== undefined && !(listed.efforts ?? []).includes(binding.reasoningEffort);
+    }
+    /** Clear an Agent's effort after the live catalog stops advertising it. */
+    async clearStaleEffortSelection(provider) {
+        for (const agent of this.owner.agents.list()) {
+            let current;
+            try {
+                current = agent.model.current();
+            }
+            catch {
+                continue;
+            }
+            if (current === undefined || current.provider !== provider || current.reasoningEffort === undefined)
+                continue;
+            try {
+                if (await this.selectionAvailable(current))
+                    continue;
+                const latest = agent.model.current();
+                if (latest === undefined || latest.provider !== current.provider || latest.model !== current.model || latest.reasoningEffort !== current.reasoningEffort)
+                    continue;
+                agent.model.select({ provider: current.provider, model: current.model });
+            }
+            catch (error) {
+                this.owner.logger.warn('harness: could not clear stale reasoning effort for %s/%s: %o', current.provider, current.model, error);
+            }
+        }
     }
     sessionDefaults() {
         const value = this.config.sessionDefaults?.get();

@@ -1107,13 +1107,15 @@ function acpModelsFromSession(value, fallback) {
 		const known = fallback.find((model) => model.id === id);
 		const meta = record(raw._meta) && record(raw._meta["minimax-code/model"]) ? raw._meta["minimax-code/model"] : void 0;
 		const thinking = meta !== void 0 && record(meta.thinking) ? meta.thinking : void 0;
+		const providerId = text(meta?.providerId);
+		const customProvider = providerId?.startsWith("custom_provider:") === true;
 		const advertisedEfforts = Array.isArray(thinking?.effortOptions) ? thinking.effortOptions.filter((entry) => typeof entry === "string" && entry.trim() !== "") : [];
-		const efforts = [...new Set(advertisedEfforts.length > 0 ? advertisedEfforts : known?.efforts ?? policy?.efforts ?? [])];
+		const inheritedEfforts = customProvider ? [] : known?.efforts ?? policy?.efforts ?? [];
+		const efforts = [...new Set(advertisedEfforts.length > 0 ? advertisedEfforts : inheritedEfforts)];
 		const preferredEffort = text(thinking?.defaultEffort) ?? known?.defaultEffort ?? policy?.defaultEffort;
 		const defaultEffort = preferredEffort !== void 0 && efforts.includes(preferredEffort) ? preferredEffort : void 0;
 		const contextWindow = positiveInteger(meta?.contextLimit) ?? known?.contextWindow ?? policy?.contextWindow;
 		const inputModalities = [...known?.inputModalities ?? policy?.inputModalities ?? ["text"]];
-		const providerId = text(meta?.providerId);
 		parsed.push({
 			row: {
 				id,
@@ -1385,8 +1387,10 @@ function apply(ctx, config) {
 					const service = ctx.get("agentDefaultModel");
 					const current = service?.currentSelection?.();
 					if (current === void 0 || current.provider !== providerName || typeof current.model !== "string") return;
-					if (liveModels?.some((model) => model.id === current.model) === true) return;
-					const chosen = liveModels?.find((model) => model.default === true) ?? liveModels?.[0];
+					const listed = liveModels?.find((model) => model.id === current.model);
+					const effort = typeof current.reasoningEffort === "string" ? current.reasoningEffort : void 0;
+					if (listed !== void 0 && (effort === void 0 || (listed.efforts ?? []).includes(effort))) return;
+					const chosen = listed ?? liveModels?.find((model) => model.default === true) ?? liveModels?.[0];
 					if (chosen === void 0 || typeof service?.saveSelection !== "function") return;
 					repairingDefault = true;
 					Promise.resolve(service.saveSelection({

@@ -231,15 +231,19 @@ export function acpModelsFromSession(value, fallback) {
         const known = fallback.find(model => model.id === id);
         const meta = record(raw._meta) && record(raw._meta['minimax-code/model']) ? raw._meta['minimax-code/model'] : undefined;
         const thinking = meta !== undefined && record(meta.thinking) ? meta.thinking : undefined;
+        const providerId = text(meta?.providerId);
+        const customProvider = providerId?.startsWith('custom_provider:') === true;
         const advertisedEfforts = Array.isArray(thinking?.effortOptions)
             ? thinking.effortOptions.filter((entry) => typeof entry === 'string' && entry.trim() !== '')
             : [];
-        const efforts = [...new Set(advertisedEfforts.length > 0 ? advertisedEfforts : (known?.efforts ?? policy?.efforts ?? []))];
+        // Custom-provider models expose no thinkingEffort config option: ACP drops it after selecting one.
+        // Do not inherit the route's built-in effort policy for them or DSH offers values the CLI rejects.
+        const inheritedEfforts = customProvider ? [] : (known?.efforts ?? policy?.efforts ?? []);
+        const efforts = [...new Set(advertisedEfforts.length > 0 ? advertisedEfforts : inheritedEfforts)];
         const preferredEffort = text(thinking?.defaultEffort) ?? known?.defaultEffort ?? policy?.defaultEffort;
         const defaultEffort = preferredEffort !== undefined && efforts.includes(preferredEffort) ? preferredEffort : undefined;
         const contextWindow = positiveInteger(meta?.contextLimit) ?? known?.contextWindow ?? policy?.contextWindow;
         const inputModalities = [...(known?.inputModalities ?? policy?.inputModalities ?? ['text'])];
-        const providerId = text(meta?.providerId);
         parsed.push({
             row: {
                 id,

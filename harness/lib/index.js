@@ -1327,7 +1327,8 @@ var EngineRoute = class {
 			throw stepFailure("HARNESS_ANSWER_MODE_RESTRICTED", restrictedMessage(name, policy.mode));
 		}
 		const binding = this.records.bindingOf(agent.session);
-		if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider || binding.model !== options.model || binding.reasoningEffort !== void 0 && binding.reasoningEffort !== options.reasoningEffort)) throw stepFailure("HARNESS_MODEL_LOCKED", `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
+		const clearedEffort = binding !== null && binding.reasoningEffort !== void 0 && options.reasoningEffort === void 0 && !(this.engine.routes[options.provider]?.models.find((model) => model.id === options.model)?.efforts ?? []).includes(binding.reasoningEffort);
+		if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider || binding.model !== options.model || binding.reasoningEffort !== void 0 && binding.reasoningEffort !== options.reasoningEffort && !clearedEffort)) throw stepFailure("HARNESS_MODEL_LOCKED", `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
 		const recorded = this.records.conversationOf(agent.session, this.engine.id);
 		const previous = recorded?.inherited || recorded && recorded.cwd !== this.directoryOf(agent) ? void 0 : recorded;
 		const fresh = await this.newInput(agent.session, options.messages, previous?.deliveredThrough ?? null, options, signal);
@@ -2691,6 +2692,9 @@ var HarnessService = class extends Service {
 			this.syncCustom();
 			for (const { engine } of this.engines.values()) for (const provider of Object.keys(engine.routes)) ctx.emit("llm/models-updated", provider);
 		});
+		ctx.on("llm/models-updated", (provider) => {
+			this.clearStaleEffortSelection(provider);
+		});
 		ctx.on("agent/pre-step", async (payload, next) => this.guardStep(payload, next), { prepend: true });
 		ctx.on("api-session/model-selecting", (agent, selection) => this.refusal(agent, selection));
 		const releases = /* @__PURE__ */ new Map();
@@ -2712,7 +2716,7 @@ var HarnessService = class extends Service {
 			});
 			const binding = this.bindingOf(agent.session);
 			const current = model.current();
-			if (binding && (!current || !sameSelection(binding, current))) original.call(model, {
+			if (binding && (!current || !sameSelection(binding, current) && !this.isStaleEffortClear(binding, current))) original.call(model, {
 				provider: binding.provider,
 				model: binding.model,
 				...binding.reasoningEffort ? { reasoningEffort: binding.reasoningEffort } : {}
@@ -3152,7 +3156,7 @@ var HarnessService = class extends Service {
 			if (!current || !sameSelection(modelSelection, current)) agent.model.select(modelSelection);
 			return decision;
 		}
-		if (!sameSelection(binding, modelSelection)) throw stepFailure("HARNESS_MODEL_LOCKED", `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法改为 ${routeText(modelSelection)}。请带历史新建会话。`);
+		if (!sameSelection(binding, modelSelection) && !this.isStaleEffortClear(binding, modelSelection)) throw stepFailure("HARNESS_MODEL_LOCKED", `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}，无法改为 ${routeText(modelSelection)}。请带历史新建会话。`);
 		return decision;
 	}
 	bind(agent, selection) {
@@ -3171,8 +3175,38 @@ var HarnessService = class extends Service {
 	}
 	refusal(agent, selection) {
 		const binding = this.bindingOf(agent.session);
-		if (binding === null || sameSelection(binding, selection)) return void 0;
+		if (binding === null || sameSelection(binding, selection) || this.isStaleEffortClear(binding, selection)) return void 0;
 		return { reason: `当前会话已锁定为 ${this.engineName(binding.engine)} · ${routeText(binding)}。请带历史新建会话来切换。` };
+	}
+	/** A bound effort may be dropped once the live catalog no longer advertises it. */
+	isStaleEffortClear(binding, selection) {
+		if (binding.provider !== selection.provider || binding.model !== selection.model) return false;
+		if (binding.reasoningEffort === void 0 || selection.reasoningEffort !== void 0) return false;
+		const listed = this.engineForProvider(binding.provider)?.routes[binding.provider]?.models.find((model) => model.id === binding.model);
+		return listed !== void 0 && !(listed.efforts ?? []).includes(binding.reasoningEffort);
+	}
+	/** Clear an Agent's effort after the live catalog stops advertising it. */
+	async clearStaleEffortSelection(provider) {
+		for (const agent of this.owner.agents.list()) {
+			let current;
+			try {
+				current = agent.model.current();
+			} catch {
+				continue;
+			}
+			if (current === void 0 || current.provider !== provider || current.reasoningEffort === void 0) continue;
+			try {
+				if (await this.selectionAvailable(current)) continue;
+				const latest = agent.model.current();
+				if (latest === void 0 || latest.provider !== current.provider || latest.model !== current.model || latest.reasoningEffort !== current.reasoningEffort) continue;
+				agent.model.select({
+					provider: current.provider,
+					model: current.model
+				});
+			} catch (error) {
+				this.owner.logger.warn("harness: could not clear stale reasoning effort for %s/%s: %o", current.provider, current.model, error);
+			}
+		}
 	}
 	sessionDefaults() {
 		const value = this.config.sessionDefaults?.get();

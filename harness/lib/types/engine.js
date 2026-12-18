@@ -383,8 +383,10 @@ export class EngineRoute {
             throw stepFailure('HARNESS_ANSWER_MODE_RESTRICTED', restrictedMessage(name, policy.mode));
         }
         const binding = this.records.bindingOf(agent.session);
+        const clearedEffort = binding !== null && binding.reasoningEffort !== undefined && options.reasoningEffort === undefined
+            && !(this.engine.routes[options.provider]?.models.find(model => model.id === options.model)?.efforts ?? []).includes(binding.reasoningEffort);
         if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider
-            || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort))) {
+            || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort && !clearedEffort))) {
             throw stepFailure('HARNESS_MODEL_LOCKED', `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
         }
         const recorded = this.records.conversationOf(agent.session, this.engine.id);
