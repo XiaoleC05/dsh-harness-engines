@@ -163,7 +163,8 @@ describe('ACP session model catalog', () => {
     }, policy)
     expect(rows?.map(model => model.id)).toEqual(['custom_provider:demo/MiniMax-M5', 'custom_provider:demo/MiniMax-M3.1-Flash'])
     expect(rows?.[0]).toMatchObject({ name: 'MiniMax-M5', default: false, contextWindow: 1000000, efforts: ['low', 'high', 'default'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
-    expect(rows?.[1]).toMatchObject({ name: 'MiniMax-M3.1-Flash', default: true, contextWindow: 1000000, efforts: ['default', 'low', 'high'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
+    expect(rows?.[1]).toMatchObject({ name: 'MiniMax-M3.1-Flash', default: true, contextWindow: 1000000, efforts: [], inputModalities: ['text', 'image'] })
+    expect(rows?.[1]?.defaultEffort).toBeUndefined()
   })
 
   it('keeps MiniMax built-ins when no custom provider is advertised', () => {

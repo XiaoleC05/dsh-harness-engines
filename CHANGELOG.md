@@ -2,6 +2,12 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.31 — 2026-12-18
+
+- 修复 MiniMax Code 选择推理强度 max 后报 `Invalid params: Thinking effort is not advertised for the selected model: max` 的问题。ACP 在选中 `custom_provider:*` 模型后会移除 `thinkingEffort` configOption，alpha.30 却从静态回退继承 6 档并让 DSH 显示；现在 `acpModelsFromSession` 对 `custom_provider:*` 模型不再继承 efforts（若有 `thinking.effortOptions` 才使用），bundle 的 4 个 CC Switch 静态回退也不带 efforts/defaultEffort。
+- Harness 监听 `llm/models-updated`：当目录不再广告某 Agent 已选中的 reasoning effort 时自动清除该 Agent 的 effort 选择；已绑定会话允许仅移除失效 effort 而不改变 provider/model，guardStep/runTurn/refusal 保留绑定但放行该清理。agentDefaultModel 若保存了不再支持的 effort 也会回写为无 effort。
+- 新增集成测试：在 live catalog 中先给自定义模型 `low,max` efforts，绑定到 max，再移除 effortOptions；断言选择被清掉、绑定保留、下一轮实际以无 effort 成功启动并由 mock 返回。全套 320 passed / 5 skipped。
+
 ## 0.3.0-alpha.30 — 2026-12-18
 
 - 让 MiniMax Code 模型菜单与 CC Switch 的模型配置一致：ACP `availableModels` 中若带 `_meta.minimax-code/model.providerId=custom_provider:*`（CC Switch 自定义供应商），只保留这些自定义供应商模型，不再混入 5 个 MiniMax 内置模型；当前本机显示 4 项：MiniMax-M4、MiniMax-M3.1-Flash、MiniMax-M3、MiniMax-M4-Highspeed。

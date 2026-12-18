@@ -235,9 +235,11 @@ export function apply(ctx, config) {
                     const current = service?.currentSelection?.();
                     if (current === undefined || current.provider !== providerName || typeof current.model !== 'string')
                         return;
-                    if (liveModels?.some(model => model.id === current.model) === true)
+                    const listed = liveModels?.find(model => model.id === current.model);
+                    const effort = typeof current.reasoningEffort === 'string' ? current.reasoningEffort : undefined;
+                    if (listed !== undefined && (effort === undefined || (listed.efforts ?? []).includes(effort)))
                         return;
-                    const chosen = liveModels?.find(model => model.default === true) ?? liveModels?.[0];
+                    const chosen = listed ?? liveModels?.find(model => model.default === true) ?? liveModels?.[0];
                     if (chosen === undefined || typeof service?.saveSelection !== 'function')
                         return;
                     repairingDefault = true;

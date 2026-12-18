@@ -435,6 +435,45 @@ describe('harness ACP engine', () => {
     expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M5')
   })
 
+  it('clears a bound stale reasoning effort after the live catalog drops it', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-stale-effort-')
+    const file = join(dir, 'models.json')
+    const snapshot = (efforts: readonly string[]) => ({
+      currentModelId: 'custom_provider:demo/MiniMax-M5',
+      availableModels: [{
+        modelId: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5',
+        _meta: { 'minimax-code/model': { providerId: 'custom_provider:demo', contextLimit: 1000000, ...efforts.length === 0 ? {} : { thinking: { effortOptions: [...efforts], defaultEffort: 'low' } } } },
+      }],
+    })
+    writeFileSync(file, JSON.stringify(snapshot(['low', 'max'])))
+    const { ctx, create } = await rig({
+      env: { MOCK_ACP_MODELS_FILE: file, MOCK_MODELS: 'custom_provider:demo/MiniMax-M5' },
+      model: 'custom_provider:demo/MiniMax-M5',
+      engine: {
+        modelsFromAcp: true, modelCatalogWatchFile: file,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5', default: true, contextWindow: 1000000, efforts: ['low', 'high', 'max'], defaultEffort: 'low' },
+        ] } },
+      },
+    })
+    let efforts: string[] = []
+    for (let attempt = 0; attempt < 100; attempt++) {
+      efforts = (await ctx.llm.resolveModelInfo('mock', 'custom_provider:demo/MiniMax-M5')).reasoning?.efforts.map(effort => String(effort.id)) ?? []
+      if (efforts.join(',') === 'low,max') break
+      await sleep(100)
+    }
+    expect(efforts).toEqual(['low', 'max'])
+    const { agent } = await create('acp-stale-effort', 'max')
+    await ctx.harness.lockSelection(agent)
+    expect(ctx.harness.bindingOf(agent.session)).toMatchObject({ provider: 'mock', model: 'custom_provider:demo/MiniMax-M5', reasoningEffort: 'max' })
+    writeFileSync(file, JSON.stringify(snapshot([])))
+    for (let attempt = 0; attempt < 100 && agent.model.current()?.reasoningEffort !== undefined; attempt++) await sleep(100)
+    expect(agent.model.current()?.reasoningEffort).toBeUndefined()
+    expect(ctx.harness.bindingOf(agent.session)?.reasoningEffort).toBe('max')
+    await send(agent, 'hello')
+    expect(textOf(assistants(agent)[0])).toBe('turn 1: hello model=custom_provider:demo/MiniMax-M5 effort=-')
+  })
+
   it('keeps the configured fallback when an ACP session advertises no models', { timeout: TIMEOUT }, async () => {
     const dir = directory('dsh-acp-live-models-empty-')
     const file = join(dir, 'models.json')

@@ -548,22 +548,14 @@
               # CC Switch's custom provider is the authoritative MiniMax list; keep these four as the pre-probe fallback.
               - id: custom_provider:mini-max-payg/MiniMax-M4
                 name: MiniMax-M4
-                efforts: [default, low, medium, high, xhigh, max]
-                defaultEffort: default
                 inputModalities: [text, image]
               - id: custom_provider:mini-max-payg/MiniMax-M3.1-Flash
                 name: MiniMax-M3.1-Flash
                 default: true
-                efforts: [default, low, medium, high, xhigh, max]
-                defaultEffort: default
                 inputModalities: [text, image]
               - id: custom_provider:mini-max-payg/MiniMax-M3
                 name: MiniMax-M3
-                efforts: [default, low, medium, high, xhigh, max]
-                defaultEffort: default
                 inputModalities: [text, image]
               - id: custom_provider:mini-max-payg/MiniMax-M4-Highspeed
                 name: MiniMax-M4-Highspeed
-                efforts: [default, low, medium, high, xhigh, max]
-                defaultEffort: default
                 inputModalities: [text, image]

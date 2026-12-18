@@ -330,6 +330,10 @@ export declare class HarnessService extends Service {
     private guardStep;
     private bind;
     private refusal;
+    /** A bound effort may be dropped once the live catalog no longer advertises it. */
+    private isStaleEffortClear;
+    /** Clear an Agent's effort after the live catalog stops advertising it. */
+    private clearStaleEffortSelection;
     private sessionDefaults;
     private selectionAvailable;
     /** Validate a defaults document saved from the engine console. */
