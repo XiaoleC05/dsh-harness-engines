@@ -1,6 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.26`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.27`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.27 — 2026-12-18
+
+- 修复新会话模型菜单里「模型显示 M3.1-Flash、引擎却显示 DeepSeek Harness」的错配：引擎行、引擎面板、会话头和模型可见范围现在合并缓存的 `catalog.engines` 与实时 `harnessEngines` 投影（实时候选覆盖同 id 字段）；catalog 缺项时可从实时投影补齐 MiniMax Code 等引擎。
+- 模型可见范围同样使用合并后的引擎目录，不再因过期目录把 MiniMax Code 归到原生引擎；roster 刷新失败时保留上次成功的引擎目录，避免清空。
+- 回归测试覆盖「catalog 的 engines 只有原生行、实时投影包含 Claude Code」时引擎行显示 Claude Code、引擎列表仍能选到它，以及合并去重和可见 provider 计算。
 
 ## 0.3.0-alpha.26 — 2026-12-18
 

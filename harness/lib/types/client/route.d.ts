@@ -73,6 +73,13 @@ export type EnginePick = {
  */
 export declare function activeEngine(engines: readonly EngineChoice[], provider: string | undefined): EngineChoice | undefined;
 /**
+ * Join engine lists without dropping a live row while a cached catalog lags behind.
+ * Later lists override field values for the same engine id.
+ * @param lists - engine lists in increasing freshness order.
+ * @returns unique engines in first-seen order.
+ */
+export declare function mergeEngineChoices(...lists: readonly (readonly EngineChoice[] | undefined)[]): readonly EngineChoice[];
+/**
  * Provider ids the model menu lists for the active engine.
  * DeepSeek Harness lists every group that no external engine owns.
  * @param engines - roster from `harnessEngines`, or undefined before that projection arrives.

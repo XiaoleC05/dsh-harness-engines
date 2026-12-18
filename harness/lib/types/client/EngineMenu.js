@@ -2,7 +2,7 @@ import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-run
 /** Engine row and engine list inside the composer model menu. */
 import { useState } from 'react';
 import { IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
-import { ENGINE_PANE_KEY, activeEngine, pickEngine, routeDetails } from "./route.js";
+import { ENGINE_PANE_KEY, activeEngine, mergeEngineChoices, pickEngine, routeDetails } from "./route.js";
 import css from './EngineMenu.module.css';
 import { Tooltip } from "./Tooltip.js";
 function LockMark() {
@@ -19,7 +19,7 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
     const recorded = useProjection('modelSelection')?.next ?? null;
     const lock = useProjection('modelSelectionLock');
     const catalog = useCatalog(value => value);
-    const engines = catalog?.engines ?? roster?.engines ?? [];
+    const engines = mergeEngineChoices(catalog?.engines, roster?.engines);
     const lockPending = lock === undefined;
     const sessionLocked = lock?.selection != null;
     // A blank Session inherits the Host default without a model/selection record.
@@ -52,7 +52,7 @@ export function EnginePane({ useProjection, useCatalog, locked: hostLocked, dism
     const lockPending = lock === undefined;
     const sessionLocked = lock?.selection != null;
     const selection = lockPending ? null : lock?.selection ?? recorded ?? catalog?.default ?? null;
-    const engines = catalog?.engines ?? roster?.engines ?? [];
+    const engines = mergeEngineChoices(catalog?.engines, roster?.engines);
     const groups = catalog?.groups ?? [];
     const details = routeDetails({ engines, selection, groups });
     const active = activeEngine(engines, selection?.provider);

@@ -2,7 +2,7 @@ import { jsx as _jsx, Fragment as _Fragment, jsxs as _jsxs } from "react/jsx-run
 /** 会话标题仅保留路由，活动由原生面板管理。 */
 import { useEffect, useRef, useState } from 'react';
 import { IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client';
-import { routeDetails } from "./route.js";
+import { mergeEngineChoices, routeDetails } from "./route.js";
 import css from './SessionRouteLabel.module.css';
 import { Tooltip } from "./Tooltip.js";
 /** A fresh identity on every plugin reload forces the lock effect to clean up stale DOM state. */
@@ -20,7 +20,7 @@ function useSessionRoute({ sessionId, useProjection, useSession, useSessions, us
 export function SessionRouteLabel(props) {
     const roster = props.useProjection('harnessEngines');
     const route = useSessionRoute(props);
-    const engines = route.engines ?? roster?.engines;
+    const engines = mergeEngineChoices(route.engines, roster?.engines);
     const details = routeDetails({ ...route, engines });
     const noticeSeq = useRef(0);
     const [lockNotice, setLockNotice] = useState(null);
