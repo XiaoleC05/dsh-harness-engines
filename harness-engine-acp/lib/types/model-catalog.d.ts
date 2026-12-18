@@ -76,7 +76,9 @@ export interface AcpCatalogFallback {
 /**
  * Normalize an ACP `models` catalog from session/new or session/load into route rows.
  * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
- * unknown models inherit effort, effort default, context, and modality policy from the route's static rows.
+ * when it advertises `custom_provider:*` entries (CC Switch configured providers), only those rows are returned so
+ * built-in MiniMax models do not pollute the CC Switch-configured list. Unknown models inherit effort, effort default,
+ * context, and modality policy from the route's static rows.
  * @param value - raw ACP `models` object.
  * @param fallback - configured route rows used for policy and unchanged defaults.
  * @returns normalized rows, or undefined when the agent advertised no usable model.

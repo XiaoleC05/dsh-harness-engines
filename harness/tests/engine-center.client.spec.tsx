@@ -517,7 +517,7 @@ describe('engine center', () => {
       expect(dictionary['center.engine.minimax-code.intro']).toContain('0.8.9')
       expect(dictionary['center.engine.minimax-code.intro']).toContain('permissionMode')
       expect(dictionary['center.engine.minimax-code.intro']).toMatch(/DSH/u)
-      expect(dictionary['center.engine.minimax-code.feature.2']).toContain('minimax/MiniMax-M3.1-Flash')
+      expect(dictionary['center.engine.minimax-code.feature.2']).toContain('custom_provider:mini-max-payg/MiniMax-M3.1-Flash')
       expect(dictionary['center.engine.minimax-code.feature.2']).toContain('thinkingEffort')
       expect(dictionary['center.engine.minimax-code.feature.3']).toContain('end_turn')
       expect(dictionary['center.engine.minimax-code.limit.1']).toContain('permissionMode')

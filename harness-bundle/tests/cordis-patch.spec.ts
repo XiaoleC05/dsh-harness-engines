@@ -218,7 +218,7 @@ describe('harness bundle routes', () => {
       .toMatch(/^ {16}default: true\s*$/mu)
   })
 
-  it('adds MiniMax Code as a node-launched ACP engine whose live ACP catalog falls back to the configured nine models', () => {
+  it('adds MiniMax Code as a node-launched ACP engine whose live ACP catalog falls back to the configured CC Switch custom models', () => {
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     const rows = patch.split(/^ {4}- id: /mu).slice(1)
     const row = rows.find(item => /^harness-engine-minimax-code\s*\r?\n/u.test(item))!
@@ -233,15 +233,15 @@ describe('harness bundle routes', () => {
     expect(row).toMatch(/^ {8}modelCatalogWatchFile: '~\/\.minimax\/config\.yaml'\s*$/mu)
     expect(row).not.toMatch(/^\s+modelArgs:/mu)
     const ids = [...row.matchAll(/^ {14}- id: (\S+)\s*$/gmu)].map(match => match[1])
-    expect(ids).toEqual(['minimax/MiniMax-M4', 'minimax/DeepSeek-Flash', 'minimax/MiniMax-M3.1-Flash', 'minimax/MiniMax-M3#none-thinking', 'minimax/MiniMax-M3#thinking', 'custom_provider:mini-max-payg/MiniMax-M4', 'custom_provider:mini-max-payg/MiniMax-M3.1-Flash', 'custom_provider:mini-max-payg/MiniMax-M3', 'custom_provider:mini-max-payg/MiniMax-M4-Highspeed'])
+    expect(ids).toEqual(['custom_provider:mini-max-payg/MiniMax-M4', 'custom_provider:mini-max-payg/MiniMax-M3.1-Flash', 'custom_provider:mini-max-payg/MiniMax-M3', 'custom_provider:mini-max-payg/MiniMax-M4-Highspeed'])
     const names = [...row.matchAll(/^ {16}name: ([^\r\n]+?)\s*$/gmu)].map(match => match[1])
-    expect(names).toEqual(['M4', 'DeepSeek-Flash-1214', 'M3.1-Flash', 'M3', 'M3 · thinking', 'MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3', 'MiniMax-M4-Highspeed'])
-    expect([...row.matchAll(/^ {16}efforts: \[default, low, medium, high, xhigh, max\]\s*$/gmu)]).toHaveLength(9)
-    expect([...row.matchAll(/^ {16}defaultEffort: default\s*$/gmu)]).toHaveLength(9)
-    expect([...row.matchAll(/^ {16}inputModalities: \[text, image\]\s*$/gmu)]).toHaveLength(9)
+    expect(names).toEqual(['MiniMax-M4', 'MiniMax-M3.1-Flash', 'MiniMax-M3', 'MiniMax-M4-Highspeed'])
+    expect([...row.matchAll(/^ {16}efforts: \[default, low, medium, high, xhigh, max\]\s*$/gmu)]).toHaveLength(4)
+    expect([...row.matchAll(/^ {16}defaultEffort: default\s*$/gmu)]).toHaveLength(4)
+    expect([...row.matchAll(/^ {16}inputModalities: \[text, image\]\s*$/gmu)]).toHaveLength(4)
     expect(row).not.toMatch(/^\s+contextWindow:/mu)
     expect([...row.matchAll(/^ {16}default: true\s*$/gmu)]).toHaveLength(1)
-    expect(row.split(/^ {14}- id: minimax\/MiniMax-M3\.1-Flash\s*$/mu)[1]!.split(/^ {14}- id: /mu)[0]!)
+    expect(row.split(/^ {14}- id: custom_provider:mini-max-payg\/MiniMax-M3\.1-Flash\s*$/mu)[1]!.split(/^ {14}- id: /mu)[0]!)
       .toMatch(/^ {16}default: true\s*$/mu)
   })
 })

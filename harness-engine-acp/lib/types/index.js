@@ -226,6 +226,38 @@ export function apply(ctx, config) {
             const [providerName, primary] = entry;
             const watchFile = resolved.modelCatalogWatchFile === undefined ? undefined : expandCatalogPath(resolved.modelCatalogWatchFile);
             let lastCatalogKey = modelCatalogKey(primary.models);
+            let repairingDefault = false;
+            const repairStaleDefault = () => {
+                if (repairingDefault)
+                    return;
+                try {
+                    const service = ctx.get('agentDefaultModel');
+                    const current = service?.currentSelection?.();
+                    if (current === undefined || current.provider !== providerName || typeof current.model !== 'string')
+                        return;
+                    if (liveModels?.some(model => model.id === current.model) === true)
+                        return;
+                    const chosen = liveModels?.find(model => model.default === true) ?? liveModels?.[0];
+                    if (chosen === undefined || typeof service?.saveSelection !== 'function')
+                        return;
+                    repairingDefault = true;
+                    void Promise.resolve(service.saveSelection({
+                        provider: providerName, model: chosen.id,
+                        ...chosen.defaultEffort === undefined ? {} : { reasoningEffort: chosen.defaultEffort },
+                    })).then(() => {
+                        repairingDefault = false;
+                        for (const provider of Object.keys(routes))
+                            ctx.emit('llm/models-updated', provider);
+                    }, (error) => {
+                        repairingDefault = false;
+                        ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not repair stale default model: %o`, error);
+                    });
+                }
+                catch (error) {
+                    repairingDefault = false;
+                    ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not inspect the default model: %o`, error);
+                }
+            };
             const ingest = (raw) => {
                 if (disposed)
                     return;
@@ -233,6 +265,7 @@ export function apply(ctx, config) {
                 if (derived === undefined)
                     return;
                 liveModels = derived.map(toModelConfig);
+                repairStaleDefault();
                 const next = modelCatalogKey(liveModels);
                 if (next === lastCatalogKey)
                     return;
