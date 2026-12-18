@@ -7,6 +7,6 @@ export interface CollaborationToggleInjected {
     setTeamMode(enabled: boolean): Promise<string | null>;
 }
 export type CollaborationToggleProps = PropsRuntime<'conversation.input.model.options'> & PropsLocale<typeof NS> & InjectFace<CollaborationToggleInjected>;
-/** One visible '协作模式' button in the model/engine list. It toggles directly; locked Sessions stay read-only. */
+/** The '协作模式' row in the model/engine list, using the host's native Switch control. */
 export declare function CollaborationToggle({ sessionId, useProjection, useSession, useSessions, locked, reportFailure, setTeamMode, t, }: CollaborationToggleProps): ReactNode;
 //# sourceMappingURL=CollaborationToggle.d.ts.map

@@ -1,6 +1,11 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.24`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.25`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.25 — 2026-12-18
+
+- 协作模式菜单行改用 `@deepseek-ai/dsh-client-ui-primitives/client` 的原生 `Switch` 控件：去掉文字版「协作模式 开启/关闭」的整行 menuitem，按宿主 TeamModePane 的 row 布局与整行点击/hover 规则排列（标签 + Switch）。
+- Switch 的 `checked` / `disabled` / `aria-checked` 与 `aria-busy` 承接开启、锁定、读取中、保存中和宿主 owner lock；子代理会话隐藏该行，Tooltip 继续说明原因，失败走宿主 reportFailure。
 
 ## 0.3.0-alpha.24 — 2026-12-18
 

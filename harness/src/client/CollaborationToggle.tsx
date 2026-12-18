@@ -4,6 +4,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { NS } from './locales.ts'
 import css from './CollaborationToggle.module.css'
 import { Tooltip } from './Tooltip.tsx'
@@ -16,7 +17,7 @@ export interface CollaborationToggleInjected {
 export type CollaborationToggleProps = PropsRuntime<'conversation.input.model.options'>
   & PropsLocale<typeof NS> & InjectFace<CollaborationToggleInjected>
 
-/** One visible '协作模式' button in the model/engine list. It toggles directly; locked Sessions stay read-only. */
+/** The '协作模式' row in the model/engine list, using the host's native Switch control. */
 export function CollaborationToggle({
   sessionId, useProjection, useSession, useSessions, locked, reportFailure, setTeamMode, t,
 }: CollaborationToggleProps): ReactNode {
@@ -32,11 +33,10 @@ export function CollaborationToggle({
   const loading = team === undefined || lock === undefined
   const disabled = locked || pending || loading || sessionLocked
   const enabled = team?.enabled === true
-  const stateText = sessionLocked ? t('team.lockedShort') : loading ? t('team.loadingShort') : pending ? t('team.saving') : enabled ? t('team.on') : t('team.off')
-  const toggle = (): void => {
+  const toggle = (next: boolean): void => {
     if (disabled) return
     setPending(true)
-    void setTeamMode(!enabled).then((error) => {
+    void setTeamMode(next).then((error) => {
       if (error !== null) reportFailure(t('team.failed', { message: error }))
     }, (reason: unknown) => {
       reportFailure(t('team.failed', { message: reason instanceof Error ? reason.message : String(reason) }))
@@ -45,15 +45,14 @@ export function CollaborationToggle({
   const tip = sessionLocked ? t('team.locked') : loading ? t('team.loading') : enabled ? t('team.turnOff') : t('team.turnOn')
   return (
     <Tooltip label={tip} side="right" delayMs={250} maxWidth={300}>
-      <span className={css.tipWrap} role="none">
-        <button type="button" role="menuitem" className={css.row}
-          data-team-state={sessionLocked ? 'locked' : loading ? 'loading' : enabled ? 'on' : 'off'}
-          disabled={disabled} aria-busy={pending || loading || undefined}
-          onClick={toggle}>
-          <span className={css.label}>{t('team.modeLabel')}</span>
-          <span className={css.state}>{stateText}</span>
-        </button>
-      </span>
+      <div className={css.row}
+        data-team-state={sessionLocked ? 'locked' : loading ? 'loading' : enabled ? 'on' : 'off'}
+        aria-busy={pending || loading || undefined}>
+        <span className={css.label}>{t('team.modeLabel')}</span>
+        <Switch className={css.toggle} checked={enabled} disabled={disabled}
+          label={t('team.toggle', { state: enabled ? t('team.on') : t('team.off') })}
+          onChange={toggle} />
+      </div>
     </Tooltip>
   )
 }
