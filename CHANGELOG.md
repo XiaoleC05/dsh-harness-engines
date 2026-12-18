@@ -2,6 +2,11 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.25 — 2026-12-18
+
+- 协作模式菜单行改用 `@deepseek-ai/dsh-client-ui-primitives/client` 的原生 `Switch` 控件：去掉文字版「协作模式 开启/关闭」的整行 menuitem，按宿主 TeamModePane 的 row 布局与整行点击/hover 规则排列（标签 + Switch）。
+- Switch 的 `checked` / `disabled` / `aria-checked` 与 `aria-busy` 承接开启、锁定、读取中、保存中和宿主 owner lock；子代理会话隐藏该行，Tooltip 继续说明原因，失败走宿主 reportFailure。
+
 ## 0.3.0-alpha.24 — 2026-12-18
 
 - 锁定后的宿主模型选择按钮恢复原生悬停按钮框和 Tab 焦点（移除 `pointer-events:none`、`tabIndex=-1` 与 blur），文字和徽章保持原色；仍以捕获阶段拦截 click/Enter/Space，不打开模型菜单。

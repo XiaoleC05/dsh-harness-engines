@@ -29,43 +29,51 @@ function props(options: { enabled?: boolean; locked?: boolean; lockPending?: boo
   } as unknown as CollaborationToggleProps
 }
 
-it('renders a visible 协作模式 option row and toggles when clicked', async () => {
+it('renders a native Switch in the 协作模式 row and toggles it', async () => {
   const setTeamMode = vi.fn(async () => null as string | null)
-  render(<CollaborationToggle {...props({ enabled: false, setTeamMode })} />)
-  const row = screen.getByRole('menuitem') as HTMLButtonElement
-  expect(row.textContent).toBe('协作模式关闭')
+  const view = render(<CollaborationToggle {...props({ enabled: false, setTeamMode })} />)
+  const row = view.container.querySelector('[data-team-state]') as HTMLElement
+  const toggle = screen.getByRole('switch') as HTMLButtonElement
+  expect(screen.queryByRole('menuitem')).toBeNull()
+  expect(row.textContent).toBe('协作模式')
   expect(row.getAttribute('data-team-state')).toBe('off')
-  expect(row.disabled).toBe(false)
-  expect(row.hasAttribute('title')).toBe(false)
-  fireEvent.pointerEnter(row.parentElement!)
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(toggle.getAttribute('aria-label')).toBe('协作模式：关闭')
+  expect(toggle.disabled).toBe(false)
+  expect(toggle.hasAttribute('title')).toBe(false)
+  fireEvent.pointerEnter(row)
   await waitFor(() => expect(screen.getByRole('tooltip').textContent).toBe(zh['team.turnOn']))
-  fireEvent.pointerLeave(row.parentElement!)
+  fireEvent.pointerLeave(row)
   await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
-  fireEvent.click(row)
+  fireEvent.click(toggle)
   await waitFor(() => expect(setTeamMode).toHaveBeenCalledExactlyOnceWith(true))
-  await waitFor(() => expect(row.disabled).toBe(false))
+  await waitFor(() => expect(toggle.disabled).toBe(false))
   cleanup()
-  render(<CollaborationToggle {...props({ enabled: true, setTeamMode })} />)
-  const on = screen.getByRole('menuitem') as HTMLButtonElement
-  expect(on.textContent).toBe('协作模式开启')
-  expect(on.getAttribute('data-team-state')).toBe('on')
-  fireEvent.click(on)
+  const onView = render(<CollaborationToggle {...props({ enabled: true, setTeamMode })} />)
+  const onRow = onView.container.querySelector('[data-team-state]') as HTMLElement
+  const onSwitch = screen.getByRole('switch') as HTMLButtonElement
+  expect(onRow.getAttribute('data-team-state')).toBe('on')
+  expect(onSwitch.getAttribute('aria-checked')).toBe('true')
+  expect(onSwitch.getAttribute('aria-label')).toBe('协作模式：开启')
+  fireEvent.click(onSwitch)
   await waitFor(() => expect(setTeamMode).toHaveBeenLastCalledWith(false))
 })
 
-it('shows 已锁定 and disables the row after the Session is locked', async () => {
+it('disables the native Switch when the Session is locked', async () => {
   for (const enabled of [true, false]) {
     const view = props({ locked: true, enabled })
-    render(<CollaborationToggle {...view} />)
-    const row = screen.getByRole('menuitem') as HTMLButtonElement
-    expect(row.textContent).toBe('协作模式已锁定')
-    expect(row.disabled).toBe(true)
-    expect(row.hasAttribute('title')).toBe(false)
+    const { container } = render(<CollaborationToggle {...view} />)
+    const row = container.querySelector('[data-team-state]') as HTMLElement
+    const toggle = screen.getByRole('switch') as HTMLButtonElement
+    expect(row.textContent).toBe('协作模式')
     expect(row.getAttribute('data-team-state')).toBe('locked')
-    fireEvent.pointerEnter(row.parentElement!)
+    expect(toggle.disabled).toBe(true)
+    expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
+    expect(toggle.hasAttribute('title')).toBe(false)
+    fireEvent.pointerEnter(row)
     await waitFor(() => expect(screen.getByRole('tooltip').textContent).toBe(zh['team.locked']))
-    fireEvent.pointerLeave(row.parentElement!)
-    fireEvent.click(row)
+    fireEvent.pointerLeave(row)
+    fireEvent.click(toggle)
     expect(view.setTeamMode).not.toHaveBeenCalled()
     cleanup()
   }
@@ -73,40 +81,47 @@ it('shows 已锁定 and disables the row after the Session is locked', async () 
 
 it('waits without enabling writes while the teamwork or lock projection is pending', () => {
   const hidden = props({ hidden: true })
-  render(<CollaborationToggle {...hidden} />)
-  const loading = screen.getByRole('menuitem') as HTMLButtonElement
-  expect(loading.textContent).toContain('读取中')
-  expect(loading.disabled).toBe(true)
-  expect(loading.getAttribute('data-team-state')).toBe('loading')
-  fireEvent.click(loading)
+  const hiddenView = render(<CollaborationToggle {...hidden} />)
+  const loadingRow = hiddenView.container.querySelector('[data-team-state]') as HTMLElement
+  const loadingSwitch = screen.getByRole('switch') as HTMLButtonElement
+  expect(loadingRow.textContent).toBe('协作模式')
+  expect(loadingRow.getAttribute('data-team-state')).toBe('loading')
+  expect(loadingRow.getAttribute('aria-busy')).toBe('true')
+  expect(loadingSwitch.disabled).toBe(true)
+  expect(loadingSwitch.getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(loadingSwitch)
   expect(hidden.setTeamMode).not.toHaveBeenCalled()
   cleanup()
   const lockPending = props({ enabled: true, lockPending: true })
-  render(<CollaborationToggle {...lockPending} />)
-  const pending = screen.getByRole('menuitem') as HTMLButtonElement
-  expect(pending.disabled).toBe(true)
-  fireEvent.click(pending)
+  const pendingView = render(<CollaborationToggle {...lockPending} />)
+  const pendingRow = pendingView.container.querySelector('[data-team-state]') as HTMLElement
+  const pendingSwitch = screen.getByRole('switch') as HTMLButtonElement
+  expect(pendingRow.getAttribute('data-team-state')).toBe('loading')
+  expect(pendingRow.getAttribute('aria-busy')).toBe('true')
+  expect(pendingSwitch.disabled).toBe(true)
+  fireEvent.click(pendingSwitch)
   expect(lockPending.setTeamMode).not.toHaveBeenCalled()
 })
 
 it('hides the row for subagent Sessions and respects the host owner lock', () => {
   for (const variant of [{ subagent: true }, { listed: true }]) {
     render(<CollaborationToggle {...props(variant)} />)
-    expect(screen.queryByRole('menuitem')).toBeNull()
+    expect(screen.queryByRole('switch')).toBeNull()
     cleanup()
   }
   const hostLocked = props({ hostLocked: true })
   render(<CollaborationToggle {...hostLocked} />)
-  const row = screen.getByRole('menuitem') as HTMLButtonElement
-  expect(row.disabled).toBe(true)
-  fireEvent.click(row)
+  const toggle = screen.getByRole('switch') as HTMLButtonElement
+  expect(toggle.disabled).toBe(true)
+  fireEvent.click(toggle)
   expect(hostLocked.setTeamMode).not.toHaveBeenCalled()
 })
 
 it('keeps the visible state and reports the failure when saving fails', async () => {
   const view = props({ enabled: false, setTeamMode: vi.fn(async () => 'team/locked: leave this Session') })
   render(<CollaborationToggle {...view} />)
-  fireEvent.click(screen.getByRole('menuitem'))
+  fireEvent.click(screen.getByRole('switch'))
   await waitFor(() => expect(view.reportFailure).toHaveBeenCalledWith('无法保存协作模式：team/locked: leave this Session'))
-  expect(screen.getByRole('menuitem').textContent).toBe('协作模式关闭')
+  expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false')
+  expect((screen.getByRole('switch') as HTMLButtonElement).disabled).toBe(false)
 })
