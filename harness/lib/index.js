@@ -910,11 +910,15 @@ function entryNear(start, needle) {
 }
 //#endregion
 //#region lib/types/context-window.js
-/** Preserve exact capacities in the selector badge, including non-round context limits. */
+/** Compact context badge: whole K or M units, no decimal places. */
 function formatContextWindow(tokens) {
-	if (tokens >= 1e6 && tokens % 1e6 === 0) return `${tokens / 1e6}M`;
-	if (tokens >= 1e3 && tokens % 1e3 === 0) return `${tokens / 1e3}K`;
-	return `${tokens} tokens`;
+	if (!Number.isFinite(tokens) || tokens < 0) return "0";
+	if (tokens >= 1e6) return `${Math.round(tokens / 1e6)}M`;
+	if (tokens >= 1e3) {
+		const kilo = Math.round(tokens / 1e3);
+		return kilo >= 1e3 ? "1M" : `${kilo}K`;
+	}
+	return `${Math.round(tokens)} tokens`;
 }
 //#endregion
 //#region lib/types/engine.js

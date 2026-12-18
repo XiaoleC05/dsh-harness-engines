@@ -2,6 +2,12 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.20 — 2026-12-18
+
+- 上下文容量徽标改为整数 K/M（如 1048576 → `1M`、262144 → `262K`），不再显示原始 token 数和精确小数；模型设置的上下文窗口也用同样的整数单位。徽标解析继续兼容旧精确格式。
+- 同步 Kimi Code 的本地模型清单到 6 个当前模型（K2.8 Preview、K2.7 Code Highspeed、K3、K3-256k、K3.1 Pro、K3.1 Pro Highspeed）；K2.7 Code Highspeed 与 K3-256k 的上下文更正为 262144（262K），默认模型改为 Kimi CLI 当前的 K2.8 Preview，并补齐推理档位。
+- Kimi Code 403「当前订阅无权使用 Kimi Code」是服务端订阅权限拒绝（默认模型同样复现），不是 DSH 调用或模型映射错误；界面会保留原始错误。
+
 ## 0.3.0-alpha.19 — 2026-12-18
 
 - 使模型菜单的「协作模式」行对齐原生 `.cell`：13px/20px 字体、右对齐值、原生 hover/focus 背景、同圆角与内边距；「已锁定」保留 disabled 语义但不再整行灰化，与相邻模型/引擎条目一致。

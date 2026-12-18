@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）、Grok Build（ACP）、OpenCode（ACP）、Oh My Pi（ACP）、Kimi Code（ACP）、MiniMax Code（ACP）或 ZCode（ACP 适配器），并在首轮后锁定引擎和模型。
 
-> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.19（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
+> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.20（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
 |---|---|---|
@@ -15,13 +15,13 @@
 
 ## 安装与升级
 
-本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.19`，必须同时带齐六个资产：
+本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.20`，必须同时带齐六个资产：
 
-- `dsh-harness-bundle-0.3.0-alpha.19.tgz`
-- `dsh-harness-0.3.0-alpha.19.tgz`
-- `dsh-harness-engine-acp-0.3.0-alpha.19.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.19.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.19.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.19.tgz`
+- `dsh-harness-bundle-0.3.0-alpha.20.tgz`
+- `dsh-harness-0.3.0-alpha.20.tgz`
+- `dsh-harness-engine-acp-0.3.0-alpha.20.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.20.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.20.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.20.tgz`
 
-六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.19；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
+六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.20；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
 
 六个包均声明 `engines.dsh: ^0.3.0-rc.3`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。手动打包或升级已有桌面 profile 时使用下方的桌面安装与维护命令；发布工具参数见 [docs/RELEASE.md](../../docs/RELEASE.md)。
 
@@ -80,7 +80,7 @@ Antigravity 通过 `PATH` 中的 `agy` 启动器加载 CC Switch 网关配置。
 
 OpenCode 通过 `opencode acp` 接入，模型目录来自 ACP 会话的 `model` 配置项；首次使用先运行 `opencode auth login`，登录状态由 OpenCode CLI 自己管理，本套件不保存其凭据。bundle 的 OpenCode route 通过 `env.OPENCODE_CONFIG_CONTENT` 将 OpenCode 自身 `permission` 的 `edit`、`write`、`bash`、`webfetch` 设为 `ask`（`read` 保持默认允许）；该 route env 作为 OpenCode 子进程的字面覆盖，不依赖外部环境、不影响其他引擎。请求通过 ACP `session/request_permission` 交给 DSH 会话权限预设（`workspace-write` 询问、`danger-full-access` 允许，兜底拒绝）；这是 OpenCode 的工具权限策略，不是 build/plan mode 语义。
 
-Kimi Code 通过 `kimi acp` 接入，用根级 `modelArgs` 的 `-m` 预选模型（`resume: [load]`，不声明 configOptions/efforts/authenticate）；当前按本地 `provider list --json` 预列 K3、K2.7 Coding、K2.7 Coding Highspeed 三个模型。未登录时 ACP `session/new` 会返回 Authentication required，先运行 `kimi login` 或 `kimi acp --login`；ACP 是否接受根级 `-m` 预选与登录后的模型可用性尚未验证。
+Kimi Code 通过 `kimi acp` 接入，用根级 `modelArgs` 的 `-m` 预选模型（`resume: [load]`，不声明 configOptions/efforts/authenticate）；当前按本地 Kimi CLI 配置预列 6 个模型：K2.8 Preview（默认）、K2.7 Code Highspeed、K3、K3-256k、K3.1 Pro、K3.1 Pro Highspeed。未登录时 ACP `session/new` 会返回 Authentication required，先运行 `kimi login` 或 `kimi acp --login`；ACP 是否接受根级 `-m` 预选与登录后的模型可用性尚未验证。
 
 Oh My Pi 通过 `omp --mode acp --approval-mode always-ask` 接入（OMP 19.7.1），支持 ACP `loadSession`、图像与嵌入上下文；`configOptions` 映射 `model` 与 `thinking`：42 个本地模型、默认 `cc-switch-aicode-with/gpt-6.2-sol`，thinking 为 `off/auto/low/medium/high/xhigh/max`、默认 `high`。always-ask 下写工具发出 ACP `session/request_permission`（options allow_once/allow_always/reject_once），由 DSH 权限预设应答；拒绝或取消时 stopReason=end_turn 且文件未写入，纯读工具直接允许、不发权限请求（已用 read-probe.txt 验证）。复用现有本地凭据（`authMethods` id `agent`），默认模型真实 ACP prompt 返回 `end_turn`；其余模型/thinking 组合与 `resume: [load]` 尚未逐一实测。安装/登录命令：`irm https://omp.sh/install.ps1 | iex`、`omp --version`、`omp login`。
 

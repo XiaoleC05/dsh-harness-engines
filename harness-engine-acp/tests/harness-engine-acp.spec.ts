@@ -364,7 +364,7 @@ describe('harness ACP engine', () => {
     expect(rows.map(row => row.name)).toEqual(['Gemini 4 Hydrogen', 'Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon'])
     expect(rows[0]).toMatchObject({ provider: 'mock' })
     expect('contextWindow' in rows[0]!).toBe(false)
-    expect(rows[0]?.badge).toEqual({ text: '1048576 tokens', tone: 'neutral' })
+    expect(rows[0]?.badge).toEqual({ text: '1M', tone: 'neutral' })
     const resolved = await ctx.llm.resolveModelInfo('mock', 'gemini-4-neon')
     expect(resolved.reasoning?.efforts.map(effort => String(effort.id))).toEqual(['low', 'medium', 'high', 'xhigh'])
     const { agent } = await create('acp-catalog-default')

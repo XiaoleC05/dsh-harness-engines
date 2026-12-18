@@ -70,9 +70,12 @@ describe('harness bundle routes', () => {
       'gpt-6.2-astra': 872_000,
       'gpt-6.2-sol': 872_000,
       'deepseek-v4-pro': 1_000_000,
-      'kimi-code/k3': 1_048_576,
       'kimi-code/kimi-for-coding': 1_048_576,
-      'kimi-code/kimi-for-coding-highspeed': 1_048_576,
+      'kimi-code/kimi-for-coding-highspeed': 262_144,
+      'kimi-code/k3': 1_048_576,
+      'kimi-code/k3-256k': 262_144,
+      'kimi-code/k3.1-pro': 1_048_576,
+      'kimi-code/k3.1-pro-highspeed': 1_048_576,
     })
   })
 
@@ -134,7 +137,7 @@ describe('harness bundle routes', () => {
     expect(opencode).not.toMatch(/^\s+modelArgs:/mu)
   })
 
-  it('adds Kimi Code with the three locally advertised models, -m modelArgs, and load resume', () => {
+  it('adds Kimi Code with the six current models, -m modelArgs, and load resume', () => {
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     const row = patch.split(/^ {4}- id: harness-engine-kimi-code\s*$/mu)[1]!.split(/^ {4}- id: /mu)[0]!
     expect(row).toMatch(/^ {6}name: 'dsh-harness-engine-acp'\s*$/mu)
@@ -145,15 +148,14 @@ describe('harness bundle routes', () => {
     expect(row).toMatch(/^ {8}modelArgs:\s*\r?\n {10}insertAt: 0\s*\r?\n {10}model: \['-m', '\{model\}'\]\s*$/mu)
     expect(row).not.toMatch(/^\s+configOptions:/mu)
     expect(row).not.toMatch(/^\s+authenticate:/mu)
-    expect(row).not.toMatch(/^\s+efforts:/mu)
-    expect(row).not.toMatch(/^\s+defaultEffort:/mu)
     expect([...row.matchAll(/^ {14}- id: (\S+)\s*$/gmu)].map(match => match[1])).toEqual([
-      'kimi-code/k3', 'kimi-code/kimi-for-coding', 'kimi-code/kimi-for-coding-highspeed',
+      'kimi-code/kimi-for-coding', 'kimi-code/kimi-for-coding-highspeed', 'kimi-code/k3',
+      'kimi-code/k3-256k', 'kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-highspeed',
     ])
-    expect([...row.matchAll(/^ {16}contextWindow: (\d+)\s*$/gmu)].map(match => match[1])).toEqual(['1048576', '1048576', '1048576'])
-    expect([...row.matchAll(/^ {16}inputModalities: \[text, image\]\s*$/gmu)]).toHaveLength(3)
+    expect([...row.matchAll(/^ {16}contextWindow: (\d+)\s*$/gmu)].map(match => match[1])).toEqual(['1048576', '262144', '1048576', '262144', '1048576', '1048576'])
+    expect([...row.matchAll(/^ {16}inputModalities: \[text, image\]\s*$/gmu)]).toHaveLength(6)
     expect([...row.matchAll(/^ {16}default: true\s*$/gmu)]).toHaveLength(1)
-    expect(row.split(/^ {14}- id: kimi-code\/k3\s*$/mu)[1]!.split(/^ {14}- id: /mu)[0]!)
+    expect(row.split(/^ {14}- id: kimi-code\/kimi-for-coding\s*$/mu)[1]!.split(/^ {14}- id: /mu)[0]!)
       .toMatch(/^ {16}default: true\s*$/mu)
   })
 

@@ -16,7 +16,7 @@ export function contextWindowOf(model) {
     const badge = model?.badge;
     if (badge?.tone !== 'neutral' || typeof badge.text !== 'string')
         return undefined;
-    const match = /^([1-9]\d*)(K|M| tokens)$/u.exec(badge.text);
+    const match = /^([1-9]\d*)(K|M| tokens)$/u.exec(badge.text.trim());
     if (match === null)
         return undefined;
     const tokens = Number(match[1]) * (match[2] === 'M' ? 1_000_000 : match[2] === 'K' ? 1_000 : 1);

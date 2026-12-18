@@ -49,7 +49,7 @@ export function contextWindowOf(model: NamedModel | undefined): number | undefin
   if (capacity !== undefined && Number.isSafeInteger(capacity) && capacity > 0) return capacity
   const badge = model?.badge
   if (badge?.tone !== 'neutral' || typeof badge.text !== 'string') return undefined
-  const match = /^([1-9]\d*)(K|M| tokens)$/u.exec(badge.text)
+  const match = /^([1-9]\d*)(K|M| tokens)$/u.exec(badge.text.trim())
   if (match === null) return undefined
   const tokens = Number(match[1]) * (match[2] === 'M' ? 1_000_000 : match[2] === 'K' ? 1_000 : 1)
   return Number.isSafeInteger(tokens) ? tokens : undefined

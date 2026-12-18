@@ -236,19 +236,41 @@
           kimi-code:
             displayName: Kimi Code
             models:
-              - id: kimi-code/k3
-                name: K3
+              - id: kimi-code/kimi-for-coding
+                name: K2.8 Preview
                 default: true
                 contextWindow: 1048576
                 inputModalities: [text, image]
-              - id: kimi-code/kimi-for-coding
-                name: K2.7 Coding
-                contextWindow: 1048576
-                inputModalities: [text, image]
+                efforts: [low, high, max]
+                defaultEffort: max
               - id: kimi-code/kimi-for-coding-highspeed
-                name: K2.7 Coding Highspeed
+                name: K2.7 Code Highspeed
+                contextWindow: 262144
+                inputModalities: [text, image]
+              - id: kimi-code/k3
+                name: K3 (Retiring Dec 18)
                 contextWindow: 1048576
                 inputModalities: [text, image]
+                efforts: [low, high, max]
+                defaultEffort: high
+              - id: kimi-code/k3-256k
+                name: K3-256k (Retiring Dec 18)
+                contextWindow: 262144
+                inputModalities: [text, image]
+                efforts: [low, high, max]
+                defaultEffort: high
+              - id: kimi-code/k3.1-pro
+                name: K3.1 Pro
+                contextWindow: 1048576
+                inputModalities: [text, image]
+                efforts: [low, high, max]
+                defaultEffort: high
+              - id: kimi-code/k3.1-pro-highspeed
+                name: K3.1 Pro Highspeed 2x Usage Cost
+                contextWindow: 1048576
+                inputModalities: [text, image]
+                efforts: [low, high, max]
+                defaultEffort: high
     - id: harness-engine-zcode
       name: 'dsh-harness-engine-acp'
       config:
