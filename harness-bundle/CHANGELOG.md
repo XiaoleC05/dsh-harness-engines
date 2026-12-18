@@ -1,6 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.23`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.24`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.24 — 2026-12-18
+
+- 锁定后的宿主模型选择按钮恢复原生悬停按钮框和 Tab 焦点（移除 `pointer-events:none`、`tabIndex=-1` 与 blur），文字和徽章保持原色；仍以捕获阶段拦截 click/Enter/Space，不打开模型菜单。
+- 点击或键盘激活锁定按钮时，用原生 Toast（warning 图标，约 4 秒）提示「引擎和模型已锁定。需要切换时，可带着历史记录新建会话。」，提示以 `[data-composer-card]` 为锚点；解锁时提示随锁定状态清除。
+- 保留 `aria-disabled` 和 observer 重封；解锁时恢复原 aria 状态。热重载时清理 alpha.23 遗留的 `pointer-events:none` 与 `tabindex=-1`，无需退出当前会话。
 
 ## 0.3.0-alpha.23 — 2026-12-18
 

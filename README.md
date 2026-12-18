@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）、Grok Build（ACP）、OpenCode（ACP）、Oh My Pi（ACP）、Kimi Code（ACP）、MiniMax Code（ACP）或 ZCode（ACP 适配器），并在首轮后锁定引擎和模型。
 
-> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.23（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
+> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.24（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
 |---|---|---|
@@ -15,13 +15,13 @@
 
 ## 安装与升级
 
-本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.23`，必须同时带齐六个资产：
+本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.24`，必须同时带齐六个资产：
 
-- `dsh-harness-bundle-0.3.0-alpha.23.tgz`
-- `dsh-harness-0.3.0-alpha.23.tgz`
-- `dsh-harness-engine-acp-0.3.0-alpha.23.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.23.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.23.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.23.tgz`
+- `dsh-harness-bundle-0.3.0-alpha.24.tgz`
+- `dsh-harness-0.3.0-alpha.24.tgz`
+- `dsh-harness-engine-acp-0.3.0-alpha.24.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.24.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.24.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.24.tgz`
 
-六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.23；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
+六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.24；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
 
 六个包均声明 `engines.dsh: ^0.3.0-rc.3`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。手动打包或升级已有桌面 profile 时使用下方的桌面安装与维护命令；发布工具参数见 [docs/RELEASE.md](../../docs/RELEASE.md)。
 
@@ -90,7 +90,7 @@ ZCode 用 Node 直接运行第三方 Apache-2.0 ACP 适配器 `acp-extension-zco
 
 ## 引擎控制台与对话界面
 
-- 未设置新会话默认模型时，首轮前在输入框旁的模型菜单选择本次会话的模型；引擎面板展示引擎、模型和推理档位，标出「已选择 / 未选择」，并提供「锁定当前选择」显式锁定。锁定后引擎列表中的每一项只读显示锁图标与「已锁定」，不再显示底部摘要或新建会话入口。侧栏「引擎」打开独立的全局控制台：总览全部会话的活跃任务、引擎健康与最近调用，切换当前对话不会改变这里的数据；停止运行中的任务需要二次确认。
+- 未设置新会话默认模型时，首轮前在输入框旁的模型菜单选择本次会话的模型；引擎面板展示引擎、模型和推理档位，标出「已选择 / 未选择」，并提供「锁定当前选择」显式锁定。锁定后引擎列表中的每一项只读显示锁图标与「已锁定」，不再显示底部摘要或新建会话入口。输入框模型按钮在锁定后仍保持原色、可悬停；点击或键盘激活会用原生 Toast 提示已锁定，不打开模型菜单。侧栏「引擎」打开独立的全局控制台：总览全部会话的活跃任务、引擎健康与最近调用，切换当前对话不会改变这里的数据；停止运行中的任务需要二次确认。
 - 控制台的「引擎与模型」顶部可设置「新会话默认配置」：默认引擎、模型、推理档位和协作模式。保存后，新会话在创建、复用或恢复为空白会话时应用为初始选择，同时同步当前存活的空白根会话的初始选择；默认值不直接绑定，首轮发送或显式点击「锁定当前选择」后才锁定引擎、模型、推理档位与协作模式，已有带历史的会话不受影响。
 - Antigravity 的模型目录从生效的 `config.json` 动态读取：默认按 `~/.cc-switch/settings.json` 的 `agyConfigDir`（缺省为 `~/.gemini`）推导 `config/config.json`，也可用 `modelCatalogFile` 显式指定；推导出四个模型族（hydrogen / neon / carbon / argon）及其推理强度、上下文窗口、图片模态和默认选择，ACP 内置的 Orchestrator 不计入目录。`unavailableModels` 默认 `["gemini-4-argon"]`，Schemastery 会在字段缺失时填入默认值，因此覆盖该行的 profile 即使整体替换 `config` 且没写该字段，也会过滤已弃用的 argon；显式 `[]` 可恢复。过滤在动态派生与静态回退之后统一生效；bundle 显式使用同一默认（静态四族仍保留作回退）。文件不可读时回退到 bundle 中的四族静态模型，文件变化后自动刷新菜单。
 - 输入框下方 dock 只保留一个无文字的「协作模式」图标按钮：直接调用 `remote.agentTeams.setEnabled` 切换；模型菜单中宿主原生「智能体团队协作」入口由本插件隐藏。投影缺失时保留同高占位与最近有效状态；会话锁定后按钮禁用。底部不再显示引擎/模型摘要、已锁定、新建会话或进程状态文字；上下文读数在进程读取失败期间沿用最近有效值。
