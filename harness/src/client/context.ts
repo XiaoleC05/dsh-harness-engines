@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { observeProcesses, type ProcessSnapshot } from './processes.ts'
+import { harnessStatsReadings } from './stats.ts'
 
 type Pressure = { contextWindow?: number; pressureTokens?: number; projectedTokens?: number }
 
@@ -42,7 +43,11 @@ export function registerContextReadings(ctx: Context): void {
         const original = store.faceOf
         const face = contextReadings(original.call(store, 'contextPressure') as ObservableSnapshot<Pressure | undefined>,
           observeProcesses(ctx, binding.sessionId))
-        const faceOf = (key: string) => key === 'contextPressure' ? face : original.call(store, key)
+        const stats = harnessStatsReadings(key => original.call(store, key) as ObservableSnapshot<unknown>)
+        const faceOf = (key: string) => key === 'contextPressure' ? face
+          : key === 'sessionStats' ? stats.sessionStats
+            : key === 'tokenUsage' ? stats.tokenUsage
+              : original.call(store, key)
         Object.defineProperty(store, 'faceOf', { value: faceOf, configurable: true, writable: true })
         const release = () => {
           attached.delete(store)

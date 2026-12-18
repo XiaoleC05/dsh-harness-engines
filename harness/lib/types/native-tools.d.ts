@@ -10,6 +10,8 @@ type Step = {
 };
 export declare function waitForSnapshot(ctx: Context, agent: Agent, signal: AbortSignal): Promise<void>;
 export declare function trackStep(session: Session, event: SessionEvent): void;
+/** The step currently open for a Session, when one has started and has not ended. */
+export declare function currentStep(session: Session): Step | undefined;
 export declare function toolCall(name: string, args: unknown): ToolCallBlock;
 export declare function recordCalls(session: Session, calls: ToolCallBlock[]): Step | undefined;
 /** 先显示活动，完成时把调用和结果一起写入对话。 */

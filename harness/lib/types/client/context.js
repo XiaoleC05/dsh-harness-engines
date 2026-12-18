@@ -1,4 +1,5 @@
 import { observeProcesses } from "./processes.js";
+import { harnessStatsReadings } from "./stats.js";
 /** 压缩只改变占用量，不增加计费量。 */
 export function contextReadings(meter, processes) {
     let cached;
@@ -34,7 +35,11 @@ export function registerContextReadings(ctx) {
                 const previous = Object.getOwnPropertyDescriptor(store, 'faceOf');
                 const original = store.faceOf;
                 const face = contextReadings(original.call(store, 'contextPressure'), observeProcesses(ctx, binding.sessionId));
-                const faceOf = (key) => key === 'contextPressure' ? face : original.call(store, key);
+                const stats = harnessStatsReadings(key => original.call(store, key));
+                const faceOf = (key) => key === 'contextPressure' ? face
+                    : key === 'sessionStats' ? stats.sessionStats
+                        : key === 'tokenUsage' ? stats.tokenUsage
+                            : original.call(store, key);
                 Object.defineProperty(store, 'faceOf', { value: faceOf, configurable: true, writable: true });
                 const release = () => {
                     attached.delete(store);

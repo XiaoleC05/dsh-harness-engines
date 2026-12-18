@@ -75,6 +75,8 @@ CC Switch provider rows carry a stable `id` and `appType` alongside the backward
 
 The lower-right corner of the composer shows the estimated context usage and limit when available. Hover over the reading to see how many tokens remain. Click the ring to open the host's breakdown when available. While external process reads fail, the last valid occupancy is kept so the reading does not vanish.
 
+The composer performance and usage row also works for external-engine Sessions. A native DSH step wraps the whole engine turn, so the Harness writes `plugin:harness/step` for every internal model request an adapter reports (start/end, first token, and usage), and folds them into the `harnessStats` projection: turns, steps, model time, tok/s, token totals, and cache hit. On external Sessions the client maps only the `sessionStats`/`tokenUsage` projection reads to that view; native tool time still comes from the Host, and the DSH StatsPills components and dialogs stay in use. Readings update after each internal model request. Turns recorded before this upgrade have no per-request detail; the new statistics accumulate from model requests after the upgrade.
+
 The Subagents button in the session header shows the active count and the number of listed agents. Click it to see names and states. Starting, running and waiting agents count as active. The list includes known descendants of this session and the live Codex or Claude Code process's active agents and eight most recently finished agents. Releasing the process clears its entries.
 
 The header counts the live engine and active jobs owned by this session as background processes. Child process counts come from execution events reported by the engine. Commands outside that stream are invisible.

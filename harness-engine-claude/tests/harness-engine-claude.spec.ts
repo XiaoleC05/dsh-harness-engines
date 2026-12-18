@@ -180,6 +180,35 @@ describe('harness Claude Code engine', () => {
     expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 450, contextWindow: 200000 })
   })
 
+  it('counts every internal model request of one DSH turn without changing the context sample', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-multi-step')
+    await send(agent, 'multi-step')
+    const events = await agent.session.readEvents()
+    expect(events.filter(event => event.type === 'plugin:harness/step')).toHaveLength(2)
+    const stats = ctx.sessionProjections.getProjections(agent.session).values.harnessStats
+    expect(stats).toMatchObject({
+      turns: 1, steps: 2, ttftSteps: 2, decodeTokens: 50, uncachedInputTokens: 300,
+      outputTokens: 50, cacheReadTokens: 3000, cacheWriteTokens: 30, usageComplete: true,
+    })
+    expect(stats?.ttftMs).toBeGreaterThan(0)
+    expect(stats?.decodeMs).toBeGreaterThan(0)
+    const assistant = events.findLast(event => event.type === 'assistant/message' && event.data.message.content.some(block => block.type === 'text'))
+    // The host keeps the latest request for context pressure; cumulative billing lives in harnessStats.
+    expect(assistant?.data.usage).toMatchObject({ inputTokens: 200, outputTokens: 30, cacheReadTokens: 2000, cacheWriteTokens: 20 })
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 2220, contextWindow: 200000 })
+  })
+
+  it('does not count an id-less snapshot after message_stop as a second request', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-anonymous-stop')
+    await send(agent, 'anonymous-stop')
+    expect(await agent.session.readEvents().then(events => events.filter(event => event.type === 'plugin:harness/step'))).toHaveLength(1)
+    expect(ctx.sessionProjections.getProjections(agent.session).values.harnessStats).toMatchObject({
+      turns: 1, steps: 1, uncachedInputTokens: 10, outputTokens: 5, usageComplete: true,
+    })
+  })
+
   it('tracks a background shell across turns until Claude reports completion', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('claude-processes')

@@ -2,6 +2,8 @@
 
 Pi Coding Agent 的 DSH 引擎插件。每个会话拥有一个常驻 `pi --mode rpc --offline` 进程，模型目录来自 `agentDir` 下的 `settings.json`、`models.json`（允许 JSONC）和显式 `routes`，文件变化后刷新菜单。
 
+每个助手模型的 `message_start` → `message_end` 记为一次 Harness 内部模型请求步骤；`message_end` 同时上报该请求的 usage 与整轮累计桶，供 DSH 原生输入框统计栏显示轮次、步骤、速度与缓存命中。
+
 ## 认证
 
 - **Pi 原生登录**：不配置 `ccswitchCredential`。Pi 自己读取 `agentDir/auth.json`；DSH 不读取、不写回登录凭据。DSH 会话的 MCP 通过 Pi 临时扩展注册，不依赖用户的全局 `mcp.json`。

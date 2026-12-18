@@ -63,6 +63,10 @@ interface EngineLog {
   failTurn?: boolean
   loseSession?: boolean
   leaveToolOpen?: boolean
+  /** Emit two internal model-request steps with fixed timing and usage. */
+  steps?: boolean
+  /** Await this gate after the steps are emitted and before the turn settles. */
+  holdSteps?: Promise<void>
   readonly opens: HarnessEngineOpenRequest[]
   readonly turns: string[][]
   readonly images: HarnessEngineImage[][]
@@ -132,6 +136,18 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boole
           }
           turn.emit({ kind: 'tool', callId: 'call-1', title: 'Read file', toolKind: 'read', status: 'pending' })
           turn.emit({ kind: 'tool', callId: 'call-1', title: '', toolKind: 'read', status: 'completed' })
+          if (log.steps === true) {
+            const now = Date.now()
+            turn.emit({
+              kind: 'step', startedAt: now - 100, firstTokenAt: now - 60, completedAt: now - 20,
+              usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 20, cacheWriteTokens: 2, totalTokens: 37 },
+            })
+            turn.emit({
+              kind: 'step', startedAt: now - 20, firstTokenAt: now - 5, completedAt: now,
+              usage: { inputTokens: 4, outputTokens: 8, cacheReadTokens: 30, cacheWriteTokens: 1, totalTokens: 43 },
+            })
+            if (log.holdSteps !== undefined) await log.holdSteps
+          }
           turn.emit({ kind: 'text', text: `engine:${request.model}:${turn.text.join('|')}` })
           if (options.hang === true) {
             // A turn that only ends when the caller cancels it.
@@ -932,6 +948,71 @@ describe('harness engines', () => {
     expect(log.turns).toEqual([['hello']])
     expect(log.aborted).toEqual([true])
     expect(agent.session.deriveMessages().some(message => message.role === 'assistant')).toBe(false)
+  })
+
+  it('folds internal model-request steps into harnessStats while the turn is running', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'engine-stats-live', 'harness-fake', 'fake', 'm1')
+    const gate = Promise.withResolvers<void>()
+    log.steps = true
+    log.holdSteps = gate.promise
+    const pending = send(agent, 'first')
+    try {
+      await waitFor(() => (ctx.sessionProjections.getProjections(agent.session).values.harnessStats?.steps ?? 0) === 2)
+      expect(ctx.sessionProjections.getProjections(agent.session).values.harnessStats).toMatchObject({
+        turns: 1, steps: 2, llmMs: 100, ttftMs: 55, ttftSteps: 2, decodeMs: 45, decodeTokens: 13,
+        uncachedInputTokens: 14, outputTokens: 13, cacheReadTokens: 50, cacheWriteTokens: 3, usageComplete: true,
+      })
+      expect(await events(agent, 'plugin:harness/step')).toHaveLength(2)
+      expect(await events(agent, 'plugin:harness/turn')).toHaveLength(0)
+    } finally {
+      gate.resolve()
+    }
+    await pending
+    const turn = (await events(agent, 'plugin:harness/turn')).at(-1)?.data
+    expect(turn).toMatchObject({
+      turn: 1, hostStep: 1,
+      stats: {
+        steps: 2, llmMs: 100, ttftMs: 55, ttftSteps: 2, decodeMs: 45, decodeTokens: 13,
+        uncachedInputTokens: 14, outputTokens: 13, cacheReadTokens: 50, cacheWriteTokens: 3, usageComplete: true,
+      },
+    })
+    // The turn record also carries its regular metrics + tool observations.
+    expect(turn).toMatchObject({ model: 'm1', status: 'completed', tools: [{ title: 'Read file', status: 'completed' }] })
+    expect((await events(agent, 'plugin:harness/turn'))).toHaveLength(1)
+    expect(ctx.sessionProjections.getProjections(agent.session).values.harnessStats).toMatchObject({ turns: 1, steps: 2 })
+  })
+
+  it('retains host-owned timing for adapters that do not report internal steps', async () => {
+    const { ctx } = await harness()
+    const agent = await agentOn(ctx, 'engine-stats-native-fallback', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'first')
+    expect(ctx.sessionProjections.getProjections(agent.session).values.harnessStats).toMatchObject({ turns: 1, steps: 0 })
+  })
+
+  it('keeps statistics for both host steps of one steered turn', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'engine-stats-steered', 'harness-fake', 'fake', 'm1')
+    const gate = Promise.withResolvers<void>()
+    log.steps = true
+    log.holdSteps = gate.promise
+    const pending = send(agent, 'first')
+    try {
+      await waitFor(() => (ctx.sessionProjections.getProjections(agent.session).values.harnessStats?.steps ?? 0) === 2)
+      agent.steer(createUserMessage({ content: [{ type: 'text', text: 'steer' }], source: { kind: 'user' } }))
+    } finally {
+      gate.resolve()
+    }
+    await pending
+    expect((await events(agent, 'step/start')).map(event => event.data)).toEqual([
+      { turn: 1, step: 1 }, { turn: 1, step: 2 },
+    ])
+    expect(await events(agent, 'plugin:harness/step')).toHaveLength(4)
+    expect(await events(agent, 'plugin:harness/turn')).toHaveLength(2)
+    expect(ctx.sessionProjections.getProjections(agent.session).values.harnessStats).toMatchObject({
+      turns: 1, steps: 4, llmMs: 200, decodeTokens: 26,
+      uncachedInputTokens: 28, outputTokens: 26, cacheReadTokens: 100, cacheWriteTokens: 6, usageComplete: true,
+    })
   })
 })
 

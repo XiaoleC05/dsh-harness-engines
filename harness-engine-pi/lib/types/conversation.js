@@ -243,7 +243,9 @@ class PiSession {
         if (this.active || this.disposal || this.ended)
             return failure(undefined);
         const turn = { request, id: randomUUID(), done: Promise.withResolvers(), streamed: new Set(),
-            input: 0, output: 0, costUsd: 0,
+            input: 0, output: 0, inputUncached: 0, cacheRead: 0, cacheWrite: 0,
+            requestStartedAt: undefined, requestFirstTokenAt: undefined, costUsd: 0,
+            usageSeen: false, usageComplete: true,
             outcome: { kind: 'completed' }, accepted: false };
         let timer;
         const interrupt = () => {
@@ -323,11 +325,19 @@ class PiSession {
         if (!turn)
             return;
         const message = object(row.message);
-        if (row.type === 'message_start' && message?.role === 'assistant')
+        if (row.type === 'message_start' && message?.role === 'assistant') {
             turn.streamed.clear();
+            turn.requestStartedAt = Date.now();
+            turn.requestFirstTokenAt = undefined;
+        }
         if (row.type === 'message_update') {
             const delta = object(row.assistantMessageEvent);
+            if ((delta?.type === 'toolcall_start' || delta?.type === 'toolcall_delta') && turn.requestFirstTokenAt === undefined) {
+                turn.requestFirstTokenAt = Date.now();
+            }
             if ((delta?.type === 'text_delta' || delta?.type === 'thinking_delta') && typeof delta.delta === 'string' && delta.delta) {
+                if (turn.requestFirstTokenAt === undefined)
+                    turn.requestFirstTokenAt = Date.now();
                 turn.streamed.add(count(delta.contentIndex) ? delta.contentIndex : 0);
                 turn.request.emit({ kind: delta.type === 'thinking_delta' ? 'reasoning' : 'text', text: delta.delta });
             }
@@ -346,8 +356,20 @@ class PiSession {
         }
         // agent_end precedes possible retries and compaction. Only agent_settled
         // is the terminal event for the entire RPC prompt.
-        if (row.type === 'agent_settled')
+        if (row.type === 'agent_settled') {
+            if (turn.usageComplete && turn.usageSeen) {
+                turn.request.emit({
+                    kind: 'usage',
+                    turnUsage: {
+                        inputTokens: turn.inputUncached, outputTokens: turn.output,
+                        cacheReadTokens: turn.cacheRead, cacheWriteTokens: turn.cacheWrite,
+                        totalTokens: turn.inputUncached + turn.output + turn.cacheRead + turn.cacheWrite,
+                    },
+                    ...turn.costUsd !== undefined && { costUsd: turn.costUsd },
+                });
+            }
             turn.done.resolve(turn.outcome);
+        }
     }
     assistant(turn, message) {
         if (Array.isArray(message.content)) {
@@ -365,6 +387,8 @@ class PiSession {
         }
         turn.streamed.clear();
         const { input, output, cacheRead = 0, cacheWrite = 0, cost } = object(message.usage) ?? {};
+        const completedAt = Date.now();
+        let stepUsage;
         if (count(input) && count(output) && count(cacheRead) && count(cacheWrite)) {
             const totalTokens = input + output + cacheRead + cacheWrite;
             if (count(totalTokens)) {
@@ -372,6 +396,9 @@ class PiSession {
                 this.contextUsed = input + cacheRead + cacheWrite;
                 turn.input += input + cacheRead + cacheWrite;
                 turn.output += output;
+                turn.inputUncached += input;
+                turn.cacheRead += cacheRead;
+                turn.cacheWrite += cacheWrite;
                 const usd = object(cost)?.total;
                 // 缺一次报价就不能显示整轮费用。
                 if (typeof usd === 'number' && Number.isFinite(usd) && usd >= 0 && turn.costUsd !== undefined) {
@@ -379,13 +406,24 @@ class PiSession {
                 }
                 else if (totalTokens)
                     turn.costUsd = undefined;
-                turn.request.emit({
-                    kind: 'usage',
-                    usage: { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, totalTokens },
-                    turnTotals: { input: turn.input, output: turn.output },
-                    ...turn.costUsd !== undefined && { costUsd: turn.costUsd },
-                });
+                stepUsage = { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, totalTokens };
+                turn.usageSeen = true;
             }
+        }
+        if (stepUsage === undefined)
+            turn.usageComplete = false;
+        turn.request.emit({
+            kind: 'step', completedAt,
+            ...turn.requestStartedAt === undefined ? {} : { startedAt: turn.requestStartedAt },
+            ...turn.requestFirstTokenAt === undefined ? {} : { firstTokenAt: turn.requestFirstTokenAt },
+            ...stepUsage === undefined ? {} : { usage: stepUsage },
+        });
+        turn.requestStartedAt = undefined;
+        turn.requestFirstTokenAt = undefined;
+        if (stepUsage !== undefined) {
+            turn.request.emit({
+                kind: 'usage', usage: stepUsage, turnTotals: { input: turn.input, output: turn.output },
+            });
         }
         turn.outcome = message.stopReason === 'error' ? failure(message.errorMessage)
             : message.stopReason === 'length' ? { kind: 'max-tokens' }

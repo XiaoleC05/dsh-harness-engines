@@ -2,6 +2,12 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.32 — 2026-12-19
+
+- 修复外部引擎会话在 DSH 输入框下缺失统计：Harness 新增 `plugin:harness/step` 与 `harnessStats` 投影，按内部模型请求累计轮次、步骤、LLM 耗时、首 token 延迟、tok/s、token 总量与缓存命中；客户端只对外部会话把原生 `sessionStats`/`tokenUsage` 读取映射到该投影，继续使用原生 StatsPills，工具耗时仍取宿主。
+- Claude Code 在每个顶层 `message_start → message_stop` 完成时上报内部请求步骤，并用 `result.usage` 提供整轮累计桶；Pi 在每次 `message_end` 上报步骤与累计桶。DSH `assistant/message.usage` 仍保留最近一次请求的 usage 供上下文占用使用。
+- 升级前仅有 `plugin:harness/turn`、没有逐请求明细的旧轮次不进入新投影；统计从升级后的轮次累计。新增统计投影、客户端视图接线、轮次进行中更新、同轮多步与无步骤回退、多请求 Claude mock 与 Pi 事件断言测试；全套 332 passed / 5 skipped。
+
 ## 0.3.0-alpha.31 — 2026-12-18
 
 - 修复 MiniMax Code 选择推理强度 max 后报 `Invalid params: Thinking effort is not advertised for the selected model: max` 的问题。ACP 在选中 `custom_provider:*` 模型后会移除 `thinkingEffort` configOption，alpha.30 却从静态回退继承 6 档并让 DSH 显示；现在 `acpModelsFromSession` 对 `custom_provider:*` 模型不再继承 efforts（若有 `thinking.effortOptions` 才使用），bundle 的 4 个 CC Switch 静态回退也不带 efforts/defaultEffort。

@@ -467,6 +467,8 @@ var ClaudeSession = class {
 			this.active = {
 				request,
 				done,
+				meter: void 0,
+				closedMeterId: void 0,
 				sawText: false,
 				streamed: /* @__PURE__ */ new Map(),
 				streamBlocks: /* @__PURE__ */ new Set(),
@@ -499,6 +501,7 @@ var ClaudeSession = class {
 			await this.close();
 			return { kind: "cancelled" };
 		} finally {
+			if (this.active !== void 0) this.endRequest(this.active);
 			this.active = void 0;
 			this.subagents.endTurn();
 			this.shellCalls.clear();
@@ -535,6 +538,62 @@ var ClaudeSession = class {
 			code: "HARNESS_ENGINE_TURN_FAILED",
 			message: `${this.spec.displayName} ${how} during the turn.`
 		};
+	}
+	/** Close the previous internal request and begin one announced by `message_start`. */
+	beginStreamRequest(turn, message) {
+		this.endRequest(turn);
+		turn.closedMeterId = void 0;
+		if (message?.model === "<synthetic>") return;
+		const id = textOf(message?.id);
+		turn.meter = {
+			startedAt: Date.now(),
+			...id === void 0 ? {} : { messageId: id }
+		};
+	}
+	/** Attach a completed assistant snapshot to its request; id-less snapshots reuse the active request. */
+	prepareAssistantRequest(turn, message) {
+		if (message?.model === "<synthetic>") {
+			this.endRequest(turn);
+			return;
+		}
+		const id = textOf(message?.id);
+		const meter = turn.meter;
+		if (meter === void 0) {
+			if (id === void 0 ? turn.closedMeterId === "" : id === turn.closedMeterId) return;
+			turn.meter = {
+				startedAt: Date.now(),
+				...id === void 0 ? {} : { messageId: id }
+			};
+			return;
+		}
+		if (id !== void 0 && meter.messageId !== void 0 && id !== meter.messageId) {
+			this.endRequest(turn);
+			turn.meter = {
+				startedAt: Date.now(),
+				messageId: id
+			};
+			return;
+		}
+		if (id !== void 0 && meter.messageId === void 0) meter.messageId = id;
+	}
+	markFirstToken(turn) {
+		const meter = turn.meter ?? (turn.meter = {});
+		if (meter.firstTokenAt === void 0) meter.firstTokenAt = Date.now();
+	}
+	/** Emit one completed internal request. A no-op outside an observed request. */
+	endRequest(turn, completedAt = Date.now()) {
+		const meter = turn.meter;
+		if (meter === void 0) return;
+		turn.meter = void 0;
+		turn.closedMeterId = meter.messageId ?? "";
+		if (meter.firstTokenAt === void 0 && meter.usage === void 0) return;
+		turn.request.emit({
+			kind: "step",
+			completedAt,
+			...meter.startedAt === void 0 ? {} : { startedAt: meter.startedAt },
+			...meter.firstTokenAt === void 0 ? {} : { firstTokenAt: meter.firstTokenAt },
+			...meter.usage === void 0 ? {} : { usage: meter.usage }
+		});
 	}
 	onData(chunk) {
 		this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
@@ -593,12 +652,20 @@ var ClaudeSession = class {
 				const event = objectOf(message.event);
 				if (event?.type === "message_start") {
 					const start = objectOf(event.message);
+					this.beginStreamRequest(turn, start);
 					turn.streamUsage = start?.model === "<synthetic>" ? void 0 : objectOf(start?.usage);
 					this.sampleUsage(turn, turn.streamUsage, textOf(start?.model));
 				} else if (event?.type === "message_delta" && turn.streamUsage) this.sampleUsage(turn, {
 					...turn.streamUsage,
 					...objectOf(event.usage)
 				});
+				else if (event?.type === "message_stop") this.endRequest(turn);
+				else if (event?.type === "content_block_start") {
+					if (objectOf(event.content_block)?.type === "tool_use") this.markFirstToken(turn);
+				} else if (event?.type === "content_block_delta") {
+					const delta = objectOf(event.delta);
+					if (delta?.type === "input_json_delta" && textOf(delta.partial_json) !== void 0) this.markFirstToken(turn);
+				}
 			}
 			if (message.parent_tool_use_id == null) this.onStream(turn, message.event);
 			return;
@@ -606,7 +673,10 @@ var ClaudeSession = class {
 		if (type === "assistant") {
 			if (message.parent_tool_use_id == null) {
 				const assistant = objectOf(message.message);
-				if (assistant?.model !== "<synthetic>") this.sampleUsage(turn, objectOf(assistant?.usage), textOf(assistant?.model));
+				if (assistant?.model !== "<synthetic>") {
+					this.prepareAssistantRequest(turn, assistant);
+					this.sampleUsage(turn, objectOf(assistant?.usage), textOf(assistant?.model));
+				} else this.endRequest(turn);
 			}
 			if (message.parent_tool_use_id == null) this.onAssistant(turn, message.message);
 			return;
@@ -645,6 +715,7 @@ var ClaudeSession = class {
 		if (delta.type === "text_delta") {
 			const text = textOf(delta.text);
 			if (text === void 0) return;
+			this.markFirstToken(turn);
 			turn.sawText = true;
 			this.markStreamed(turn, "text", index);
 			turn.request.emit({
@@ -656,6 +727,7 @@ var ClaudeSession = class {
 		if (delta.type === "thinking_delta") {
 			const text = textOf(delta.thinking) ?? textOf(delta.text);
 			if (text === void 0) return;
+			this.markFirstToken(turn);
 			this.markStreamed(turn, "reasoning", index);
 			turn.request.emit({
 				kind: "reasoning",
@@ -745,6 +817,7 @@ var ClaudeSession = class {
 			cacheWriteTokens,
 			totalTokens
 		};
+		if (turn.meter !== void 0) turn.meter.usage = turn.usage;
 		turn.request.emit({
 			kind: "usage",
 			usage: turn.usage
@@ -752,19 +825,28 @@ var ClaudeSession = class {
 	}
 	onResult(turn, message) {
 		const costUsd = message.total_cost_usd;
-		if (turn.usage) {
-			const { input_tokens, output_tokens, cache_read_input_tokens: read = 0, cache_creation_input_tokens: write = 0 } = objectOf(message.usage) ?? {};
-			const turnTotals = tokenCount(input_tokens) && tokenCount(output_tokens) && tokenCount(read) && tokenCount(write) && tokenCount(input_tokens + read + write) ? {
-				input: input_tokens + read + write,
-				output: output_tokens
-			} : void 0;
-			turn.request.emit({
-				kind: "usage",
-				usage: turn.usage,
-				...turnTotals && { turnTotals },
-				...typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 && { costUsd }
-			});
-		}
+		this.endRequest(turn);
+		const { input_tokens, output_tokens, cache_read_input_tokens: read = 0, cache_creation_input_tokens: write = 0 } = objectOf(message.usage) ?? {};
+		const valid = tokenCount(input_tokens) && tokenCount(output_tokens) && tokenCount(read) && tokenCount(write) && tokenCount(input_tokens + read + write);
+		const turnTotals = valid ? {
+			input: input_tokens + read + write,
+			output: output_tokens
+		} : void 0;
+		const totalTokens = valid ? input_tokens + read + write + output_tokens : void 0;
+		const turnUsage = valid && tokenCount(totalTokens) ? {
+			inputTokens: input_tokens,
+			outputTokens: output_tokens,
+			cacheReadTokens: read,
+			cacheWriteTokens: write,
+			totalTokens
+		} : void 0;
+		if (turn.usage !== void 0 || turnUsage !== void 0) turn.request.emit({
+			kind: "usage",
+			...turn.usage === void 0 ? {} : { usage: turn.usage },
+			...turnTotals && { turnTotals },
+			...turnUsage && { turnUsage },
+			...typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 && { costUsd }
+		});
 		const byModel = objectOf(message.modelUsage);
 		if (this.model && byModel && Object.hasOwn(byModel, this.model)) {
 			const limit = objectOf(byModel[this.model])?.contextWindow;

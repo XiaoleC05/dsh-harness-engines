@@ -24,6 +24,7 @@ import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { appendHostRecord, prepareHostRuntime } from './host.ts'
 import { EngineRoute, type EngineRecords } from './engine.ts'
+import { turnStatsProjection } from './stats.ts'
 import { configuredEngine, customEngineSchema, modelRows, mountEngineSettings, preferenceSchema, sessionDefaultsSchema, validPreferences } from './engine-settings.ts'
 import type { EnginePreferences, TurnMetrics, CustomEngine, CheckRow, RunSnapshot, NewSessionDefaults } from './preferences.ts'
 import { HarnessEngineError, stepFailure } from './error.ts'
@@ -194,6 +195,7 @@ export class HarnessService extends Service {
     this.bindingHandle = await ctx.sessionProjections.register(bindingProjection)
     this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection)
     await ctx.sessionProjections.register(enginesProjection(() => this.roster()))
+    await ctx.sessionProjections.register(turnStatsProjection)
     mountEngineSettings(ctx, {
       roster: () => this.roster(),
       custom: () => this.config.customEngines.get().map(row => ({ ...row, args: [...row.args] })),

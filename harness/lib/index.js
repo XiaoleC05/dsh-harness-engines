@@ -600,6 +600,10 @@ function trackStep(session, event) {
 	if (event.type === "step/start") steps.set(session, event.data);
 	if (event.type === "step/end" || event.type === "turn/end") steps.delete(session);
 }
+/** The step currently open for a Session, when one has started and has not ended. */
+function currentStep(session) {
+	return steps.get(session);
+}
 function toolCall(name, args) {
 	return {
 		type: "tool-call",
@@ -909,6 +913,216 @@ function entryNear(start, needle) {
 	}
 }
 //#endregion
+//#region lib/types/stats.js
+/**
+* External-engine statistics: harness-owned records for each internal model
+* request, folded into a Session projection. One host DSH step wraps a whole
+* engine turn, so the host's own sessionStats/tokenUsage cannot see these calls.
+* @module
+*/
+/** One settled internal model request. */
+const HARNESS_STEP_RECORD = "plugin:harness/step";
+/** One external-engine turn. Already written before this projection existed; new rows carry the extra fields. */
+const HARNESS_TURN_RECORD = "plugin:harness/turn";
+const nonNegative = z.number().int().nonnegative();
+const time = z.number().finite().nonnegative();
+const harnessUsageSchema = z.object({
+	uncachedInputTokens: nonNegative,
+	outputTokens: nonNegative,
+	cacheReadTokens: nonNegative,
+	cacheWriteTokens: nonNegative
+}).strict();
+const harnessStepRecordSchema = z.object({
+	turn: nonNegative,
+	hostStep: nonNegative,
+	step: nonNegative,
+	startedAt: time.exactOptional(),
+	firstTokenAt: time.exactOptional(),
+	completedAt: time,
+	usage: harnessUsageSchema.exactOptional()
+}).strict();
+const harnessTurnStatsSchema = harnessUsageSchema.extend({
+	steps: nonNegative,
+	llmMs: time,
+	ttftMs: time,
+	ttftSteps: nonNegative,
+	decodeMs: time,
+	decodeTokens: nonNegative,
+	usageComplete: z.boolean()
+}).strict();
+const turnEntrySchema = harnessTurnStatsSchema.extend({
+	turn: nonNegative,
+	hostStep: nonNegative,
+	finalized: z.boolean()
+}).strict();
+const stateSchema = z.object({ turns: z.record(z.string(), turnEntrySchema) }).strict();
+const viewSchema = harnessTurnStatsSchema.extend({ turns: nonNegative }).strict().nullable();
+const turnRecordSchema = z.object({
+	turn: nonNegative,
+	hostStep: nonNegative.exactOptional(),
+	stats: harnessTurnStatsSchema.exactOptional()
+});
+/** True for a non-negative safe integer. */
+function count(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** Convert the host TokenUsage shape into the disjoint buckets the stats view consumes. */
+function harnessTokenUsage(usage) {
+	if (usage === void 0) return void 0;
+	const { inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0 } = usage;
+	if (!count(inputTokens) || !count(outputTokens) || !count(cacheReadTokens) || !count(cacheWriteTokens)) return void 0;
+	return {
+		uncachedInputTokens: inputTokens,
+		outputTokens,
+		cacheReadTokens,
+		cacheWriteTokens
+	};
+}
+/** Zeroed per-turn accumulator. `usageComplete` stays true until a step lacks usage. */
+function emptyTurnStats() {
+	return {
+		steps: 0,
+		llmMs: 0,
+		ttftMs: 0,
+		ttftSteps: 0,
+		decodeMs: 0,
+		decodeTokens: 0,
+		uncachedInputTokens: 0,
+		outputTokens: 0,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+		usageComplete: true
+	};
+}
+/** Build a valid record from an engine-reported step, or undefined when no completion time is usable. */
+function harnessStepRecord(turn, hostStep, step, event) {
+	if (!count(turn) || !count(hostStep) || !count(step) || !count(event.completedAt)) return void 0;
+	const startedAt = count(event.startedAt) ? event.startedAt : void 0;
+	const firstTokenAt = count(event.firstTokenAt) ? event.firstTokenAt : void 0;
+	const usage = harnessTokenUsage(event.usage);
+	return {
+		turn,
+		hostStep,
+		step,
+		completedAt: event.completedAt,
+		...startedAt === void 0 ? {} : { startedAt },
+		...firstTokenAt === void 0 ? {} : { firstTokenAt },
+		...usage === void 0 ? {} : { usage }
+	};
+}
+/** Fold one settled request into a turn accumulator. */
+function applyStepRecord(stats, record) {
+	const { startedAt, firstTokenAt, completedAt, usage } = record;
+	const llmMs = startedAt !== void 0 && completedAt >= startedAt ? completedAt - startedAt : 0;
+	const timedFirst = startedAt !== void 0 && firstTokenAt !== void 0 && firstTokenAt >= startedAt && firstTokenAt <= completedAt;
+	const decodeMs = timedFirst && usage !== void 0 ? completedAt - firstTokenAt : 0;
+	return {
+		...stats,
+		steps: stats.steps + 1,
+		llmMs: stats.llmMs + llmMs,
+		ttftMs: stats.ttftMs + (timedFirst ? firstTokenAt - startedAt : 0),
+		ttftSteps: stats.ttftSteps + (timedFirst ? 1 : 0),
+		decodeMs: stats.decodeMs + decodeMs,
+		decodeTokens: stats.decodeTokens + (timedFirst && usage !== void 0 ? usage.outputTokens : 0),
+		uncachedInputTokens: stats.uncachedInputTokens + (usage?.uncachedInputTokens ?? 0),
+		outputTokens: stats.outputTokens + (usage?.outputTokens ?? 0),
+		cacheReadTokens: stats.cacheReadTokens + (usage?.cacheReadTokens ?? 0),
+		cacheWriteTokens: stats.cacheWriteTokens + (usage?.cacheWriteTokens ?? 0),
+		usageComplete: stats.usageComplete && usage !== void 0
+	};
+}
+/** Apply an authoritative whole-turn usage reading over the request-by-request sum. */
+function applyTurnUsage(stats, usage) {
+	const buckets = harnessTokenUsage(usage);
+	return buckets === void 0 ? stats : {
+		...stats,
+		...buckets,
+		usageComplete: true
+	};
+}
+function aggregate(state) {
+	const entries = Object.values(state.turns);
+	if (entries.length === 0) return null;
+	return {
+		...entries.reduce((sum, entry) => ({
+			steps: sum.steps + entry.steps,
+			llmMs: sum.llmMs + entry.llmMs,
+			ttftMs: sum.ttftMs + entry.ttftMs,
+			ttftSteps: sum.ttftSteps + entry.ttftSteps,
+			decodeMs: sum.decodeMs + entry.decodeMs,
+			decodeTokens: sum.decodeTokens + entry.decodeTokens,
+			uncachedInputTokens: sum.uncachedInputTokens + entry.uncachedInputTokens,
+			outputTokens: sum.outputTokens + entry.outputTokens,
+			cacheReadTokens: sum.cacheReadTokens + entry.cacheReadTokens,
+			cacheWriteTokens: sum.cacheWriteTokens + entry.cacheWriteTokens,
+			usageComplete: sum.usageComplete && entry.usageComplete
+		}), emptyTurnStats()),
+		turns: new Set(entries.map((entry) => entry.turn)).size
+	};
+}
+/** Whole-session projection folded from plugin records; `null` until the first external turn is recorded. */
+const turnStatsProjection = {
+	key: "harnessStats",
+	stateVersion: 1,
+	stateSchema,
+	init: () => ({ turns: {} }),
+	apply: (state, event) => {
+		const record = readHostRecord(event);
+		if (record?.type === "plugin:harness/step") {
+			const parsed = harnessStepRecordSchema.safeParse(record.data);
+			if (!parsed.success) return state;
+			const step = parsed.data;
+			const key = `turn:${step.turn}:host:${step.hostStep}`;
+			const previous = state.turns[key];
+			if (previous?.finalized === true) return state;
+			const next = {
+				...applyStepRecord(previous ?? {
+					...emptyTurnStats(),
+					turn: step.turn,
+					hostStep: step.hostStep,
+					finalized: false
+				}, step),
+				turn: step.turn,
+				hostStep: step.hostStep,
+				finalized: false
+			};
+			return { turns: {
+				...state.turns,
+				[key]: next
+			} };
+		}
+		if (record?.type !== "plugin:harness/turn") return state;
+		const parsed = turnRecordSchema.safeParse(record.data);
+		if (!parsed.success) return state;
+		const hostStep = parsed.data.hostStep ?? 0;
+		const key = `turn:${parsed.data.turn}:host:${hostStep}`;
+		const previous = state.turns[key];
+		const stats = parsed.data.stats ?? (previous !== void 0 ? {
+			...previous,
+			finalized: true
+		} : {
+			...emptyTurnStats(),
+			steps: 0,
+			usageComplete: false,
+			finalized: true
+		});
+		return { turns: {
+			...state.turns,
+			[key]: {
+				...stats,
+				turn: parsed.data.turn,
+				hostStep,
+				finalized: true
+			}
+		} };
+	},
+	wire: {
+		viewSchema,
+		view: aggregate,
+		summary: false
+	}
+};
+//#endregion
 //#region lib/types/context-window.js
 /** Compact context badge: whole K or M units, no decimal places. */
 function formatContextWindow(tokens) {
@@ -1062,6 +1276,7 @@ var TurnWriter = class {
 			case "tool":
 				this.toolOutput = true;
 				return;
+			case "step": return;
 			case "usage":
 				if (event.usage !== void 0) this.usage = event.usage;
 				return;
@@ -1192,6 +1407,7 @@ var EngineRoute = class {
 	pending = /* @__PURE__ */ new Map();
 	active = /* @__PURE__ */ new Map();
 	closing = false;
+	untrackedCalls = 0;
 	/**
 	* @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
 	* @param engine - validated engine registration.
@@ -1342,6 +1558,14 @@ var EngineRoute = class {
 		const native = /* @__PURE__ */ new Set();
 		const toolRecords = /* @__PURE__ */ new Map();
 		let opened;
+		const host = currentStep(agent.session) ?? {
+			turn: 0,
+			step: ++this.untrackedCalls
+		};
+		const turnNumber = host.turn;
+		let stepNumber = 0;
+		let stepStats = emptyTurnStats();
+		let finalTurnUsage;
 		try {
 			await waitForSnapshot(this.ctx, agent, signal);
 			signal.throwIfAborted();
@@ -1382,6 +1606,19 @@ var EngineRoute = class {
 					});
 				},
 				emit: (event) => {
+					if (event.kind === "step") {
+						const record = harnessStepRecord(turnNumber, host.step, stepNumber + 1, event);
+						if (record !== void 0) {
+							stepNumber += 1;
+							stepStats = applyStepRecord(stepStats, record);
+							try {
+								appendHostRecord(agent.session, HARNESS_STEP_RECORD, record);
+							} catch (error) {
+								this.ctx.logger.warn("harness: 记录步骤统计失败 %o", error);
+							}
+						}
+						return;
+					}
 					if ((event.kind === "text" || event.kind === "reasoning") && event.text) firstMs ??= Date.now() - started;
 					if (event.kind === "usage") {
 						const usage = event.usage;
@@ -1391,6 +1628,7 @@ var EngineRoute = class {
 						});
 						if (turnTotals !== void 0) totals = turnTotals;
 						costUsd = event.costUsd;
+						if (event.turnUsage !== void 0) finalTurnUsage = event.turnUsage;
 					}
 					if (event.kind === "tool") {
 						const id = event.callId;
@@ -1425,6 +1663,11 @@ var EngineRoute = class {
 			this.reflectContext(agent.session, options, conversation.contextWindow);
 			writer.finish(outcome, name);
 		} finally {
+			const finalStats = stepNumber === 0 ? applyTurnUsage({
+				...emptyTurnStats(),
+				steps: finalTurnUsage === void 0 ? 0 : 1,
+				usageComplete: finalTurnUsage !== void 0
+			}, finalTurnUsage) : applyTurnUsage(stepStats, finalTurnUsage);
 			const row = {
 				engine: this.engine.id,
 				model: options.model,
@@ -1446,8 +1689,11 @@ var EngineRoute = class {
 				});
 				try {
 					const tools = [...opened.tools.values()].filter((tool) => !native.has(tool.id));
-					appendHostRecord(agent.session, "plugin:harness/turn", {
+					appendHostRecord(agent.session, HARNESS_TURN_RECORD, {
 						...row,
+						turn: turnNumber,
+						hostStep: host.step,
+						stats: finalStats,
 						tools
 					});
 				} catch (error) {
@@ -2657,6 +2903,7 @@ var HarnessService = class extends Service {
 		this.bindingHandle = await ctx.sessionProjections.register(bindingProjection);
 		this.conversationHandle = await ctx.sessionProjections.register(engineSessionsProjection);
 		await ctx.sessionProjections.register(enginesProjection(() => this.roster()));
+		await ctx.sessionProjections.register(turnStatsProjection);
 		mountEngineSettings(ctx, {
 			roster: () => this.roster(),
 			custom: () => this.config.customEngines.get().map((row) => ({

@@ -179,7 +179,21 @@ export type HarnessEngineEvent =
     readonly usage?: TokenUsage
     /** Cumulative turn charges including cache hits, never the context size. */
     readonly turnTotals?: { readonly input: number; readonly output: number }
+    /** Exact cumulative billing buckets for the whole turn, when the engine can prove them. */
+    readonly turnUsage?: TokenUsage
     readonly costUsd?: number
+  }
+  | {
+    /** One internal model request settled inside this engine turn. */
+    readonly kind: 'step'
+    /** Request start, when the engine can observe it. */
+    readonly startedAt?: number
+    /** First non-empty visible text or reasoning delta, when one was observed. */
+    readonly firstTokenAt?: number
+    /** Time the request settled. */
+    readonly completedAt: number
+    /** Usage for this one request, never the cumulative turn total. */
+    readonly usage?: TokenUsage
   }
 
 /** One operation an engine asks permission for. */

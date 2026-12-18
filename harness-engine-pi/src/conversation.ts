@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
   HarnessEngineConversation, HarnessEngineOpenRequest, HarnessEngineTurnOutcome, HarnessEngineTurnRequest,
 } from 'dsh-harness'
@@ -126,11 +127,18 @@ export async function openPiConversation(
 interface Turn {
   input: number
   output: number
+  inputUncached: number
+  cacheRead: number
+  cacheWrite: number
   costUsd: number | undefined
   request: HarnessEngineTurnRequest
   id: string
   done: PromiseWithResolvers<HarnessEngineTurnOutcome>
   streamed: Set<number>
+  requestStartedAt: number | undefined
+  requestFirstTokenAt: number | undefined
+  usageSeen: boolean
+  usageComplete: boolean
   outcome: HarnessEngineTurnOutcome
   accepted: boolean
 }
@@ -279,7 +287,9 @@ class PiSession implements HarnessEngineConversation {
     if (request.signal.aborted) return { kind: 'cancelled' }
     if (this.active || this.disposal || this.ended) return failure(undefined)
     const turn: Turn = { request, id: randomUUID(), done: Promise.withResolvers(), streamed: new Set(),
-      input: 0, output: 0, costUsd: 0,
+      input: 0, output: 0, inputUncached: 0, cacheRead: 0, cacheWrite: 0,
+      requestStartedAt: undefined, requestFirstTokenAt: undefined, costUsd: 0,
+      usageSeen: false, usageComplete: true,
       outcome: { kind: 'completed' }, accepted: false }
     let timer: ReturnType<typeof setTimeout> | undefined
     const interrupt = (): void => {
@@ -346,10 +356,18 @@ class PiSession implements HarnessEngineConversation {
     }
     if (!turn) return
     const message = object(row.message)
-    if (row.type === 'message_start' && message?.role === 'assistant') turn.streamed.clear()
+    if (row.type === 'message_start' && message?.role === 'assistant') {
+      turn.streamed.clear()
+      turn.requestStartedAt = Date.now()
+      turn.requestFirstTokenAt = undefined
+    }
     if (row.type === 'message_update') {
       const delta = object(row.assistantMessageEvent)
+      if ((delta?.type === 'toolcall_start' || delta?.type === 'toolcall_delta') && turn.requestFirstTokenAt === undefined) {
+        turn.requestFirstTokenAt = Date.now()
+      }
       if ((delta?.type === 'text_delta' || delta?.type === 'thinking_delta') && typeof delta.delta === 'string' && delta.delta) {
+        if (turn.requestFirstTokenAt === undefined) turn.requestFirstTokenAt = Date.now()
         turn.streamed.add(count(delta.contentIndex) ? delta.contentIndex : 0)
         turn.request.emit({ kind: delta.type === 'thinking_delta' ? 'reasoning' : 'text', text: delta.delta })
       }
@@ -365,7 +383,20 @@ class PiSession implements HarnessEngineConversation {
     }
     // agent_end precedes possible retries and compaction. Only agent_settled
     // is the terminal event for the entire RPC prompt.
-    if (row.type === 'agent_settled') turn.done.resolve(turn.outcome)
+    if (row.type === 'agent_settled') {
+      if (turn.usageComplete && turn.usageSeen) {
+        turn.request.emit({
+          kind: 'usage',
+          turnUsage: {
+            inputTokens: turn.inputUncached, outputTokens: turn.output,
+            cacheReadTokens: turn.cacheRead, cacheWriteTokens: turn.cacheWrite,
+            totalTokens: turn.inputUncached + turn.output + turn.cacheRead + turn.cacheWrite,
+          },
+          ...turn.costUsd !== undefined && { costUsd: turn.costUsd },
+        })
+      }
+      turn.done.resolve(turn.outcome)
+    }
   }
 
   private assistant(turn: Turn, message: Row): void {
@@ -382,6 +413,8 @@ class PiSession implements HarnessEngineConversation {
     }
     turn.streamed.clear()
     const { input, output, cacheRead = 0, cacheWrite = 0, cost } = object(message.usage) ?? {}
+    const completedAt = Date.now()
+    let stepUsage: TokenUsage | undefined
     if (count(input) && count(output) && count(cacheRead) && count(cacheWrite)) {
       const totalTokens = input + output + cacheRead + cacheWrite
       if (count(totalTokens)) {
@@ -389,18 +422,31 @@ class PiSession implements HarnessEngineConversation {
         this.contextUsed = input + cacheRead + cacheWrite
         turn.input += input + cacheRead + cacheWrite
         turn.output += output
+        turn.inputUncached += input
+        turn.cacheRead += cacheRead
+        turn.cacheWrite += cacheWrite
         const usd = object(cost)?.total
         // 缺一次报价就不能显示整轮费用。
         if (typeof usd === 'number' && Number.isFinite(usd) && usd >= 0 && turn.costUsd !== undefined) {
           turn.costUsd += usd
         } else if (totalTokens) turn.costUsd = undefined
-        turn.request.emit({
-          kind: 'usage',
-          usage: { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, totalTokens },
-          turnTotals: { input: turn.input, output: turn.output },
-          ...turn.costUsd !== undefined && { costUsd: turn.costUsd },
-        })
+        stepUsage = { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, totalTokens }
+        turn.usageSeen = true
       }
+    }
+    if (stepUsage === undefined) turn.usageComplete = false
+    turn.request.emit({
+      kind: 'step', completedAt,
+      ...turn.requestStartedAt === undefined ? {} : { startedAt: turn.requestStartedAt },
+      ...turn.requestFirstTokenAt === undefined ? {} : { firstTokenAt: turn.requestFirstTokenAt },
+      ...stepUsage === undefined ? {} : { usage: stepUsage },
+    })
+    turn.requestStartedAt = undefined
+    turn.requestFirstTokenAt = undefined
+    if (stepUsage !== undefined) {
+      turn.request.emit({
+        kind: 'usage', usage: stepUsage, turnTotals: { input: turn.input, output: turn.output },
+      })
     }
     turn.outcome = message.stopReason === 'error' ? failure(message.errorMessage)
       : message.stopReason === 'length' ? { kind: 'max-tokens' }

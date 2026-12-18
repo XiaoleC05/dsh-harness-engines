@@ -380,7 +380,14 @@ var PiSession = class {
 			streamed: /* @__PURE__ */ new Set(),
 			input: 0,
 			output: 0,
+			inputUncached: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			requestStartedAt: void 0,
+			requestFirstTokenAt: void 0,
 			costUsd: 0,
+			usageSeen: false,
+			usageComplete: true,
 			outcome: { kind: "completed" },
 			accepted: false
 		};
@@ -456,10 +463,16 @@ var PiSession = class {
 		}
 		if (!turn) return;
 		const message = object(row.message);
-		if (row.type === "message_start" && message?.role === "assistant") turn.streamed.clear();
+		if (row.type === "message_start" && message?.role === "assistant") {
+			turn.streamed.clear();
+			turn.requestStartedAt = Date.now();
+			turn.requestFirstTokenAt = void 0;
+		}
 		if (row.type === "message_update") {
 			const delta = object(row.assistantMessageEvent);
+			if ((delta?.type === "toolcall_start" || delta?.type === "toolcall_delta") && turn.requestFirstTokenAt === void 0) turn.requestFirstTokenAt = Date.now();
 			if ((delta?.type === "text_delta" || delta?.type === "thinking_delta") && typeof delta.delta === "string" && delta.delta) {
+				if (turn.requestFirstTokenAt === void 0) turn.requestFirstTokenAt = Date.now();
 				turn.streamed.add(count(delta.contentIndex) ? delta.contentIndex : 0);
 				turn.request.emit({
 					kind: delta.type === "thinking_delta" ? "reasoning" : "text",
@@ -480,7 +493,20 @@ var PiSession = class {
 				status: start ? "in_progress" : row.isError ? "failed" : "completed"
 			});
 		}
-		if (row.type === "agent_settled") turn.done.resolve(turn.outcome);
+		if (row.type === "agent_settled") {
+			if (turn.usageComplete && turn.usageSeen) turn.request.emit({
+				kind: "usage",
+				turnUsage: {
+					inputTokens: turn.inputUncached,
+					outputTokens: turn.output,
+					cacheReadTokens: turn.cacheRead,
+					cacheWriteTokens: turn.cacheWrite,
+					totalTokens: turn.inputUncached + turn.output + turn.cacheRead + turn.cacheWrite
+				},
+				...turn.costUsd !== void 0 && { costUsd: turn.costUsd }
+			});
+			turn.done.resolve(turn.outcome);
+		}
 	}
 	assistant(turn, message) {
 		if (Array.isArray(message.content)) for (const [index, block] of message.content.entries()) {
@@ -497,32 +523,48 @@ var PiSession = class {
 		}
 		turn.streamed.clear();
 		const { input, output, cacheRead = 0, cacheWrite = 0, cost } = object(message.usage) ?? {};
+		const completedAt = Date.now();
+		let stepUsage;
 		if (count(input) && count(output) && count(cacheRead) && count(cacheWrite)) {
 			const totalTokens = input + output + cacheRead + cacheWrite;
 			if (count(totalTokens)) {
 				this.contextUsed = input + cacheRead + cacheWrite;
 				turn.input += input + cacheRead + cacheWrite;
 				turn.output += output;
+				turn.inputUncached += input;
+				turn.cacheRead += cacheRead;
+				turn.cacheWrite += cacheWrite;
 				const usd = object(cost)?.total;
 				if (typeof usd === "number" && Number.isFinite(usd) && usd >= 0 && turn.costUsd !== void 0) turn.costUsd += usd;
 				else if (totalTokens) turn.costUsd = void 0;
-				turn.request.emit({
-					kind: "usage",
-					usage: {
-						inputTokens: input,
-						outputTokens: output,
-						cacheReadTokens: cacheRead,
-						cacheWriteTokens: cacheWrite,
-						totalTokens
-					},
-					turnTotals: {
-						input: turn.input,
-						output: turn.output
-					},
-					...turn.costUsd !== void 0 && { costUsd: turn.costUsd }
-				});
+				stepUsage = {
+					inputTokens: input,
+					outputTokens: output,
+					cacheReadTokens: cacheRead,
+					cacheWriteTokens: cacheWrite,
+					totalTokens
+				};
+				turn.usageSeen = true;
 			}
 		}
+		if (stepUsage === void 0) turn.usageComplete = false;
+		turn.request.emit({
+			kind: "step",
+			completedAt,
+			...turn.requestStartedAt === void 0 ? {} : { startedAt: turn.requestStartedAt },
+			...turn.requestFirstTokenAt === void 0 ? {} : { firstTokenAt: turn.requestFirstTokenAt },
+			...stepUsage === void 0 ? {} : { usage: stepUsage }
+		});
+		turn.requestStartedAt = void 0;
+		turn.requestFirstTokenAt = void 0;
+		if (stepUsage !== void 0) turn.request.emit({
+			kind: "usage",
+			usage: stepUsage,
+			turnTotals: {
+				input: turn.input,
+				output: turn.output
+			}
+		});
 		turn.outcome = message.stopReason === "error" ? failure(message.errorMessage) : message.stopReason === "length" ? { kind: "max-tokens" } : message.stopReason === "aborted" ? { kind: "cancelled" } : { kind: "completed" };
 	}
 	async answer(row, turn) {

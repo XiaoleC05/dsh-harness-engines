@@ -99,14 +99,67 @@ it('sends Pi images and reasoning effort, awaits settlement through retries and 
   } })
   send({ type: 'agent_settled' })
   expect(await pending).toEqual({ kind: 'completed' })
-  expect(events).toEqual([
+  expect(events.filter(event => event.kind === 'reasoning' || event.kind === 'text')).toEqual([
     { kind: 'reasoning', text: '先检查' }, { kind: 'text', text: '你好\u2028world' }, { kind: 'text', text: '!' },
-    { kind: 'usage', turnTotals: { input: 62, output: 3 },
-      usage: { inputTokens: 40, outputTokens: 3, cacheReadTokens: 12, cacheWriteTokens: 10, totalTokens: 65 } },
   ])
+  const steps = events.filter((event): event is Extract<HarnessEngineEvent, { kind: 'step' }> => event.kind === 'step')
+  expect(steps).toHaveLength(2)
+  expect(steps[1]).toMatchObject({
+    kind: 'step', firstTokenAt: expect.any(Number), completedAt: expect.any(Number),
+    usage: { inputTokens: 40, outputTokens: 3, cacheReadTokens: 12, cacheWriteTokens: 10, totalTokens: 65 },
+  })
+  expect(events.filter(event => event.kind === 'usage')).toEqual([{
+    kind: 'usage', turnTotals: { input: 62, output: 3 },
+    usage: { inputTokens: 40, outputTokens: 3, cacheReadTokens: 12, cacheWriteTokens: 10, totalTokens: 65 },
+  }])
   expect(session.contextWindow).toBe(128_000)
   // The session stats estimate (87) must not replace the reported prompt-side occupancy.
   expect(session.contextUsed).toBe(62)
+  await session.close()
+})
+
+it('counts tool-only and usage-less Pi requests without claiming a complete turn total', async () => {
+  const { open, spec, turn, send, events } = mock()
+  const session = await openPiConversation(spec, open)
+  const pending = session.turn(turn)
+  send({ type: 'message_start', message: { role: 'assistant' } })
+  send({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0 } })
+  send({ type: 'message_end', message: {
+    role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: {} }],
+    usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 4, cost: { total: 0.1 } }, stopReason: 'toolUse',
+  } })
+  send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'temporary' } })
+  send({ type: 'agent_settled' })
+  expect(await pending).toMatchObject({ kind: 'failed' })
+  const steps = events.filter((event): event is Extract<HarnessEngineEvent, { kind: 'step' }> => event.kind === 'step')
+  expect(steps).toHaveLength(2)
+  expect(steps[0]).toMatchObject({
+    startedAt: expect.any(Number), firstTokenAt: expect.any(Number), completedAt: expect.any(Number),
+    usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4, totalTokens: 19 },
+  })
+  expect(steps[1]).not.toHaveProperty('usage')
+  // A later usage-less response makes the cumulative turn total unprovable.
+  expect(events.some(event => event.kind === 'usage' && event.turnUsage !== undefined)).toBe(false)
+  // A partial cost from before the quote-less response must not escape as the turn's cost.
+  expect(events.some(event => 'costUsd' in event)).toBe(false)
+  await session.close()
+})
+
+it('emits cumulative turnUsage at settlement when every response carried usage', async () => {
+  const { open, spec, turn, send, events } = mock()
+  const session = await openPiConversation(spec, open)
+  const pending = session.turn(turn)
+  send({ type: 'message_start', message: { role: 'assistant' } })
+  send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok', contentIndex: 0 } })
+  send({ type: 'message_end', message: {
+    role: 'assistant', content: [{ type: 'text', text: 'ok' }],
+    usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 4 }, stopReason: 'stop',
+  } })
+  send({ type: 'agent_settled' })
+  expect(await pending).toEqual({ kind: 'completed' })
+  expect(events.at(-1)).toEqual({
+    kind: 'usage', turnUsage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4, totalTokens: 19 },
+  })
   await session.close()
 })
 

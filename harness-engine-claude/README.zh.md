@@ -50,6 +50,8 @@ kind: "package-reference"
 
 省略 `args` 时使用 `-p`、stream-json 输入与输出、`--verbose`、`--include-partial-messages`，以及由 Host 回答的权限提示。引擎会追加 `--model`、会话选择了推理强度时的 `--effort`，以及重新打开已记录会话时的 `--resume`。第一个会话之前先用 Claude CLI 登录。
 
+开启默认流式部分消息时，每个顶层 `message_start → message_stop` 作为一次内部模型请求步骤上报给 Harness，包含首个文本、推理或工具调用增量与请求自身 usage；`result.usage` 作为整轮累计桶。DSH `assistant/message` 仍保留最近一次请求的 usage，供上下文占用使用。
+
 如果 CLI 在 `cancelGraceMs` 内仍未响应取消，引擎会关闭进程。下一轮会恢复已记录的对话。
 
 可选的 `auxiliaryRoute: { provider, model }` 指定会话标题、压缩和插件辅助调用使用的原生路由。省略时由 Harness 选择宿主原生模型；这些调用不启动或占用 Claude CLI 进程。

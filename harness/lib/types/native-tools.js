@@ -31,6 +31,10 @@ export function trackStep(session, event) {
     if (event.type === 'step/end' || event.type === 'turn/end')
         steps.delete(session);
 }
+/** The step currently open for a Session, when one has started and has not ended. */
+export function currentStep(session) {
+    return steps.get(session);
+}
 export function toolCall(name, args) {
     return { type: 'tool-call', id: brandString('dsh-' + randomUUID()), name, arguments: JSON.stringify(args) };
 }

@@ -6,7 +6,8 @@
 import { createHash } from 'node:crypto';
 import { brandString } from '@deepseek-ai/dsh-brand';
 import { appendHostRecord, resolveCredentialValue } from "./host.js";
-import { beginExternalTool, waitForSnapshot } from "./native-tools.js";
+import { beginExternalTool, currentStep, waitForSnapshot } from "./native-tools.js";
+import { applyStepRecord, applyTurnUsage, emptyTurnStats, harnessStepRecord, HARNESS_STEP_RECORD, HARNESS_TURN_RECORD, } from "./stats.js";
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { HarnessEngineError, stepFailure } from "./error.js";
@@ -137,6 +138,8 @@ class TurnWriter {
             case 'tool':
                 this.toolOutput = true;
                 return;
+            case 'step':
+                return;
             case 'usage':
                 if (event.usage !== undefined)
                     this.usage = event.usage;
@@ -227,6 +230,7 @@ export class EngineRoute {
     pending = new Map();
     active = new Map();
     closing = false;
+    untrackedCalls = 0;
     /**
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
      * @param engine - validated engine registration.
@@ -404,6 +408,11 @@ export class EngineRoute {
         const native = new Set();
         const toolRecords = new Map();
         let opened;
+        const host = currentStep(agent.session) ?? { turn: 0, step: ++this.untrackedCalls };
+        const turnNumber = host.turn;
+        let stepNumber = 0;
+        let stepStats = emptyTurnStats();
+        let finalTurnUsage;
         try {
             await waitForSnapshot(this.ctx, agent, signal);
             signal.throwIfAborted();
@@ -447,6 +456,20 @@ export class EngineRoute {
                     });
                 },
                 emit: (event) => {
+                    if (event.kind === 'step') {
+                        const record = harnessStepRecord(turnNumber, host.step, stepNumber + 1, event);
+                        if (record !== undefined) {
+                            stepNumber += 1;
+                            stepStats = applyStepRecord(stepStats, record);
+                            try {
+                                appendHostRecord(agent.session, HARNESS_STEP_RECORD, record);
+                            }
+                            catch (error) {
+                                this.ctx.logger.warn('harness: 记录步骤统计失败 %o', error);
+                            }
+                        }
+                        return;
+                    }
                     if ((event.kind === 'text' || event.kind === 'reasoning') && event.text)
                         firstMs ??= Date.now() - started;
                     if (event.kind === 'usage') {
@@ -458,6 +481,8 @@ export class EngineRoute {
                         if (turnTotals !== undefined)
                             totals = turnTotals;
                         costUsd = event.costUsd;
+                        if (event.turnUsage !== undefined)
+                            finalTurnUsage = event.turnUsage;
                     }
                     if (event.kind === 'tool') {
                         const id = event.callId;
@@ -491,6 +516,9 @@ export class EngineRoute {
             writer.finish(outcome, name);
         }
         finally {
+            const finalStats = stepNumber === 0
+                ? applyTurnUsage({ ...emptyTurnStats(), steps: finalTurnUsage === undefined ? 0 : 1, usageComplete: finalTurnUsage !== undefined }, finalTurnUsage)
+                : applyTurnUsage(stepStats, finalTurnUsage);
             const row = {
                 engine: this.engine.id, model: options.model, provider: options.provider, sessionId: agent.id,
                 started, durationMs: Date.now() - started, status: signal.aborted ? 'cancelled' : status,
@@ -510,7 +538,7 @@ export class EngineRoute {
                 }
                 try {
                     const tools = [...opened.tools.values()].filter(tool => !native.has(tool.id));
-                    appendHostRecord(agent.session, 'plugin:harness/turn', { ...row, tools });
+                    appendHostRecord(agent.session, HARNESS_TURN_RECORD, { ...row, turn: turnNumber, hostStep: host.step, stats: finalStats, tools });
                 }
                 catch (error) {
                     this.ctx.logger.warn('harness: 记录统计失败 %o', error);

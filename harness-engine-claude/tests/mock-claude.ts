@@ -98,6 +98,33 @@ async function serve(): Promise<void> {
       send({ type: 'result', subtype: 'success', session_id: sessionId, result: 'stream done', modelUsage: { small: { contextWindow: 8192 } } })
       continue
     }
+    if (text === 'multi-step') {
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1', model: 'm1', usage: { input_tokens: 100, cache_read_input_tokens: 1000, cache_creation_input_tokens: 10, output_tokens: 1 } } } })
+      await new Promise(resolve => setTimeout(resolve, 15))
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '先查' } } })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      send({ type: 'assistant', message: { id: 'msg-1', model: 'm1', content: [{ type: 'tool_use', id: 'tool-1', name: 'Read', input: { file_path: 'x' } }], usage: { input_tokens: 100, cache_read_input_tokens: 1000, cache_creation_input_tokens: 10, output_tokens: 20 } } })
+      send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 20 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'x' }] } })
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-2', model: 'm1', usage: { input_tokens: 200, cache_read_input_tokens: 2000, cache_creation_input_tokens: 20, output_tokens: 1 } } } })
+      await new Promise(resolve => setTimeout(resolve, 15))
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } } })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      send({ type: 'assistant', message: { id: 'msg-2', model: 'm1', content: [{ type: 'text', text: 'done' }], usage: { input_tokens: 200, cache_read_input_tokens: 2000, cache_creation_input_tokens: 20, output_tokens: 30 } } })
+      send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 30 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, is_error: false, result: 'done', usage: { input_tokens: 300, cache_read_input_tokens: 3000, cache_creation_input_tokens: 30, output_tokens: 50 }, modelUsage: { m1: { contextWindow: 200000 } } })
+      continue
+    }
+    if (text === 'anonymous-stop') {
+      send({ type: 'stream_event', event: { type: 'message_start', message: { model: 'm1', usage: { input_tokens: 10, output_tokens: 1 } } } })
+      send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 5 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'assistant', message: { model: 'm1', content: [{ type: 'text', text: 'done' }], usage: { input_tokens: 10, output_tokens: 5 } } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, is_error: false, result: 'done', usage: { input_tokens: 10, output_tokens: 5 } })
+      continue
+    }
     if (text === 'background') {
       send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'shell1', name: 'Bash' }] } })
       send({ type: 'system', subtype: 'task_started', task_type: 'local_bash', task_id: 'bg', tool_use_id: 'shell1' })

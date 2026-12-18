@@ -50,6 +50,8 @@ The row needs `ctx.harness` from [`dsh-harness`](../harness/README.md) and `ctx.
 
 Omitted `args` are `-p`, stream-json input and output, `--verbose`, `--include-partial-messages`, and host permission prompts. The engine appends `--model`, `--effort` when the Session chose one, and `--resume` when reopening a recorded session. Sign in with the Claude CLI before the first Session.
 
+With the default partial-message stream enabled, each top-level `message_start → message_stop` is reported to the Harness as one internal model-request step with its first text, reasoning, or tool-call delta and its own usage; `result.usage` carries the cumulative turn buckets. DSH `assistant/message` still keeps the latest request's usage for context occupancy.
+
 If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine closes the process. The next turn resumes the recorded conversation.
 
 An optional `auxiliaryRoute: { provider, model }` selects the native route for Session titles, compaction, and plugin auxiliary calls. When omitted, the Harness selects the host's native model; these calls neither start nor occupy the Claude CLI process.

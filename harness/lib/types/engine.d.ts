@@ -33,6 +33,7 @@ export declare class EngineRoute {
     private readonly pending;
     private readonly active;
     private closing;
+    private untrackedCalls;
     /**
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
      * @param engine - validated engine registration.

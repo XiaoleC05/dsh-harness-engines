@@ -1,6 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.31`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.32`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.32 — 2026-12-19
+
+- 修复外部引擎会话在 DSH 输入框下缺失统计：Harness 新增 `plugin:harness/step` 与 `harnessStats` 投影，按内部模型请求累计轮次、步骤、LLM 耗时、首 token 延迟、tok/s、token 总量与缓存命中；客户端只对外部会话把原生 `sessionStats`/`tokenUsage` 读取映射到该投影，复用原生 StatsPills。
+- Claude Code 对每个顶层 `message_start → message_stop` 上报步骤，以 `result.usage` 提供整轮累计桶；Pi 在每次 `message_end` 上报步骤与累计桶。`assistant/message.usage` 仍保留最近一次请求的 usage 供上下文占用使用。
+- 升级前仅有 `plugin:harness/turn`、没有逐请求明细的旧轮次不进入新投影。新增统计投影、客户端读取接线、实时更新、同轮多步与无步骤回退、Claude/Pi 事件测试；全套 332 passed / 5 skipped。
 
 ## 0.3.0-alpha.31 — 2026-12-18
 
