@@ -1087,7 +1087,9 @@ function resolveAgyCatalogFile(configured, options = {}) {
 /**
 * Normalize an ACP `models` catalog from session/new or session/load into route rows.
 * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
-* unknown models inherit effort, effort default, context, and modality policy from the route's static rows.
+* when it advertises `custom_provider:*` entries (CC Switch configured providers), only those rows are returned so
+* built-in MiniMax models do not pollute the CC Switch-configured list. Unknown models inherit effort, effort default,
+* context, and modality policy from the route's static rows.
 * @param value - raw ACP `models` object.
 * @param fallback - configured route rows used for policy and unchanged defaults.
 * @returns normalized rows, or undefined when the agent advertised no usable model.
@@ -1095,7 +1097,7 @@ function resolveAgyCatalogFile(configured, options = {}) {
 function acpModelsFromSession(value, fallback) {
 	if (!record(value) || !Array.isArray(value.availableModels)) return void 0;
 	const policy = fallback.find((model) => model.default === true) ?? fallback[0];
-	const rows = [];
+	const parsed = [];
 	const seen = /* @__PURE__ */ new Set();
 	for (const raw of value.availableModels) {
 		if (!record(raw)) continue;
@@ -1111,19 +1113,30 @@ function acpModelsFromSession(value, fallback) {
 		const defaultEffort = preferredEffort !== void 0 && efforts.includes(preferredEffort) ? preferredEffort : void 0;
 		const contextWindow = positiveInteger(meta?.contextLimit) ?? known?.contextWindow ?? policy?.contextWindow;
 		const inputModalities = [...known?.inputModalities ?? policy?.inputModalities ?? ["text"]];
-		rows.push({
-			id,
-			name: text(raw.name) ?? known?.name ?? id,
-			...contextWindow === void 0 ? {} : { contextWindow },
-			efforts,
-			...defaultEffort === void 0 ? {} : { defaultEffort },
-			inputModalities
+		const providerId = text(meta?.providerId);
+		parsed.push({
+			row: {
+				id,
+				name: text(raw.name) ?? known?.name ?? id,
+				...contextWindow === void 0 ? {} : { contextWindow },
+				efforts,
+				...defaultEffort === void 0 ? {} : { defaultEffort },
+				inputModalities
+			},
+			...providerId === void 0 ? {} : { providerId }
 		});
 	}
+	const customRows = parsed.filter((entry) => entry.providerId?.startsWith("custom_provider:") === true);
+	const rows = (customRows.length > 0 ? customRows : parsed).map((entry) => entry.row);
 	if (rows.length === 0) return void 0;
 	const current = text(value.currentModelId);
 	const previousDefault = fallback.find((model) => model.default === true)?.id;
-	const defaultId = current !== void 0 && rows.some((row) => row.id === current) ? current : previousDefault !== void 0 && rows.some((row) => row.id === previousDefault) ? previousDefault : rows[0].id;
+	const suffixOf = (id) => id.slice(id.lastIndexOf("/") + 1).replace(/#.*$/u, "");
+	let defaultId;
+	if (current !== void 0 && rows.some((row) => row.id === current)) defaultId = current;
+	else if (previousDefault !== void 0 && rows.some((row) => row.id === previousDefault)) defaultId = previousDefault;
+	else defaultId = rows.find((row) => suffixOf(row.id) === suffixOf(current ?? previousDefault ?? ""))?.id;
+	defaultId ??= rows[0].id;
 	return rows.map((row) => ({
 		...row,
 		default: row.id === defaultId
@@ -1365,11 +1378,39 @@ function apply(ctx, config) {
 			const [providerName, primary] = entry;
 			const watchFile = resolved.modelCatalogWatchFile === void 0 ? void 0 : expandCatalogPath(resolved.modelCatalogWatchFile);
 			let lastCatalogKey = modelCatalogKey(primary.models);
+			let repairingDefault = false;
+			const repairStaleDefault = () => {
+				if (repairingDefault) return;
+				try {
+					const service = ctx.get("agentDefaultModel");
+					const current = service?.currentSelection?.();
+					if (current === void 0 || current.provider !== providerName || typeof current.model !== "string") return;
+					if (liveModels?.some((model) => model.id === current.model) === true) return;
+					const chosen = liveModels?.find((model) => model.default === true) ?? liveModels?.[0];
+					if (chosen === void 0 || typeof service?.saveSelection !== "function") return;
+					repairingDefault = true;
+					Promise.resolve(service.saveSelection({
+						provider: providerName,
+						model: chosen.id,
+						...chosen.defaultEffort === void 0 ? {} : { reasoningEffort: chosen.defaultEffort }
+					})).then(() => {
+						repairingDefault = false;
+						for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
+					}, (error) => {
+						repairingDefault = false;
+						ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not repair stale default model: %o`, error);
+					});
+				} catch (error) {
+					repairingDefault = false;
+					ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not inspect the default model: %o`, error);
+				}
+			};
 			const ingest = (raw) => {
 				if (disposed) return;
 				const derived = acpModelsFromSession(raw, primary.models);
 				if (derived === void 0) return;
 				liveModels = derived.map(toModelConfig);
+				repairStaleDefault();
 				const next = modelCatalogKey(liveModels);
 				if (next === lastCatalogKey) return;
 				lastCatalogKey = next;

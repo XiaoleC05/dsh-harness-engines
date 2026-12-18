@@ -1,6 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.29`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.30`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.30 — 2026-12-18
+
+- 让 MiniMax Code 模型菜单与 CC Switch 的模型配置一致：ACP `availableModels` 中若带 `_meta.minimax-code/model.providerId=custom_provider:*`（CC Switch 自定义供应商），只保留这些自定义供应商模型，不再混入 5 个 MiniMax 内置模型；当前本机显示 4 项：MiniMax-M4、MiniMax-M3.1-Flash、MiniMax-M3、MiniMax-M4-Highspeed。
+- 没有任何 custom_provider 条目时仍保留 ACP 全量目录。ACP `currentModelId` 属于被过滤掉的内置模型时，按同名模型后缀选择自定义模型为默认（当前从 `minimax/MiniMax-M3.1-Flash` 转为 `custom_provider:mini-max-payg/MiniMax-M3.1-Flash`）；若 DSH 已保存的全局默认模型被过滤掉，也会自动迁移到该同名自定义模型并发出刷新，避免新会话默认悬空。
+- MiniMax bundle 的静态回退由 9 项缩减为 CC Switch custom_provider 的 4 个模型，默认标记移到 custom MiniMax-M3.1-Flash；静态回退只用于探测完成前或失败时。更新测试与中英文文档。全套 319 passed / 5 skipped。
 
 ## 0.3.0-alpha.29 — 2026-12-18
 

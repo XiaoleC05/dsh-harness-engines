@@ -378,51 +378,61 @@ describe('harness ACP engine', () => {
     expect(roster()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' })
   })
 
-  it('adopts ACP session/new availableModels and refreshes them when the watched config changes', { timeout: TIMEOUT }, async () => {
+  it('adopts only CC Switch custom-provider ACP models and refreshes them when the watched config changes', { timeout: TIMEOUT }, async () => {
     const dir = directory('dsh-acp-live-models-')
     const file = join(dir, 'models.json')
-    const snapshot = (customName: string, current = `custom_provider:demo/${customName}`) => ({
+    const snapshot = (current: string, withM6 = true) => ({
       currentModelId: current,
       availableModels: [
-        { modelId: 'legacy/default', name: 'Legacy', _meta: { 'minimax-code/model': { contextLimit: 400000, thinking: { effortOptions: ['low', 'high'], defaultEffort: 'low' } } } },
-        { modelId: `custom_provider:demo/${customName}`, name: customName, _meta: { 'minimax-code/model': { contextLimit: 1000000, thinking: { mode: 'switchable' } } } },
+        { modelId: 'minimax/MiniMax-M4', name: 'M4', _meta: { 'minimax-code/model': { providerId: 'minimax', contextLimit: 400000, thinking: { effortOptions: ['low', 'high'], defaultEffort: 'low' } } } },
+        { modelId: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5', _meta: { 'minimax-code/model': { providerId: 'custom_provider:demo', contextLimit: 1000000, thinking: { effortOptions: ['low', 'high'], defaultEffort: 'low' } } } },
+        ...withM6 ? [{ modelId: 'custom_provider:demo/MiniMax-M6', name: 'MiniMax-M6', _meta: { 'minimax-code/model': { providerId: 'custom_provider:demo', contextLimit: 1000000 } } }] : [],
       ],
     })
-    writeFileSync(file, JSON.stringify(snapshot('MiniMax-M5')))
+    writeFileSync(file, JSON.stringify(snapshot('custom_provider:demo/MiniMax-M5')))
     const { ctx, create } = await rig({
       env: { MOCK_ACP_MODELS_FILE: file },
-      model: 'legacy/default',
+      model: 'custom_provider:demo/MiniMax-M5',
       engine: {
         modelsFromAcp: true, modelCatalogWatchFile: file,
         routes: { mock: { displayName: 'Mock ACP', models: [
-          { id: 'legacy/default', name: 'Legacy', default: true, contextWindow: 111111, efforts: ['low', 'high'], defaultEffort: 'low', inputModalities: ['text', 'image'] },
+          { id: 'minimax/MiniMax-M4', name: 'M4', default: true, contextWindow: 400000, efforts: ['low', 'high'], defaultEffort: 'low', inputModalities: ['text', 'image'] },
+          { id: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5', contextWindow: 1000000, efforts: ['low', 'high'], defaultEffort: 'low', inputModalities: ['text', 'image'] },
+          { id: 'custom_provider:demo/MiniMax-M6', name: 'MiniMax-M6', contextWindow: 1000000, efforts: ['low', 'high'], defaultEffort: 'low', inputModalities: ['text', 'image'] },
         ] } },
       },
     })
     let rows = await ctx.llm.listModels('mock')
-    for (let attempt = 0; attempt < 100 && rows.length < 2; attempt++) { await sleep(100); rows = await ctx.llm.listModels('mock') }
-    expect(rows.map(row => row.id)).toEqual(['legacy/default', 'custom_provider:demo/MiniMax-M5'])
+    for (let attempt = 0; attempt < 100 && rows.some(row => row.id === 'minimax/MiniMax-M4'); attempt++) { await sleep(100); rows = await ctx.llm.listModels('mock') }
+    expect(rows.map(row => row.id)).toEqual(['custom_provider:demo/MiniMax-M5', 'custom_provider:demo/MiniMax-M6'])
     expect(rows.find(row => row.id === 'custom_provider:demo/MiniMax-M5')?.name).toBe('MiniMax-M5')
-    const resolved = await ctx.llm.resolveModelInfo('mock', 'legacy/default')
+    const resolved = await ctx.llm.resolveModelInfo('mock', 'custom_provider:demo/MiniMax-M5')
     expect(resolved.reasoning?.efforts.map(effort => String(effort.id))).toEqual(['low', 'high'])
     expect(String(resolved.reasoning?.defaultEffort)).toBe('low')
     const { agent } = await create('acp-live-default-roster')
     const roster = () => ctx.sessionProjections.getProjections(agent.session).values.harnessEngines?.engines.find(entry => entry.id === 'mock')
     expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M5')
+    let savedDefault: { provider: string; model: string } | null = null
+    let currentDefault = { provider: 'mock', model: 'minimax/MiniMax-M4' }
+    ctx.provide('agentDefaultModel' as never, {
+      currentSelection: () => currentDefault,
+      saveSelection: (next: { provider: string; model: string }) => { savedDefault = next; currentDefault = next; return Promise.resolve() },
+    } as never)
     let updates = 0
     ctx.on('llm/models-updated', (provider: string) => { if (provider === 'mock') updates++ })
-    writeFileSync(file, JSON.stringify(snapshot('MiniMax-M6')))
+    writeFileSync(file, JSON.stringify(snapshot('custom_provider:demo/MiniMax-M6')))
     for (let attempt = 0; attempt < 100 && updates === 0; attempt++) await sleep(100)
     expect(updates).toBeGreaterThan(0)
     rows = await ctx.llm.listModels('mock')
-    expect(rows.map(row => row.id)).toEqual(['legacy/default', 'custom_provider:demo/MiniMax-M6'])
-    expect(rows.find(row => row.id === 'custom_provider:demo/MiniMax-M6')?.name).toBe('MiniMax-M6')
+    expect(rows.map(row => row.id)).toEqual(['custom_provider:demo/MiniMax-M5', 'custom_provider:demo/MiniMax-M6'])
     expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M6')
-    const beforeDefaultChange = updates
-    writeFileSync(file, JSON.stringify(snapshot('MiniMax-M6', 'legacy/default')))
-    for (let attempt = 0; attempt < 100 && updates === beforeDefaultChange; attempt++) await sleep(100)
-    expect(updates).toBeGreaterThan(beforeDefaultChange)
-    expect(roster()?.model).toBe('legacy/default')
+    const beforeListChange = updates
+    writeFileSync(file, JSON.stringify(snapshot('custom_provider:demo/MiniMax-M5', false)))
+    for (let attempt = 0; attempt < 100 && updates === beforeListChange; attempt++) await sleep(100)
+    expect(updates).toBeGreaterThan(beforeListChange)
+    rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => row.id)).toEqual(['custom_provider:demo/MiniMax-M5'])
+    expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M5')
   })
 
   it('keeps the configured fallback when an ACP session advertises no models', { timeout: TIMEOUT }, async () => {

@@ -208,7 +208,9 @@ export function resolveAgyCatalogFile(configured, options = {}) {
 /**
  * Normalize an ACP `models` catalog from session/new or session/load into route rows.
  * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
- * unknown models inherit effort, effort default, context, and modality policy from the route's static rows.
+ * when it advertises `custom_provider:*` entries (CC Switch configured providers), only those rows are returned so
+ * built-in MiniMax models do not pollute the CC Switch-configured list. Unknown models inherit effort, effort default,
+ * context, and modality policy from the route's static rows.
  * @param value - raw ACP `models` object.
  * @param fallback - configured route rows used for policy and unchanged defaults.
  * @returns normalized rows, or undefined when the agent advertised no usable model.
@@ -217,7 +219,7 @@ export function acpModelsFromSession(value, fallback) {
     if (!record(value) || !Array.isArray(value.availableModels))
         return undefined;
     const policy = fallback.find(model => model.default === true) ?? fallback[0];
-    const rows = [];
+    const parsed = [];
     const seen = new Set();
     for (const raw of value.availableModels) {
         if (!record(raw))
@@ -237,21 +239,34 @@ export function acpModelsFromSession(value, fallback) {
         const defaultEffort = preferredEffort !== undefined && efforts.includes(preferredEffort) ? preferredEffort : undefined;
         const contextWindow = positiveInteger(meta?.contextLimit) ?? known?.contextWindow ?? policy?.contextWindow;
         const inputModalities = [...(known?.inputModalities ?? policy?.inputModalities ?? ['text'])];
-        rows.push({
-            id,
-            name: text(raw.name) ?? known?.name ?? id,
-            ...contextWindow === undefined ? {} : { contextWindow },
-            efforts,
-            ...defaultEffort === undefined ? {} : { defaultEffort },
-            inputModalities,
+        const providerId = text(meta?.providerId);
+        parsed.push({
+            row: {
+                id,
+                name: text(raw.name) ?? known?.name ?? id,
+                ...contextWindow === undefined ? {} : { contextWindow },
+                efforts,
+                ...defaultEffort === undefined ? {} : { defaultEffort },
+                inputModalities,
+            },
+            ...providerId === undefined ? {} : { providerId },
         });
     }
+    const customRows = parsed.filter(entry => entry.providerId?.startsWith('custom_provider:') === true);
+    const rows = (customRows.length > 0 ? customRows : parsed).map(entry => entry.row);
     if (rows.length === 0)
         return undefined;
     const current = text(value.currentModelId);
     const previousDefault = fallback.find(model => model.default === true)?.id;
-    const defaultId = current !== undefined && rows.some(row => row.id === current) ? current
-        : previousDefault !== undefined && rows.some(row => row.id === previousDefault) ? previousDefault : rows[0].id;
+    const suffixOf = (id) => id.slice(id.lastIndexOf('/') + 1).replace(/#.*$/u, '');
+    let defaultId;
+    if (current !== undefined && rows.some(row => row.id === current))
+        defaultId = current;
+    else if (previousDefault !== undefined && rows.some(row => row.id === previousDefault))
+        defaultId = previousDefault;
+    else
+        defaultId = rows.find(row => suffixOf(row.id) === suffixOf(current ?? previousDefault ?? ''))?.id;
+    defaultId ??= rows[0].id;
     return rows.map(row => ({ ...row, default: row.id === defaultId }));
 }
 //# sourceMappingURL=model-catalog.js.map

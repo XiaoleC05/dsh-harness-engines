@@ -151,18 +151,33 @@ describe('agy model catalog reader', () => {
 describe('ACP session model catalog', () => {
   const policy = [{ id: 'old', name: 'Old', default: true, efforts: ['default', 'low', 'high'], defaultEffort: 'default', inputModalities: ['text', 'image'] as ('text' | 'image')[] }]
 
-  it('normalizes ACP availableModels and keeps the advertised default model', () => {
+  it('keeps only CC Switch custom_provider rows and resolves a missing current default by model name', () => {
     const rows = acpModelsFromSession({
-      currentModelId: 'custom_provider:demo/MiniMax-M5',
+      currentModelId: 'minimax/MiniMax-M3.1-Flash',
       availableModels: [
-        { modelId: 'minimax/MiniMax-M4', name: 'M4', _meta: { 'minimax-code/model': { contextLimit: 400000, thinking: { effortOptions: ['low', 'high', 'default'], defaultEffort: 'default' } } } },
-        { modelId: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5', _meta: { 'minimax-code/model': { contextLimit: 1000000, thinking: { mode: 'switchable' } } } },
-        { modelId: 'minimax/MiniMax-M4', name: 'duplicate' },
+        { modelId: 'minimax/MiniMax-M4', name: 'M4', _meta: { 'minimax-code/model': { providerId: 'minimax', contextLimit: 400000, thinking: { effortOptions: ['low', 'high', 'default'], defaultEffort: 'default' } } } },
+        { modelId: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5', _meta: { 'minimax-code/model': { providerId: 'custom_provider:demo', contextLimit: 1000000, thinking: { effortOptions: ['low', 'high', 'default'], defaultEffort: 'default' } } } },
+        { modelId: 'custom_provider:demo/MiniMax-M3.1-Flash', name: 'MiniMax-M3.1-Flash', _meta: { 'minimax-code/model': { providerId: 'custom_provider:demo', contextLimit: 1000000, thinking: { mode: 'switchable' } } } },
+        { modelId: 'custom_provider:demo/MiniMax-M5', name: 'duplicate' },
       ],
     }, policy)
-    expect(rows?.map(model => model.id)).toEqual(['minimax/MiniMax-M4', 'custom_provider:demo/MiniMax-M5'])
-    expect(rows?.[0]).toMatchObject({ name: 'M4', default: false, contextWindow: 400000, efforts: ['low', 'high', 'default'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
-    expect(rows?.[1]).toMatchObject({ name: 'MiniMax-M5', default: true, contextWindow: 1000000, efforts: ['default', 'low', 'high'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
+    expect(rows?.map(model => model.id)).toEqual(['custom_provider:demo/MiniMax-M5', 'custom_provider:demo/MiniMax-M3.1-Flash'])
+    expect(rows?.[0]).toMatchObject({ name: 'MiniMax-M5', default: false, contextWindow: 1000000, efforts: ['low', 'high', 'default'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
+    expect(rows?.[1]).toMatchObject({ name: 'MiniMax-M3.1-Flash', default: true, contextWindow: 1000000, efforts: ['default', 'low', 'high'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
+  })
+
+  it('keeps MiniMax built-ins when no custom provider is advertised', () => {
+    const rows = acpModelsFromSession({
+      currentModelId: 'minimax/MiniMax-M4',
+      availableModels: [
+        { modelId: 'minimax/MiniMax-M4', name: 'M4', _meta: { 'minimax-code/model': { providerId: 'minimax', contextLimit: 400000 } } },
+        { modelId: 'minimax/MiniMax-M3', name: 'M3', _meta: { 'minimax-code/model': { providerId: 'minimax', contextLimit: 512000 } } },
+      ],
+    }, policy)
+    expect(rows?.map(model => model.id)).toEqual(['minimax/MiniMax-M4', 'minimax/MiniMax-M3'])
+    expect(rows?.find(model => model.default)?.id).toBe('minimax/MiniMax-M4')
+    expect(acpModelsFromSession({ availableModels: [{ modelId: 'plain-a' }, { modelId: 'plain-b' }] }, policy)?.map(model => model.id))
+      .toEqual(['plain-a', 'plain-b'])
   })
 
   it('falls back to the previous default id, then the first row, then undefined', () => {
