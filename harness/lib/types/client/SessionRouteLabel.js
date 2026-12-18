@@ -4,6 +4,8 @@ import { useEffect } from 'react';
 import { routeDetails } from "./route.js";
 import css from './SessionRouteLabel.module.css';
 import { Tooltip } from "./Tooltip.js";
+/** A fresh identity on every plugin reload forces the lock effect to clean up stale DOM state. */
+const MODEL_SEAT_LOCK_EPOCH = Symbol('harness model seat lock');
 /** An unbound subagent does not inherit the main session's default model. */
 function useSessionRoute({ sessionId, useProjection, useSession, useSessions, useCatalog, }) {
     const lock = useProjection('modelSelectionLock');
@@ -88,6 +90,6 @@ function useLockedModelSeat(locked) {
         const observer = new MutationObserver(seal);
         observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'aria-disabled', 'tabindex', 'data-harness-model-locked'] });
         return () => { observer.disconnect(); release(); };
-    }, [locked]);
+    }, [locked, MODEL_SEAT_LOCK_EPOCH]);
 }
 //# sourceMappingURL=SessionRouteLabel.js.map

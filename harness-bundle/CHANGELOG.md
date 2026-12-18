@@ -1,6 +1,10 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.22`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.23`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.23 — 2026-12-18
+
+- 锁定状态的宿主模型按钮效果带上每次插件重载都会刷新的 epoch：重载 alpha.23 时旧 disabled 样式会立即清理，改为保持原色的 pointer-events:none + aria-disabled + tabIndex=-1 禁用；无需退出当前会话。
 
 ## 0.3.0-alpha.22 — 2026-12-18
 

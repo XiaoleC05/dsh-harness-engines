@@ -11,6 +11,9 @@ import type {} from './projections.ts'
 import css from './SessionRouteLabel.module.css'
 import { Tooltip } from './Tooltip.tsx'
 
+/** A fresh identity on every plugin reload forces the lock effect to clean up stale DOM state. */
+const MODEL_SEAT_LOCK_EPOCH = Symbol('harness model seat lock')
+
 export interface SessionStatusInjected {
   hooks: {
     catalog: ObservableSnapshot<ModelCatalogSnapshot | null>
@@ -105,5 +108,5 @@ function useLockedModelSeat(locked: boolean): void {
     const observer = new MutationObserver(seal)
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'aria-disabled', 'tabindex', 'data-harness-model-locked'] })
     return () => { observer.disconnect(); release() }
-  }, [locked])
+  }, [locked, MODEL_SEAT_LOCK_EPOCH])
 }
