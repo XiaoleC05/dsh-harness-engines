@@ -1,5 +1,5 @@
 /** 会话标题仅保留路由，活动由原生面板管理。 */
-import type { ReactNode } from 'react';
+import { type ReactNode } from 'react';
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client';
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store';
 import type { ModelCatalogSnapshot } from './route.ts';

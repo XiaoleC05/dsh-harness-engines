@@ -207,9 +207,38 @@ it('only renders a route in the header, leaving context and activities to DSH', 
     t: makeTranslate(en),
   } as SessionRouteLabelProps
   render(<SessionRouteLabel {...props} />)
-  expect(screen.getByText('Claude Code · MiniMax-M4 · High').getAttribute('aria-label')).toBe('Current Claude Code · MiniMax-M4 · High')
+  const label = screen.getByLabelText('Current Claude Code，MiniMax-M4，High')
+  expect(label.getAttribute('aria-label')).toBe('Current Claude Code，MiniMax-M4，High')
+  expect(label.textContent).toBe('Claude CodeMiniMax-M4High')
+  expect([...label.children].map(part => part.textContent)).toEqual(['Claude Code', 'MiniMax-M4', 'High'])
+  expect(label.textContent).not.toContain('·')
+  expect(label.querySelector('[data-route-detail="engine"]')?.textContent).toBe('Claude Code')
   expect(screen.queryByLabelText('Background 2')).toBeNull()
   expect(screen.queryByRole('meter')).toBeNull()
+})
+
+it('disables the host model trigger while the harness session is locked and restores it on unlock', async () => {
+  const host = document.createElement('button')
+  host.setAttribute('aria-haspopup', 'menu')
+  host.innerHTML = '<span data-provider-id="claude-code" data-model-id="MiniMax-M4[1m]">model</span>'
+  document.body.append(host)
+  const common = {
+    ...rowProps({ lock: { selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } } }),
+    useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(catalog),
+    useSession: (select: (value: { subagent: null }) => unknown) => select({ subagent: null }),
+    useSessions: (select: (value: { byId: object }) => unknown) => select({ byId: {} }),
+    t: makeTranslate(en),
+  } as SessionRouteLabelProps
+  const view = render(<SessionRouteLabel {...common} />)
+  await waitFor(() => expect(host.disabled).toBe(true))
+  expect(host.matches(':disabled')).toBe(true)
+  // A host render that resets the DOM attribute must not reopen the model seat.
+  host.disabled = false
+  await waitFor(() => expect(host.disabled).toBe(true))
+  view.rerender(<SessionRouteLabel {...common} useProjection={(key: string) => key === 'modelSelectionLock' ? null : rowProps().useProjection(key)} />)
+  await waitFor(() => expect(host.disabled).toBe(false))
+  view.unmount()
+  host.remove()
 })
 
 it('uses a refreshed custom engine roster without reopening the session', () => {

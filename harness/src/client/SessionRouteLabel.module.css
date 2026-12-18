@@ -1,16 +1,25 @@
 .label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-size: 12px;
   line-height: 22px;
   white-space: nowrap;
   min-width: 0;
-  max-width: min(340px, 25cqi);
+  max-width: min(460px, 38cqi);
   height: 22px;
   padding: 0 8px;
   border-radius: var(--dsw-radius-xs);
   background: var(--dsw-alias-fill-tsp-secondary);
   color: var(--dsw-alias-label-tertiary);
   overflow: hidden;
+}
+
+.part {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @container (max-width: 630px) {
