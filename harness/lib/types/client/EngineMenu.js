@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { IconCheckOutlineRegular, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import { ENGINE_PANE_KEY, activeEngine, pickEngine, routeDetails } from "./route.js";
 import css from './EngineMenu.module.css';
+import { Tooltip } from "./Tooltip.js";
 function LockMark() {
     return (_jsxs("svg", { className: css.lock, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", "aria-hidden": "true", children: [_jsx("rect", { x: "3.5", y: "7", width: "9", height: "6.5", rx: "1.6" }), _jsx("path", { d: "M5.5 7V5.1a2.5 2.5 0 0 1 5 0V7" })] }));
 }
@@ -34,7 +35,8 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
             : selection !== null
                 ? t('engine.ariaSelected', { engine: active.name })
                 : t('engine.ariaUnselected', { engine: active.name });
-    return (_jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, "data-engine-state": state, disabled: hostLocked || lockPending, title: lockPending ? t('engine.lockPending') : sessionLocked ? t('panel.locked') : t('engine.lockHint'), "aria-label": aria, onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), lockPending ? (_jsx("span", { className: css.state, "aria-busy": "true", children: t('engine.lockPending') })) : sessionLocked ? (_jsxs("span", { className: css.locked, children: [_jsx(LockMark, {}), t('engine.locked')] })) : (_jsxs(_Fragment, { children: [_jsx("span", { className: css.state, children: selection !== null ? t('engine.selected') : t('engine.unselected') }), _jsx(IconChevronRightOutlineRegular, { className: css.chevron, "aria-hidden": "true" })] }))] }));
+    const tip = lockPending ? t('engine.lockPending') : sessionLocked ? t('panel.locked') : t('engine.lockHint');
+    return (_jsx(Tooltip, { label: tip, side: "right", delayMs: 250, maxWidth: 300, children: _jsx("span", { className: css.tipWrap, role: "none", children: _jsxs("button", { type: "button", role: "menuitem", className: css.summary, "data-model-menu-pane": ENGINE_PANE_KEY, "data-engine-state": state, disabled: hostLocked || lockPending, "aria-label": aria, onClick: () => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }); }, children: [_jsx("span", { className: css.label, children: t('engine.menu') }), _jsx("span", { className: css.value, children: active.name }), lockPending ? (_jsx("span", { className: css.state, "aria-busy": "true", children: t('engine.lockPending') })) : sessionLocked ? (_jsxs("span", { className: css.locked, children: [_jsx(LockMark, {}), t('engine.locked')] })) : (_jsxs(_Fragment, { children: [_jsx("span", { className: css.state, children: selection !== null ? t('engine.selected') : t('engine.unselected') }), _jsx(IconChevronRightOutlineRegular, { className: css.chevron, "aria-hidden": "true" })] }))] }) }) }));
 }
 /**
  * List engines and record the chosen engine's model. Sending the first message writes the binding.

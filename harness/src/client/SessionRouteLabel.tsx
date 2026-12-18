@@ -9,6 +9,7 @@ import { routeSummary } from './route.ts'
 import type { NS } from './locales.ts'
 import type {} from './projections.ts'
 import css from './SessionRouteLabel.module.css'
+import { Tooltip } from './Tooltip.tsx'
 
 export interface SessionStatusInjected {
   hooks: {
@@ -38,8 +39,10 @@ export function SessionRouteLabel(props: SessionRouteLabelProps): ReactNode {
   const summary = routeSummary({ ...route, engines: route.engines ?? roster?.engines })
   if (!summary) return null
   return (
-    <span className={css.label} title={route.locked ? summary + ' · ' + props.t('panel.locked') : summary} aria-label={props.t('header.aria', { summary })}>
-      {summary}
-    </span>
+    <Tooltip label={route.locked ? summary + ' · ' + props.t('panel.locked') : summary} side="bottom" delayMs={250} maxWidth={360}>
+      <span className={css.label} aria-label={props.t('header.aria', { summary })}>
+        {summary}
+      </span>
+    </Tooltip>
   )
 }

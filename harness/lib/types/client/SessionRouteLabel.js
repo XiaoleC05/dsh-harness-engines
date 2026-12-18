@@ -1,6 +1,7 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import { routeSummary } from "./route.js";
 import css from './SessionRouteLabel.module.css';
+import { Tooltip } from "./Tooltip.js";
 /** An unbound subagent does not inherit the main session's default model. */
 function useSessionRoute({ sessionId, useProjection, useSession, useSessions, useCatalog, }) {
     const lock = useProjection('modelSelectionLock');
@@ -17,6 +18,6 @@ export function SessionRouteLabel(props) {
     const summary = routeSummary({ ...route, engines: route.engines ?? roster?.engines });
     if (!summary)
         return null;
-    return (_jsx("span", { className: css.label, title: route.locked ? summary + ' · ' + props.t('panel.locked') : summary, "aria-label": props.t('header.aria', { summary }), children: summary }));
+    return (_jsx(Tooltip, { label: route.locked ? summary + ' · ' + props.t('panel.locked') : summary, side: "bottom", delayMs: 250, maxWidth: 360, children: _jsx("span", { className: css.label, "aria-label": props.t('header.aria', { summary }), children: summary }) }));
 }
 //# sourceMappingURL=SessionRouteLabel.js.map

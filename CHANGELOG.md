@@ -2,6 +2,11 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.18 — 2026-12-18
+
+- 自研控件的悬浮提示改用与 DSH 原生同款的 Tooltip：模型菜单的「协作模式」行与「引擎」行、引擎设置的上下文窗口、会话路由标签、引擎控制台刷新按钮和任务会话 ID 不再使用浏览器默认的方形 `title` 提示框。
+- 新 Tooltip 使用原生相同的 token、圆角、间距、`transform` 定位与 `data-side`/`data-align`，保留悬停、键盘聚焦与 Escape 关闭。
+
 ## 0.3.0-alpha.17 — 2026-12-18
 
 - 协作模式移入模型/引擎选择列表：一个可见的「协作模式」行直接开关，锁定后显示「已锁定」并禁用；移除底部状态栏的 14px 图标，删除手动「锁定当前选择」按钮。发送首条消息时自动锁定引擎、模型、推理档位与协作模式。

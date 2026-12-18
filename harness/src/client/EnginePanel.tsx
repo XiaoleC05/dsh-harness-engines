@@ -23,6 +23,7 @@ import type {} from './projections.ts'
 import type {} from './panel-slots.ts'
 import css from './EnginePanel.module.css'
 import ui from './EngineConsole.module.css'
+import { Tooltip } from './Tooltip.tsx'
 
 export const PANEL_ID = 'harness-engines' as MainPanelId
 const TASKS_INITIAL = 5
@@ -505,13 +506,16 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
         </div>
         <div className={ui.headerActions}>
           <span className={ui.sync} data-state={syncState}>{syncText}</span>
-          <button type="button" className={`${ui.btn} ${ui.btnRefresh}`}
-            disabled={editing || pending || manualRefresh || docPending}
-            title={editing ? t('console.editingHint') : undefined}
-            onClick={refreshAll}>
-            <IconRefreshOutlineRegular className={ui.refreshIcon} data-busy={manualRefresh || docPending || pending} size={15} aria-hidden />
-            {t('console.refresh')}
-          </button>
+          <Tooltip label={editing ? t('console.editingHint') : undefined} side="bottom" delayMs={250} maxWidth={320}>
+            <span className={ui.tipWrap}>
+              <button type="button" className={`${ui.btn} ${ui.btnRefresh}`}
+                disabled={editing || pending || manualRefresh || docPending}
+                onClick={refreshAll}>
+                <IconRefreshOutlineRegular className={ui.refreshIcon} data-busy={manualRefresh || docPending || pending} size={15} aria-hidden />
+                {t('console.refresh')}
+              </button>
+            </span>
+          </Tooltip>
         </div>
       </header>
 
@@ -599,7 +603,9 @@ export function EnginePanelBody({ useCatalog, t, actions }: EnginePanelBodyProps
                           <span className={ui.taskModel}>{task.model || '—'}</span>
                           <span className={ui.badge} data-tone={task.busy ? 'info' : 'neutral'}>{task.busy ? t('console.tasks.running') : t('console.tasks.idle')}</span>
                         </div>
-                        <span className={ui.meta} title={task.sessionId}>{t('console.tasks.session', { id: shortId(task.sessionId) })}</span>
+                        <Tooltip label={task.sessionId} side="top" delayMs={250} maxWidth={360}>
+                          <span className={ui.meta}>{t('console.tasks.session', { id: shortId(task.sessionId) })}</span>
+                        </Tooltip>
                       </div>
                       {task.busy && confirmStop === task.sessionId ? (
                         <div className={ui.confirm} role="group" aria-label={t('console.tasks.confirmTitle')}>

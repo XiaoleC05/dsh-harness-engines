@@ -2,6 +2,7 @@ import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 /** Collaboration-mode row inside the model-selection menu. */
 import { useState } from 'react';
 import css from './CollaborationToggle.module.css';
+import { Tooltip } from "./Tooltip.js";
 /** One visible '协作模式' button in the model/engine list. It toggles directly; locked Sessions stay read-only. */
 export function CollaborationToggle({ sessionId, useProjection, useSession, useSessions, locked, reportFailure, setTeamMode, t, }) {
     // The harness package has no compile-time dependency on the host team plugin; read its projection structurally.
@@ -29,6 +30,7 @@ export function CollaborationToggle({ sessionId, useProjection, useSession, useS
             reportFailure(t('team.failed', { message: reason instanceof Error ? reason.message : String(reason) }));
         }).finally(() => { setPending(false); });
     };
-    return (_jsxs("button", { type: "button", role: "menuitem", className: css.row, "data-team-state": sessionLocked ? 'locked' : loading ? 'loading' : enabled ? 'on' : 'off', disabled: disabled, "aria-busy": pending || loading || undefined, title: sessionLocked ? t('team.locked') : loading ? t('team.loading') : enabled ? t('team.turnOff') : t('team.turnOn'), onClick: toggle, children: [_jsx("span", { className: css.label, children: t('team.modeLabel') }), _jsx("span", { className: css.state, children: stateText })] }));
+    const tip = sessionLocked ? t('team.locked') : loading ? t('team.loading') : enabled ? t('team.turnOff') : t('team.turnOn');
+    return (_jsx(Tooltip, { label: tip, side: "right", delayMs: 250, maxWidth: 300, children: _jsx("span", { className: css.tipWrap, role: "none", children: _jsxs("button", { type: "button", role: "menuitem", className: css.row, "data-team-state": sessionLocked ? 'locked' : loading ? 'loading' : enabled ? 'on' : 'off', disabled: disabled, "aria-busy": pending || loading || undefined, onClick: toggle, children: [_jsx("span", { className: css.label, children: t('team.modeLabel') }), _jsx("span", { className: css.state, children: stateText })] }) }) }));
 }
 //# sourceMappingURL=CollaborationToggle.js.map

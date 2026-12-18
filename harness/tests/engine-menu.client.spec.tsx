@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -118,7 +118,7 @@ it('shows the displayed engine, model, and effort and explains the automatic loc
   expect(screen.getByText(zh['engine.lockHint'])).toBeTruthy()
 })
 
-it('lists every engine as locked and read-only after the Session is locked', () => {
+it('lists every engine as locked and read-only after the Session is locked', async () => {
   const lock = { selection: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } }
   const row = rowProps({ lock })
   render(<EngineRow {...row} />)
@@ -126,7 +126,10 @@ it('lists every engine as locked and read-only after the Session is locked', () 
   expect(button.textContent).toContain('已锁定')
   expect(button.querySelectorAll('svg')).toHaveLength(1)
   expect(button.hasAttribute('disabled')).toBe(false)
-  expect(button.title).toBe(zh['panel.locked'])
+  expect(button.hasAttribute('title')).toBe(false)
+  fireEvent.pointerEnter(button.parentElement!)
+  await waitFor(() => expect(screen.getByRole('tooltip').textContent).toBe(zh['panel.locked']))
+  fireEvent.pointerLeave(button.parentElement!)
   fireEvent.click(button)
   expect(row.openPane).toHaveBeenCalledOnce()
   cleanup()

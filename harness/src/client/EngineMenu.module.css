@@ -1,3 +1,6 @@
+.tipWrap { display: flex; width: 100%; min-width: 0; }
+.tipWrap > button:disabled { pointer-events: none; }
+
 .summary {
   display: flex;
   align-items: center;

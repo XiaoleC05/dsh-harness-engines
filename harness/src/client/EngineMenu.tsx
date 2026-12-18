@@ -12,6 +12,7 @@ import { ENGINE_PANE_KEY, activeEngine, pickEngine, routeDetails } from './route
 import type { NS } from './locales.ts'
 import type {} from './projections.ts'
 import css from './EngineMenu.module.css'
+import { Tooltip } from './Tooltip.tsx'
 
 /** Catalog and selection callbacks supplied to the engine list. */
 export interface EnginePaneInjected {
@@ -65,31 +66,35 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
     : selection !== null
       ? t('engine.ariaSelected', { engine: active.name })
       : t('engine.ariaUnselected', { engine: active.name })
+  const tip = lockPending ? t('engine.lockPending') : sessionLocked ? t('panel.locked') : t('engine.lockHint')
   return (
-    <button
-      type="button"
-      role="menuitem"
-      className={css.summary}
-      data-model-menu-pane={ENGINE_PANE_KEY}
-      data-engine-state={state}
-      disabled={hostLocked || lockPending}
-      title={lockPending ? t('engine.lockPending') : sessionLocked ? t('panel.locked') : t('engine.lockHint')}
-      aria-label={aria}
-      onClick={() => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }) }}
-    >
-      <span className={css.label}>{t('engine.menu')}</span>
-      <span className={css.value}>{active.name}</span>
-      {lockPending ? (
-        <span className={css.state} aria-busy="true">{t('engine.lockPending')}</span>
-      ) : sessionLocked ? (
-        <span className={css.locked}><LockMark />{t('engine.locked')}</span>
-      ) : (
-        <>
-          <span className={css.state}>{selection !== null ? t('engine.selected') : t('engine.unselected')}</span>
-          <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />
-        </>
-      )}
-    </button>
+    <Tooltip label={tip} side="right" delayMs={250} maxWidth={300}>
+      <span className={css.tipWrap} role="none">
+      <button
+        type="button"
+        role="menuitem"
+        className={css.summary}
+        data-model-menu-pane={ENGINE_PANE_KEY}
+        data-engine-state={state}
+        disabled={hostLocked || lockPending}
+        aria-label={aria}
+        onClick={() => { openPane({ key: ENGINE_PANE_KEY, title: t('engine.menu') }) }}
+      >
+        <span className={css.label}>{t('engine.menu')}</span>
+        <span className={css.value}>{active.name}</span>
+        {lockPending ? (
+          <span className={css.state} aria-busy="true">{t('engine.lockPending')}</span>
+        ) : sessionLocked ? (
+          <span className={css.locked}><LockMark />{t('engine.locked')}</span>
+        ) : (
+          <>
+            <span className={css.state}>{selection !== null ? t('engine.selected') : t('engine.unselected')}</span>
+            <IconChevronRightOutlineRegular className={css.chevron} aria-hidden="true" />
+          </>
+        )}
+      </button>
+      </span>
+    </Tooltip>
   )
 }
 

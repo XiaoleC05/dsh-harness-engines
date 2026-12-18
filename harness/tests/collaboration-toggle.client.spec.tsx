@@ -36,7 +36,11 @@ it('renders a visible 协作模式 option row and toggles when clicked', async (
   expect(row.textContent).toBe('协作模式关闭')
   expect(row.getAttribute('data-team-state')).toBe('off')
   expect(row.disabled).toBe(false)
-  expect(row.title).toBe(zh['team.turnOn'])
+  expect(row.hasAttribute('title')).toBe(false)
+  fireEvent.pointerEnter(row.parentElement!)
+  await waitFor(() => expect(screen.getByRole('tooltip').textContent).toBe(zh['team.turnOn']))
+  fireEvent.pointerLeave(row.parentElement!)
+  await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
   fireEvent.click(row)
   await waitFor(() => expect(setTeamMode).toHaveBeenCalledExactlyOnceWith(true))
   await waitFor(() => expect(row.disabled).toBe(false))
@@ -49,15 +53,18 @@ it('renders a visible 协作模式 option row and toggles when clicked', async (
   await waitFor(() => expect(setTeamMode).toHaveBeenLastCalledWith(false))
 })
 
-it('shows 已锁定 and disables the row after the Session is locked', () => {
+it('shows 已锁定 and disables the row after the Session is locked', async () => {
   for (const enabled of [true, false]) {
     const view = props({ locked: true, enabled })
     render(<CollaborationToggle {...view} />)
     const row = screen.getByRole('menuitem') as HTMLButtonElement
     expect(row.textContent).toBe('协作模式已锁定')
     expect(row.disabled).toBe(true)
-    expect(row.title).toBe(zh['team.locked'])
+    expect(row.hasAttribute('title')).toBe(false)
     expect(row.getAttribute('data-team-state')).toBe('locked')
+    fireEvent.pointerEnter(row.parentElement!)
+    await waitFor(() => expect(screen.getByRole('tooltip').textContent).toBe(zh['team.locked']))
+    fireEvent.pointerLeave(row.parentElement!)
     fireEvent.click(row)
     expect(view.setTeamMode).not.toHaveBeenCalled()
     cleanup()

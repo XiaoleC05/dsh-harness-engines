@@ -1,4 +1,7 @@
 /* Row inside the composer model menu, alongside 模型 / 推理等级 / 引擎. */
+.tipWrap { display: flex; width: 100%; min-width: 0; }
+.tipWrap > button:disabled { pointer-events: none; }
+
 .row {
   display: flex;
   align-items: center;

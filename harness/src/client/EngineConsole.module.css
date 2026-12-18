@@ -1346,3 +1346,6 @@
     animation: none;
   }
 }
+
+.tipWrap { display: inline-flex; min-width: 0; }
+.tipWrap > button:disabled { pointer-events: none; }

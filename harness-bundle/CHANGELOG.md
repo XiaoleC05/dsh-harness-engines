@@ -1,6 +1,11 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.16`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.18`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.18 — 2026-12-18
+
+- 自研控件的悬浮提示改用与 DSH 原生同款的 Tooltip：模型菜单的「协作模式」行与「引擎」行、引擎设置的上下文窗口、会话路由标签、引擎控制台刷新按钮和任务会话 ID 不再使用浏览器默认的方形 `title` 提示框。
+- 新 Tooltip 使用原生相同的 token、圆角、间距、`transform` 定位与 `data-side`/`data-align`，保留悬停、键盘聚焦与 Escape 关闭。
 
 ## 0.3.0-alpha.17 — 2026-12-18
 

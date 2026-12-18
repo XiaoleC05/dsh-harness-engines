@@ -4,6 +4,7 @@ import type { NS, HarnessKey } from './locales.ts'
 import type { EnginePreferences, EngineView, ModelRow } from '../preferences.ts'
 import { formatTokenCount, NATIVE_ENGINE_ID } from './route.ts'
 import css from './EnginePanel.module.css'
+import { Tooltip } from './Tooltip.tsx'
 
 type EditorProps = PropsLocale<typeof NS> & {
   engine: EngineView
@@ -175,10 +176,12 @@ export function EngineEditor({ engine, models, writable, pending, blocked = fals
                 <strong>{row.name}</strong>
                 <span className={css.detail}>{row.provider}/{row.id}</span>
               </div>
-              <span className={css.limit} title={row.contextWindow ? t('context.limit', { limit: row.contextWindow.toLocaleString() }) : undefined}>
+              <Tooltip label={row.contextWindow ? t('context.limit', { limit: row.contextWindow.toLocaleString() }) : undefined} side="top" delayMs={250} maxWidth={280}>
+                <span className={css.limit}>
                 {row.contextWindow ? formatTokenCount(row.contextWindow) : '—'}
                 {row.defaultEffort && <span className={css.detail}>{row.defaultEffort}</span>}
-              </span>
+                </span>
+              </Tooltip>
               {matches(row, settings.preferred) && <span className={css.check}>{t('settings.defaultBadge')}</span>}
               {writable && !native && <button type="button" className={css.quiet} disabled={blocked || pending || dirty || !!edit}
                 onClick={() => editRow(row)}>{t('settings.edit')}</button>}

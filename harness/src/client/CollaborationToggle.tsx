@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { NS } from './locales.ts'
 import css from './CollaborationToggle.module.css'
+import { Tooltip } from './Tooltip.tsx'
 
 export interface CollaborationToggleInjected {
   /** Save one root Session's Agent teamwork mode. */
@@ -41,14 +42,18 @@ export function CollaborationToggle({
       reportFailure(t('team.failed', { message: reason instanceof Error ? reason.message : String(reason) }))
     }).finally(() => { setPending(false) })
   }
+  const tip = sessionLocked ? t('team.locked') : loading ? t('team.loading') : enabled ? t('team.turnOff') : t('team.turnOn')
   return (
-    <button type="button" role="menuitem" className={css.row}
-      data-team-state={sessionLocked ? 'locked' : loading ? 'loading' : enabled ? 'on' : 'off'}
-      disabled={disabled} aria-busy={pending || loading || undefined}
-      title={sessionLocked ? t('team.locked') : loading ? t('team.loading') : enabled ? t('team.turnOff') : t('team.turnOn')}
-      onClick={toggle}>
-      <span className={css.label}>{t('team.modeLabel')}</span>
-      <span className={css.state}>{stateText}</span>
-    </button>
+    <Tooltip label={tip} side="right" delayMs={250} maxWidth={300}>
+      <span className={css.tipWrap} role="none">
+        <button type="button" role="menuitem" className={css.row}
+          data-team-state={sessionLocked ? 'locked' : loading ? 'loading' : enabled ? 'on' : 'off'}
+          disabled={disabled} aria-busy={pending || loading || undefined}
+          onClick={toggle}>
+          <span className={css.label}>{t('team.modeLabel')}</span>
+          <span className={css.state}>{stateText}</span>
+        </button>
+      </span>
+    </Tooltip>
   )
 }
