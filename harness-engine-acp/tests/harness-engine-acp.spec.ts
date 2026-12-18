@@ -381,16 +381,17 @@ describe('harness ACP engine', () => {
   it('adopts ACP session/new availableModels and refreshes them when the watched config changes', { timeout: TIMEOUT }, async () => {
     const dir = directory('dsh-acp-live-models-')
     const file = join(dir, 'models.json')
-    const snapshot = (customName: string) => ({
-      currentModelId: `custom_provider:demo/${customName}`,
+    const snapshot = (customName: string, current = `custom_provider:demo/${customName}`) => ({
+      currentModelId: current,
       availableModels: [
         { modelId: 'legacy/default', name: 'Legacy', _meta: { 'minimax-code/model': { contextLimit: 400000, thinking: { effortOptions: ['low', 'high'], defaultEffort: 'low' } } } },
         { modelId: `custom_provider:demo/${customName}`, name: customName, _meta: { 'minimax-code/model': { contextLimit: 1000000, thinking: { mode: 'switchable' } } } },
       ],
     })
     writeFileSync(file, JSON.stringify(snapshot('MiniMax-M5')))
-    const { ctx } = await rig({
+    const { ctx, create } = await rig({
       env: { MOCK_ACP_MODELS_FILE: file },
+      model: 'legacy/default',
       engine: {
         modelsFromAcp: true, modelCatalogWatchFile: file,
         routes: { mock: { displayName: 'Mock ACP', models: [
@@ -405,6 +406,9 @@ describe('harness ACP engine', () => {
     const resolved = await ctx.llm.resolveModelInfo('mock', 'legacy/default')
     expect(resolved.reasoning?.efforts.map(effort => String(effort.id))).toEqual(['low', 'high'])
     expect(String(resolved.reasoning?.defaultEffort)).toBe('low')
+    const { agent } = await create('acp-live-default-roster')
+    const roster = () => ctx.sessionProjections.getProjections(agent.session).values.harnessEngines?.engines.find(entry => entry.id === 'mock')
+    expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M5')
     let updates = 0
     ctx.on('llm/models-updated', (provider: string) => { if (provider === 'mock') updates++ })
     writeFileSync(file, JSON.stringify(snapshot('MiniMax-M6')))
@@ -413,8 +417,12 @@ describe('harness ACP engine', () => {
     rows = await ctx.llm.listModels('mock')
     expect(rows.map(row => row.id)).toEqual(['legacy/default', 'custom_provider:demo/MiniMax-M6'])
     expect(rows.find(row => row.id === 'custom_provider:demo/MiniMax-M6')?.name).toBe('MiniMax-M6')
-    const current = ctx.llm.listModels('mock')
-    await expect(current).resolves.toEqual(expect.arrayContaining([expect.objectContaining({ id: 'custom_provider:demo/MiniMax-M6' })]))
+    expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M6')
+    const beforeDefaultChange = updates
+    writeFileSync(file, JSON.stringify(snapshot('MiniMax-M6', 'legacy/default')))
+    for (let attempt = 0; attempt < 100 && updates === beforeDefaultChange; attempt++) await sleep(100)
+    expect(updates).toBeGreaterThan(beforeDefaultChange)
+    expect(roster()?.model).toBe('legacy/default')
   })
 
   it('keeps the configured fallback when an ACP session advertises no models', { timeout: TIMEOUT }, async () => {
