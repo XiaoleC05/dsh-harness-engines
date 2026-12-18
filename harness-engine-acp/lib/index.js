@@ -1366,20 +1366,23 @@ function apply(ctx, config) {
 			const watchFile = resolved.modelCatalogWatchFile === void 0 ? void 0 : expandCatalogPath(resolved.modelCatalogWatchFile);
 			let lastCatalogKey = modelCatalogKey(primary.models);
 			const ingest = (raw) => {
+				if (disposed) return;
 				const derived = acpModelsFromSession(raw, primary.models);
 				if (derived === void 0) return;
 				liveModels = derived.map(toModelConfig);
-				const next = catalogKey(routes);
+				const next = modelCatalogKey(liveModels);
 				if (next === lastCatalogKey) return;
 				lastCatalogKey = next;
 				for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
 			};
+			let disposed = false;
 			let probing = false;
 			let pending = false;
 			let activeProbe;
 			let timer;
 			let watcher;
 			const probe = () => {
+				if (disposed) return;
 				if (probing) {
 					pending = true;
 					return;
@@ -1436,6 +1439,8 @@ function apply(ctx, config) {
 				ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error);
 			}
 			ctx.effect(() => () => {
+				disposed = true;
+				pending = false;
 				if (timer !== void 0) clearTimeout(timer);
 				try {
 					watcher?.close();

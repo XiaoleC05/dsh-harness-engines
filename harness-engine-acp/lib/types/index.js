@@ -227,23 +227,28 @@ export function apply(ctx, config) {
             const watchFile = resolved.modelCatalogWatchFile === undefined ? undefined : expandCatalogPath(resolved.modelCatalogWatchFile);
             let lastCatalogKey = modelCatalogKey(primary.models);
             const ingest = (raw) => {
+                if (disposed)
+                    return;
                 const derived = acpModelsFromSession(raw, primary.models);
                 if (derived === undefined)
                     return;
                 liveModels = derived.map(toModelConfig);
-                const next = catalogKey(routes);
+                const next = modelCatalogKey(liveModels);
                 if (next === lastCatalogKey)
                     return;
                 lastCatalogKey = next;
                 for (const provider of Object.keys(routes))
                     ctx.emit('llm/models-updated', provider);
             };
+            let disposed = false;
             let probing = false;
             let pending = false;
             let activeProbe;
             let timer;
             let watcher;
             const probe = () => {
+                if (disposed)
+                    return;
                 if (probing) {
                     pending = true;
                     return;
@@ -297,6 +302,8 @@ export function apply(ctx, config) {
                 }
             }
             ctx.effect(() => () => {
+                disposed = true;
+                pending = false;
                 if (timer !== undefined)
                     clearTimeout(timer);
                 try {

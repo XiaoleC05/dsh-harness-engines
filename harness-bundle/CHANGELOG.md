@@ -1,6 +1,11 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.28`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.29`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.29 — 2026-12-18
+
+- 修复 alpha.28 的默认模型变化检测：`ingest` 改用包含 `default` 标记的 `modelCatalogKey(liveModels)` 比较，CC Switch 只切换 `currentModelId`（模型列表不变）时也会发出 `llm/models-updated` 并刷新 DSH 引擎默认模型。
+- 卸载时设置 disposed 并丢弃排队探针，避免清理后的后台 ACP 进程；补默认模型单独变化的集成断言与 harness README 动态目录说明。
 
 ## 0.3.0-alpha.28 — 2026-12-18
 
