@@ -7,7 +7,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { RouteSelection, ModelCatalogSnapshot } from './route.ts'
+import type { HostRouteState, RouteSelection, ModelCatalogSnapshot } from './route.ts'
 import { ENGINE_PANE_KEY, activeEngine, mergeEngineChoices, pickEngine, routeDetails } from './route.ts'
 import type { NS } from './locales.ts'
 import type {} from './projections.ts'
@@ -16,7 +16,11 @@ import { Tooltip } from './Tooltip.tsx'
 
 /** Catalog and selection callbacks supplied to the engine list. */
 export interface EnginePaneInjected {
-  hooks: { catalog: ObservableSnapshot<ModelCatalogSnapshot | null> }
+  hooks: {
+    catalog: ObservableSnapshot<ModelCatalogSnapshot | null>
+    /** The Host model directory's effective current selection, shared with the native model trigger. */
+    hostRoute: ObservableSnapshot<HostRouteState>
+  }
   /** Record the chosen model. Null means success; otherwise the string is the failure. */
   selectEngine: (selection: RouteSelection) => Promise<string | null>
 }
@@ -46,16 +50,17 @@ function LockMark(): ReactNode {
  * @param props - roster, pane navigation, and locale.
  * @returns the row when the host published an engine roster.
  */
-export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openPane, t }: EngineRowProps): ReactNode {
+export function EngineRow({ useProjection, useCatalog, useHostRoute, locked: hostLocked, openPane, t }: EngineRowProps): ReactNode {
   const roster = useProjection('harnessEngines')
   const recorded = useProjection('modelSelection')?.next ?? null
   const lock = useProjection('modelSelectionLock')
   const catalog = useCatalog(value => value)
+  const hostCurrent = useHostRoute?.(state => state.current)
   const engines = mergeEngineChoices(catalog?.engines, roster?.engines)
   const lockPending = lock === undefined
   const sessionLocked = lock?.selection != null
   // A blank Session inherits the Host default without a model/selection record.
-  const selection = lock?.selection ?? recorded ?? catalog?.default ?? null
+  const selection = hostCurrent !== undefined ? hostCurrent : lock?.selection ?? recorded ?? catalog?.default ?? null
   const active = activeEngine(engines, selection?.provider)
   if (engines.length === 0 || active === undefined) return null
   const state = lockPending ? 'pending' : sessionLocked ? 'locked' : selection !== null ? 'selected' : 'unselected'
@@ -105,15 +110,16 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
  * @returns the pane when the host published an engine roster or a locked selection.
  */
 export function EnginePane({
-  useProjection, useCatalog, locked: hostLocked, dismiss, reportFailure, selectEngine, t,
+  useProjection, useCatalog, useHostRoute, locked: hostLocked, dismiss, reportFailure, selectEngine, t,
 }: EnginePaneProps): ReactNode {
   const roster = useProjection('harnessEngines')
   const recorded = useProjection('modelSelection')?.next ?? null
   const lock = useProjection('modelSelectionLock')
   const catalog = useCatalog(value => value)
+  const hostCurrent = useHostRoute?.(state => state.current)
   const lockPending = lock === undefined
   const sessionLocked = lock?.selection != null
-  const selection = lockPending ? null : lock?.selection ?? recorded ?? catalog?.default ?? null
+  const selection = hostCurrent !== undefined ? hostCurrent : lockPending ? null : lock?.selection ?? recorded ?? catalog?.default ?? null
   const engines = mergeEngineChoices(catalog?.engines, roster?.engines)
   const groups = catalog?.groups ?? []
   const details = routeDetails({ engines, selection, groups })

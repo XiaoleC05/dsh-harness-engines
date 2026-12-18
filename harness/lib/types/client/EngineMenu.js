@@ -14,16 +14,17 @@ function LockMark() {
  * @param props - roster, pane navigation, and locale.
  * @returns the row when the host published an engine roster.
  */
-export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openPane, t }) {
+export function EngineRow({ useProjection, useCatalog, useHostRoute, locked: hostLocked, openPane, t }) {
     const roster = useProjection('harnessEngines');
     const recorded = useProjection('modelSelection')?.next ?? null;
     const lock = useProjection('modelSelectionLock');
     const catalog = useCatalog(value => value);
+    const hostCurrent = useHostRoute?.(state => state.current);
     const engines = mergeEngineChoices(catalog?.engines, roster?.engines);
     const lockPending = lock === undefined;
     const sessionLocked = lock?.selection != null;
     // A blank Session inherits the Host default without a model/selection record.
-    const selection = lock?.selection ?? recorded ?? catalog?.default ?? null;
+    const selection = hostCurrent !== undefined ? hostCurrent : lock?.selection ?? recorded ?? catalog?.default ?? null;
     const active = activeEngine(engines, selection?.provider);
     if (engines.length === 0 || active === undefined)
         return null;
@@ -44,14 +45,15 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
  * @param props - roster, catalog, selection, lock action, and locale.
  * @returns the pane when the host published an engine roster or a locked selection.
  */
-export function EnginePane({ useProjection, useCatalog, locked: hostLocked, dismiss, reportFailure, selectEngine, t, }) {
+export function EnginePane({ useProjection, useCatalog, useHostRoute, locked: hostLocked, dismiss, reportFailure, selectEngine, t, }) {
     const roster = useProjection('harnessEngines');
     const recorded = useProjection('modelSelection')?.next ?? null;
     const lock = useProjection('modelSelectionLock');
     const catalog = useCatalog(value => value);
+    const hostCurrent = useHostRoute?.(state => state.current);
     const lockPending = lock === undefined;
     const sessionLocked = lock?.selection != null;
-    const selection = lockPending ? null : lock?.selection ?? recorded ?? catalog?.default ?? null;
+    const selection = hostCurrent !== undefined ? hostCurrent : lockPending ? null : lock?.selection ?? recorded ?? catalog?.default ?? null;
     const engines = mergeEngineChoices(catalog?.engines, roster?.engines);
     const groups = catalog?.groups ?? [];
     const details = routeDetails({ engines, selection, groups });

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useSyncExternalStore } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -8,7 +9,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneProps, type EngineRowProps } from '../src/client/EngineMenu.tsx'
 import { SessionRouteLabel, type SessionRouteLabelProps } from '../src/client/SessionRouteLabel.tsx'
 import { en, zh } from '../src/client/locales.ts'
-import type { ModelCatalogSnapshot, RouteSelection } from '../src/client/route.ts'
+import type { HostRouteState, ModelCatalogSnapshot, RouteSelection } from '../src/client/route.ts'
 
 afterEach(cleanup)
 
@@ -31,6 +32,8 @@ interface ProjectionOptions {
   readonly lockPending?: boolean
   readonly catalog?: ModelCatalogSnapshot | null
   readonly hostLocked?: boolean
+  /** Effective `current` of the Host model directory; omitted to exercise the old-host fallback. */
+  readonly hostCurrent?: RouteSelection | null
 }
 
 function makeProps(options: ProjectionOptions = {}) {
@@ -42,6 +45,9 @@ function makeProps(options: ProjectionOptions = {}) {
     sessionId: brandString<SessionId>('root'),
     locked: options.hostLocked === true,
     useCatalog: (select: (value: ModelCatalogSnapshot | null) => unknown) => select(options.catalog === undefined ? catalog : options.catalog),
+    ...options.hostCurrent === undefined ? {} : {
+      useHostRoute: (select: (value: HostRouteState) => unknown) => select({ current: options.hostCurrent ?? null }),
+    },
     useProjection: (key: string) => {
       if (key === 'harnessEngines') return options.engines === undefined ? { engines } : options.engines === null ? undefined : { engines: options.engines }
       if (key === 'modelSelectionLock') return options.lockPending === true ? undefined : options.lock ?? null
@@ -294,4 +300,58 @@ it('shows the inherited catalog default engine before the first model selection'
   expect(screen.getByRole('menuitemradio', { name: 'Claude Code' }).getAttribute('aria-checked')).toBe('true')
   expect(screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' }).getAttribute('aria-checked')).toBe('false')
   expect(screen.getByRole('status').textContent).toBe('已选择')
+})
+
+it('follows the Host directory current selection when the cached catalog default is stale', () => {
+  const staleCatalog = { ...catalog, default: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
+  const options = {
+    next: null,
+    catalog: staleCatalog,
+    hostCurrent: { provider: 'deepseek-official', model: 'deepseek-chat' },
+  } as const
+  render(<EngineRow {...rowProps(options)} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 DeepSeek Harness，已选择' }).textContent).toContain('DeepSeek Harness')
+  cleanup()
+  render(<EnginePane {...paneProps(options).props} />)
+  expect(screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' }).getAttribute('aria-checked')).toBe('true')
+  expect(screen.getByRole('menuitemradio', { name: 'Claude Code' }).getAttribute('aria-checked')).toBe('false')
+  expect(document.querySelector('[data-engine-detail="engine"]')?.textContent).toBe('DeepSeek Harness')
+  cleanup()
+  render(<EngineRow {...rowProps({ next: null, catalog: staleCatalog, hostCurrent: null })} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 DeepSeek Harness，未选择' })).toBeTruthy()
+})
+
+it('keeps the header on the Host directory current when the cached catalog default is stale', () => {
+  const staleCatalog = { ...catalog, default: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } }
+  const props = {
+    ...rowProps({ next: null, catalog: staleCatalog, hostCurrent: { provider: 'deepseek-official', model: 'deepseek-chat' } }),
+    useSession: (select: (value: { subagent: null }) => unknown) => select({ subagent: null }),
+    useSessions: (select: (value: { byId: object }) => unknown) => select({ byId: {} }),
+    t: makeTranslate(en),
+  } as SessionRouteLabelProps
+  render(<SessionRouteLabel {...props} />)
+  expect(document.querySelector('[data-route-detail="engine"]')?.textContent).toBe('DeepSeek Harness')
+  expect(document.querySelector('[data-route-detail="model"]')?.textContent).toBe('deepseek-chat')
+})
+
+it('falls back to the recorded or locked selection when the injected Host route has no current value', () => {
+  const next = { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' } as const
+  const noHostCurrent = (select: (value: HostRouteState) => unknown) => select({ current: undefined })
+  render(<EngineRow {...rowProps({ next })} useHostRoute={noHostCurrent} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已选择' }).textContent).toContain('Claude Code')
+  cleanup()
+  render(<EngineRow {...rowProps({ next: null, lock: { selection: next } })} useHostRoute={noHostCurrent} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已锁定' }).textContent).toContain('Claude Code')
+})
+
+it('rerenders the engine row when the Host directory current changes', () => {
+  const store = createSnapshotStore<HostRouteState>({ current: { provider: 'claude-code', model: 'MiniMax-M4[1m]' } })
+  const useHostRoute = <S,>(select: (value: HostRouteState) => S): S => {
+    const value = useSyncExternalStore(store.subscribe, store.getSnapshot)
+    return select(value)
+  }
+  render(<EngineRow {...rowProps({ next: null })} useHostRoute={useHostRoute} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已选择' })).toBeTruthy()
+  act(() => { store.set({ current: { provider: 'deepseek-official', model: 'deepseek-chat' } }) })
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 DeepSeek Harness，已选择' })).toBeTruthy()
 })

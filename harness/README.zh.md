@@ -44,6 +44,8 @@ kind: "package-reference"
 
 新会话的模式仍由 preset 选择器决定。本包的客户端插件在 composer 模型菜单的选项区加入引擎行，并在会话标题旁显示「引擎 · 模型 · 推理强度」。该行列出 DeepSeek Harness 以及 Antigravity、Grok Build、OpenCode、Kimi Code、ZCode、Claude Code、Codex 等已注册引擎。选择引擎时，若该引擎列出了当前模型则保持该模型，否则记录该引擎的默认模型。随后 composer 模型列表和 /model 菜单只显示该引擎的提供方分组；DeepSeek Harness 显示不属于任何引擎的分组。每个列出的模型只提供它声明的推理强度。模式保持为会话的 preset。引擎行标出「已选择」或「未选择」；打开后的引擎面板展示当前引擎、模型与推理档位，并提供「锁定当前选择」。锁定前可继续切换；锁定后引擎列表的每一项保持可见且只读，尾部显示锁图标和「已锁定」。
 
+引擎行、引擎面板与会话顶栏的当前选择与宿主原生模型按钮读取同一个模型目录 `current`（含锁定状态），空白会话不会回退到本插件自行缓存、可能过期的 `catalog.default`；`settings/document-updated` 到达时也会刷新引擎名册缓存。
+
 ### 引擎中心
 
 **引擎中心**通过公开的 `plugins.tab` 插槽（`id: engines`、`order: 10`）贡献为 DSH 插件页的标签。它用插槽 owner 的 `openPage` / `closePage` 绘制自己的详情页；插件页负责原生标签栏和详情面包屑，本插件不使用宿主内部 UI 组件。标签列出 DeepSeek Harness、Claude Code、Codex、Pi、Antigravity、Grok Build、OpenCode、Oh My Pi、Kimi Code CLI、MiniMax Code 与 ZCode。所有条目的初始状态都是**未检测**；打开介绍页不会启动 CLI、联网、发送模型请求或消耗额度，也不会在挂载时自动运行诊断。

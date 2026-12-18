@@ -8,13 +8,16 @@ import { Tooltip } from "./Tooltip.js";
 /** A fresh identity on every plugin reload forces the lock effect to clean up stale DOM state. */
 const MODEL_SEAT_LOCK_EPOCH = Symbol('harness model seat lock');
 /** An unbound subagent does not inherit the main session's default model. */
-function useSessionRoute({ sessionId, useProjection, useSession, useSessions, useCatalog, }) {
+function useSessionRoute({ sessionId, useProjection, useSession, useSessions, useCatalog, useHostRoute, }) {
     const lock = useProjection('modelSelectionLock');
     const recorded = useProjection('modelSelection')?.next ?? null;
     const catalog = useCatalog(value => value);
+    const hostCurrent = useHostRoute?.(state => state.current);
     const addressed = useSession(snapshot => snapshot.subagent !== null);
     const listed = useSessions(state => state.byId[sessionId]?.origin === 'subagent');
-    const selection = lock?.selection ?? recorded ?? (addressed || listed ? null : catalog?.default ?? null);
+    const selection = hostCurrent !== undefined
+        ? hostCurrent
+        : lock?.selection ?? recorded ?? (addressed || listed ? null : catalog?.default ?? null);
     return { selection, groups: catalog?.groups ?? [], engines: catalog?.engines, locked: !!lock?.selection };
 }
 export function SessionRouteLabel(props) {

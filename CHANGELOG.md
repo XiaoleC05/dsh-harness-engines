@@ -2,6 +2,12 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.33 — 2026-12-19
+
+- 修复新空白会话中「模型显示 DeepSeek-V4.1-Flash Max，但引擎行显示 Claude Code 已选择」的错配。根因是本插件独立缓存的 `catalog.default` 只在 roster/models 事件刷新，没有跟随宿主全局默认模型的 `settings/document-updated` 更新；宿主原生模型按钮读取 `ModelDirectory` 的新默认，而本插件引擎行、引擎面板与会话顶栏仍用旧默认回退。
+-- 引擎行、引擎面板与会话顶栏改为读取与宿主原生模型按钮相同的 `ModelDirectory.store.current`（锁定态沿用既有 catalog-scope 包装），不再用独立的 `catalog.default` 判定当前选择；同时补齐 `settings/document-updated`、`credentials/record-updated`、`credentials/reference-updated` 的缓存刷新。
+- 新增空白会话中过期 `catalog.default` 与宿主 `current` 相反、宿主 `current` 为空、EMPTY 回退、store 订阅重渲染以及顶栏一致性回归测试；全套 336 passed / 5 skipped。
+
 ## 0.3.0-alpha.32 — 2026-12-19
 
 - 修复外部引擎会话在 DSH 输入框下缺失统计：Harness 新增 `plugin:harness/step` 与 `harnessStats` 投影，按内部模型请求累计轮次、步骤、LLM 耗时、首 token 延迟、tok/s、token 总量与缓存命中；客户端只对外部会话把原生 `sessionStats`/`tokenUsage` 读取映射到该投影，继续使用原生 StatsPills，工具耗时仍取宿主。

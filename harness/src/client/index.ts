@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { EnginePane, EngineRow, type EnginePaneInjected } from './EngineMenu.tsx'
 import { EngineCenter, type EngineCenterInjected } from './EngineCenter.tsx'
@@ -30,7 +30,10 @@ import { makeOperationsRequest } from './operation-request.ts'
 import { registerCatalogScope } from './catalog-scope.ts'
 import { en, NS, zh } from './locales.ts'
 import type {} from './panel-slots.ts'
-import { engineChoices, mergeEngineChoices, visibleProviderIds, type ModelCatalogSnapshot, type RouteSelection } from './route.ts'
+import {
+  engineChoices, mergeEngineChoices, visibleProviderIds,
+  type HostRouteState, type ModelCatalogSnapshot, type RouteSelection,
+} from './route.ts'
 
 /** Client services required to mount the engine row and header. */
 export const inject = [
@@ -45,6 +48,12 @@ export const inject = [
   'remote.agentTeams',
   'sessions',
 ]
+
+const EMPTY_HOST_ROUTE: HostRouteState = {}
+const EMPTY_HOST_ROUTE_FACE: ObservableSnapshot<HostRouteState> = {
+  getSnapshot: () => EMPTY_HOST_ROUTE,
+  subscribe: () => () => {},
+}
 
 /**
  * Register the engine row, its list, and the session header chip.
@@ -91,6 +100,25 @@ export function apply(ctx: Context): void {
   ctx.on('connection/reset', refresh)
   ctx.effect(() => ctx.remote.$on('llm/models-updated', refresh), 'harness: model catalog')
   ctx.effect(() => ctx.remote.$on('llm/adapters-updated', refresh), 'harness: model adapters')
+  // The Host saves the global default on every model selection; keep the fallback copy fresh too.
+  ctx.effect(() => ctx.remote.$on('settings/document-updated', refresh), 'harness: model catalog settings')
+  ctx.effect(() => ctx.remote.$on('credentials/record-updated', refresh), 'harness: model catalog credentials')
+  ctx.effect(() => ctx.remote.$on('credentials/reference-updated', refresh), 'harness: model catalog credential refs')
+
+  /** Same Host directory store the native model trigger reads, after our catalog-scope wrapper. */
+  const hostRouteState = (sessionId: SessionId): ObservableSnapshot<HostRouteState> | undefined => {
+    try {
+      const directories = ctx.get('modelDirectories') as {
+        directoryFor?: (id: SessionId) => { store?: ObservableSnapshot<HostRouteState> }
+      } | undefined
+      const store = directories?.directoryFor?.(sessionId)?.store
+      return store !== undefined && typeof store.getSnapshot === 'function' && typeof store.subscribe === 'function'
+        ? store
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
 
   const selectEngine = async (sessionId: SessionId, selection: RouteSelection): Promise<string | null> => {
     const address = ctx.sessions.subagentAddress(sessionId)
@@ -107,16 +135,20 @@ export function apply(ctx: Context): void {
     name: 'conversation.input.model.options',
     id: 'harness-engine',
     locale: NS,
-    inject: () => ({ hooks: { catalog } }),
+    inject: (sessionId) => {
+      return { hooks: { catalog, hostRoute: hostRouteState(sessionId) ?? EMPTY_HOST_ROUTE_FACE } }
+    },
   }, EngineRow))
   ctx.slots.inject('conversation.input.model.pane', () => ctx.slots.register({
     name: 'conversation.input.model.pane',
     key: 'harness-engine',
     locale: NS,
-    inject: (sessionId): EnginePaneInjected => ({
-      hooks: { catalog },
-      selectEngine: selection => selectEngine(sessionId, selection),
-    }),
+    inject: (sessionId): EnginePaneInjected => {
+      return {
+        hooks: { catalog, hostRoute: hostRouteState(sessionId) ?? EMPTY_HOST_ROUTE_FACE },
+        selectEngine: selection => selectEngine(sessionId, selection),
+      }
+    },
   }, EnginePane))
   // 用可见的“协作模式”行替换宿主原生条目，放在模型/引擎列表里。
   ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
@@ -128,7 +160,9 @@ export function apply(ctx: Context): void {
       setTeamMode: enabled => setTeamMode(sessionId, enabled),
     }),
   }, CollaborationToggle))
-  const sessionStatus = (): SessionStatusInjected => ({ hooks: { catalog } })
+  const sessionStatus = (sessionId: SessionId): SessionStatusInjected => {
+    return { hooks: { catalog, hostRoute: hostRouteState(sessionId) ?? EMPTY_HOST_ROUTE_FACE } }
+  }
   ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
     id: 'harness-route',

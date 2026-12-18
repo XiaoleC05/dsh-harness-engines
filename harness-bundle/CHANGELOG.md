@@ -1,6 +1,11 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.32`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.33`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.33 — 2026-12-19
+
+- 修复新空白会话中「模型 DeepSeek-V4.1-Flash Max，引擎行却显示 Claude Code 已选择」的错配：引擎行、引擎面板与会话顶栏改为读取与宿主原生模型按钮相同的 `ModelDirectory.store.current`，不再使用可能过期的独立 `catalog.default`；并补齐设置与凭据事件的名册缓存刷新。
+- 新增过期默认值、宿主当前选择为空、EMPTY 回退、store 订阅及会话顶栏一致性回归测试；全套 336 passed / 5 skipped。
 
 ## 0.3.0-alpha.32 — 2026-12-19
 

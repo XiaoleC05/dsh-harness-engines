@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { ModelCatalogSnapshot } from './route.ts'
+import type { HostRouteState, ModelCatalogSnapshot } from './route.ts'
 import { mergeEngineChoices, routeDetails } from './route.ts'
 import type { NS } from './locales.ts'
 import type {} from './projections.ts'
@@ -18,6 +18,8 @@ const MODEL_SEAT_LOCK_EPOCH = Symbol('harness model seat lock')
 export interface SessionStatusInjected {
   hooks: {
     catalog: ObservableSnapshot<ModelCatalogSnapshot | null>
+    /** The Host model directory's effective current selection, shared with the native model trigger. */
+    hostRoute: ObservableSnapshot<HostRouteState>
   }
 }
 
@@ -26,14 +28,17 @@ export type SessionRouteLabelProps = PropsRuntime<'conversation.session.header.a
 
 /** An unbound subagent does not inherit the main session's default model. */
 function useSessionRoute({
-  sessionId, useProjection, useSession, useSessions, useCatalog,
+  sessionId, useProjection, useSession, useSessions, useCatalog, useHostRoute,
 }: SessionRouteLabelProps) {
   const lock = useProjection('modelSelectionLock')
   const recorded = useProjection('modelSelection')?.next ?? null
   const catalog = useCatalog(value => value)
+  const hostCurrent = useHostRoute?.(state => state.current)
   const addressed = useSession(snapshot => snapshot.subagent !== null)
   const listed = useSessions(state => state.byId[sessionId]?.origin === 'subagent')
-  const selection = lock?.selection ?? recorded ?? (addressed || listed ? null : catalog?.default ?? null)
+  const selection = hostCurrent !== undefined
+    ? hostCurrent
+    : lock?.selection ?? recorded ?? (addressed || listed ? null : catalog?.default ?? null)
   return { selection, groups: catalog?.groups ?? [], engines: catalog?.engines, locked: !!lock?.selection }
 }
 

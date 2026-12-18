@@ -31,6 +31,12 @@ export interface RouteSelection {
   readonly reasoningEffort?: string
 }
 
+/** The Host model-directory field shared by the native model trigger and harness rows. */
+export interface HostRouteState {
+  /** `undefined` only on the synthetic face injected when no Host directory exists. */
+  readonly current?: RouteSelection | null
+}
+
 /** One catalog model used to name a selection and to pick a native fallback. */
 export interface NamedModel {
   readonly id: string
