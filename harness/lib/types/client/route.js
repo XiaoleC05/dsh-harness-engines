@@ -36,6 +36,29 @@ function providersOf(engine) {
     return engine.providers ?? (engine.provider === '' ? [] : [engine.provider]);
 }
 /**
+ * Join engine lists without dropping a live row while a cached catalog lags behind.
+ * Later lists override field values for the same engine id.
+ * @param lists - engine lists in increasing freshness order.
+ * @returns unique engines in first-seen order.
+ */
+export function mergeEngineChoices(...lists) {
+    const merged = [];
+    const positions = new Map();
+    for (const list of lists) {
+        for (const engine of list ?? []) {
+            const position = positions.get(engine.id);
+            if (position === undefined) {
+                positions.set(engine.id, merged.length);
+                merged.push(engine);
+            }
+            else {
+                merged[position] = engine;
+            }
+        }
+    }
+    return merged;
+}
+/**
  * Provider ids the model menu lists for the active engine.
  * DeepSeek Harness lists every group that no external engine owns.
  * @param engines - roster from `harnessEngines`, or undefined before that projection arrives.

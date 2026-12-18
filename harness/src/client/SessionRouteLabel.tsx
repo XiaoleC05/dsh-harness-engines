@@ -6,7 +6,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ModelCatalogSnapshot } from './route.ts'
-import { routeDetails } from './route.ts'
+import { mergeEngineChoices, routeDetails } from './route.ts'
 import type { NS } from './locales.ts'
 import type {} from './projections.ts'
 import css from './SessionRouteLabel.module.css'
@@ -40,7 +40,7 @@ function useSessionRoute({
 export function SessionRouteLabel(props: SessionRouteLabelProps): ReactNode {
   const roster = props.useProjection('harnessEngines')
   const route = useSessionRoute(props)
-  const engines = route.engines ?? roster?.engines
+  const engines = mergeEngineChoices(route.engines, roster?.engines)
   const details = routeDetails({ ...route, engines })
   const noticeSeq = useRef(0)
   const [lockNotice, setLockNotice] = useState<{ seq: number; anchor: HTMLElement | null } | null>(null)

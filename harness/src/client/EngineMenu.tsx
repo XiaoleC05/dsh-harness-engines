@@ -8,7 +8,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { RouteSelection, ModelCatalogSnapshot } from './route.ts'
-import { ENGINE_PANE_KEY, activeEngine, pickEngine, routeDetails } from './route.ts'
+import { ENGINE_PANE_KEY, activeEngine, mergeEngineChoices, pickEngine, routeDetails } from './route.ts'
 import type { NS } from './locales.ts'
 import type {} from './projections.ts'
 import css from './EngineMenu.module.css'
@@ -51,7 +51,7 @@ export function EngineRow({ useProjection, useCatalog, locked: hostLocked, openP
   const recorded = useProjection('modelSelection')?.next ?? null
   const lock = useProjection('modelSelectionLock')
   const catalog = useCatalog(value => value)
-  const engines = catalog?.engines ?? roster?.engines ?? []
+  const engines = mergeEngineChoices(catalog?.engines, roster?.engines)
   const lockPending = lock === undefined
   const sessionLocked = lock?.selection != null
   // A blank Session inherits the Host default without a model/selection record.
@@ -114,7 +114,7 @@ export function EnginePane({
   const lockPending = lock === undefined
   const sessionLocked = lock?.selection != null
   const selection = lockPending ? null : lock?.selection ?? recorded ?? catalog?.default ?? null
-  const engines = catalog?.engines ?? roster?.engines ?? []
+  const engines = mergeEngineChoices(catalog?.engines, roster?.engines)
   const groups = catalog?.groups ?? []
   const details = routeDetails({ engines, selection, groups })
   const active = activeEngine(engines, selection?.provider)

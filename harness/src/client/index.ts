@@ -30,7 +30,7 @@ import { makeOperationsRequest } from './operation-request.ts'
 import { registerCatalogScope } from './catalog-scope.ts'
 import { en, NS, zh } from './locales.ts'
 import type {} from './panel-slots.ts'
-import { engineChoices, visibleProviderIds, type ModelCatalogSnapshot, type RouteSelection } from './route.ts'
+import { engineChoices, mergeEngineChoices, visibleProviderIds, type ModelCatalogSnapshot, type RouteSelection } from './route.ts'
 
 /** Client services required to mount the engine row and header. */
 export const inject = [
@@ -64,8 +64,8 @@ export function apply(ctx: Context): void {
     const current = ++generation
     void Promise.all([ctx.remote.models.catalog(), request('roster').catch(() => undefined)]).then(([response, roster]) => {
       if (current !== generation || !response.ok) return
-      const engines = engineChoices(roster)
-      catalog.set({ ...response.value, ...engines && { engines } })
+      const engines = engineChoices(roster) ?? catalog.getSnapshot()?.engines
+      catalog.set({ ...response.value, ...engines === undefined ? {} : { engines } })
     }, (error: unknown) => {
       // A disconnected catalog leaves names as ids until the next models update.
       void error
@@ -193,8 +193,10 @@ export function apply(ctx: Context): void {
     }
   })
 
-  const roster = (id: SessionId) => catalog.getSnapshot()?.engines
-    ?? engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot())
+  const roster = (id: SessionId) => mergeEngineChoices(
+    catalog.getSnapshot()?.engines,
+    engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot()),
+  )
   registerCatalogScope(ctx, roster, {
     visibleProviders: (sessionId, selection, groups) => visibleProviderIds(roster(sessionId), selection?.provider, groups),
     watch: (sessionId, onChange) => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeEngine, engineChoices, pickEngine, routeDetails, routeSummary, visibleProviderIds, type EngineChoice, type NamedGroup } from '../src/client/route.ts'
+import { activeEngine, engineChoices, mergeEngineChoices, pickEngine, routeDetails, routeSummary, visibleProviderIds, type EngineChoice, type NamedGroup } from '../src/client/route.ts'
 
 const native: EngineChoice = { id: 'deepseek-harness', name: 'DeepSeek Harness', provider: '', model: '' }
 const claude: EngineChoice = {
@@ -21,6 +21,15 @@ describe('harness engine route', () => {
   it('names the external engine that owns the current provider', () => {
     expect(activeEngine([native, claude], 'claude-code')?.id).toBe('claude-code')
     expect(activeEngine([native, claude], 'deepseek-official')?.id).toBe('deepseek-harness')
+  })
+
+  it('merges a live engine roster over a lagging catalog engine list', () => {
+    const live: EngineChoice = { ...claude, name: 'Claude Code Live' }
+    const merged = mergeEngineChoices([native], [native, claude], [live])
+    expect(merged).toEqual([native, live])
+    expect(mergeEngineChoices(undefined, [native, claude])).toEqual([native, claude])
+    expect(visibleProviderIds(mergeEngineChoices([native], [native, claude]), 'claude-code', groups))
+      .toEqual(['claude-code'])
   })
 
   it('selects an engine default and closes when that default is already selected', () => {

@@ -263,6 +263,18 @@ it('keeps the locked host model trigger hoverable, shows the lock notice on acti
   host.remove()
 })
 
+it('uses the live engine roster when the cached catalog engine list lags behind', () => {
+  const stale = { ...catalog, engines: [engines[0]] }
+  const options = { next: { provider: 'claude-code', model: 'MiniMax-M4[1m]', reasoningEffort: 'high' }, catalog: stale } as const
+  const { props } = paneProps(options)
+  render(<EngineRow {...props} />)
+  expect(screen.getByRole('menuitem', { name: '选择引擎，当前 Claude Code，已选择' })).toBeTruthy()
+  cleanup()
+  render(<EnginePane {...props} />)
+  expect(screen.getByRole('menuitemradio', { name: 'Claude Code' })).toBeTruthy()
+  expect(screen.getByRole('menuitemradio', { name: 'DeepSeek Harness' })).toBeTruthy()
+})
+
 it('uses a refreshed custom engine roster without reopening the session', () => {
   const props = rowProps({ next: { provider: 'acp-demo', model: 'm' } })
   const updated = { ...catalog, engines: [...engines, { id: 'acp-demo', provider: 'acp-demo', model: 'm', name: 'Demo' }] }
