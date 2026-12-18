@@ -2,6 +2,10 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.19 — 2026-12-18
+
+- 使模型菜单的「协作模式」行对齐原生 `.cell`：13px/20px 字体、右对齐值、原生 hover/focus 背景、同圆角与内边距；「已锁定」保留 disabled 语义但不再整行灰化，与相邻模型/引擎条目一致。
+
 ## 0.3.0-alpha.18 — 2026-12-18
 
 - 自研控件的悬浮提示改用与 DSH 原生同款的 Tooltip：模型菜单的「协作模式」行与「引擎」行、引擎设置的上下文窗口、会话路由标签、引擎控制台刷新按钮和任务会话 ID 不再使用浏览器默认的方形 `title` 提示框。

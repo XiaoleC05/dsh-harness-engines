@@ -1,6 +1,10 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.18`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.19`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.19 — 2026-12-18
+
+- 使模型菜单的「协作模式」行对齐原生 `.cell`：13px/20px 字体、右对齐值、原生 hover/focus 背景、同圆角与内边距；「已锁定」保留 disabled 语义但不再整行灰化，与相邻模型/引擎条目一致。
 
 ## 0.3.0-alpha.18 — 2026-12-18
 

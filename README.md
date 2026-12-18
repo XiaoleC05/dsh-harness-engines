@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）、Grok Build（ACP）、OpenCode（ACP）、Oh My Pi（ACP）、Kimi Code（ACP）、MiniMax Code（ACP）或 ZCode（ACP 适配器），并在首轮后锁定引擎和模型。
 
-> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.18（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
+> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.19（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
 |---|---|---|
@@ -15,13 +15,13 @@
 
 ## 安装与升级
 
-本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.18`，必须同时带齐六个资产：
+本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.19`，必须同时带齐六个资产：
 
-- `dsh-harness-bundle-0.3.0-alpha.18.tgz`
-- `dsh-harness-0.3.0-alpha.18.tgz`
-- `dsh-harness-engine-acp-0.3.0-alpha.18.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.18.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.18.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.18.tgz`
+- `dsh-harness-bundle-0.3.0-alpha.19.tgz`
+- `dsh-harness-0.3.0-alpha.19.tgz`
+- `dsh-harness-engine-acp-0.3.0-alpha.19.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.19.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.19.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.19.tgz`
 
-六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.18；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
+六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.19；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
 
 六个包均声明 `engines.dsh: ^0.3.0-rc.3`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。手动打包或升级已有桌面 profile 时使用下方的桌面安装与维护命令；发布工具参数见 [docs/RELEASE.md](../../docs/RELEASE.md)。
 
