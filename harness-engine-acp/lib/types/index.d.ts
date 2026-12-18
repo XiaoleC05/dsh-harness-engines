@@ -91,6 +91,10 @@ export interface Config {
      * CC Switch's `agyConfigDir` or `~/.gemini`. Route models are the fallback when the file is unavailable.
      */
     modelCatalogFile?: string;
+    /** Read the live model directory from the ACP session/new `models.availableModels` response. Configured route models stay the fallback before the first probe and when it fails. */
+    modelsFromAcp?: boolean;
+    /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */
+    modelCatalogWatchFile?: string;
     /** Model ids excluded from the derived and static catalog. Defaults to `[gemini-4-argon]`; pass `[]` to restore it. Keep at least one model per route. */
     unavailableModels?: string[];
     /** Arguments of the executable. */

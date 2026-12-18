@@ -378,6 +378,57 @@ describe('harness ACP engine', () => {
     expect(roster()).toMatchObject({ model: 'gemini-4-neon', reasoningEffort: 'high' })
   })
 
+  it('adopts ACP session/new availableModels and refreshes them when the watched config changes', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-live-models-')
+    const file = join(dir, 'models.json')
+    const snapshot = (customName: string) => ({
+      currentModelId: `custom_provider:demo/${customName}`,
+      availableModels: [
+        { modelId: 'legacy/default', name: 'Legacy', _meta: { 'minimax-code/model': { contextLimit: 400000, thinking: { effortOptions: ['low', 'high'], defaultEffort: 'low' } } } },
+        { modelId: `custom_provider:demo/${customName}`, name: customName, _meta: { 'minimax-code/model': { contextLimit: 1000000, thinking: { mode: 'switchable' } } } },
+      ],
+    })
+    writeFileSync(file, JSON.stringify(snapshot('MiniMax-M5')))
+    const { ctx } = await rig({
+      env: { MOCK_ACP_MODELS_FILE: file },
+      engine: {
+        modelsFromAcp: true, modelCatalogWatchFile: file,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: 'legacy/default', name: 'Legacy', default: true, contextWindow: 111111, efforts: ['low', 'high'], defaultEffort: 'low', inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    let rows = await ctx.llm.listModels('mock')
+    for (let attempt = 0; attempt < 100 && rows.length < 2; attempt++) { await sleep(100); rows = await ctx.llm.listModels('mock') }
+    expect(rows.map(row => row.id)).toEqual(['legacy/default', 'custom_provider:demo/MiniMax-M5'])
+    expect(rows.find(row => row.id === 'custom_provider:demo/MiniMax-M5')?.name).toBe('MiniMax-M5')
+    const resolved = await ctx.llm.resolveModelInfo('mock', 'legacy/default')
+    expect(resolved.reasoning?.efforts.map(effort => String(effort.id))).toEqual(['low', 'high'])
+    expect(String(resolved.reasoning?.defaultEffort)).toBe('low')
+    let updates = 0
+    ctx.on('llm/models-updated', (provider: string) => { if (provider === 'mock') updates++ })
+    writeFileSync(file, JSON.stringify(snapshot('MiniMax-M6')))
+    for (let attempt = 0; attempt < 100 && updates === 0; attempt++) await sleep(100)
+    expect(updates).toBeGreaterThan(0)
+    rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => row.id)).toEqual(['legacy/default', 'custom_provider:demo/MiniMax-M6'])
+    expect(rows.find(row => row.id === 'custom_provider:demo/MiniMax-M6')?.name).toBe('MiniMax-M6')
+    const current = ctx.llm.listModels('mock')
+    await expect(current).resolves.toEqual(expect.arrayContaining([expect.objectContaining({ id: 'custom_provider:demo/MiniMax-M6' })]))
+  })
+
+  it('keeps the configured fallback when an ACP session advertises no models', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-live-models-empty-')
+    const file = join(dir, 'models.json')
+    writeFileSync(file, JSON.stringify({ availableModels: [] }))
+    const { ctx } = await rig({
+      env: { MOCK_ACP_MODELS_FILE: file },
+      engine: { modelsFromAcp: true, modelCatalogWatchFile: file },
+    })
+    await sleep(300)
+    expect((await ctx.llm.listModels('mock')).map(row => row.id)).toEqual(['m1'])
+  })
+
   it('keeps static route models when modelCatalogFile is missing', { timeout: TIMEOUT }, async () => {
     const dir = directory('dsh-acp-missing-catalog-')
     const { ctx } = await rig({ engine: { modelCatalogFile: join(dir, 'missing.json') } })

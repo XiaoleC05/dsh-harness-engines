@@ -78,6 +78,12 @@ function resumedConfigOptions(): SessionConfigOption[] {
   return current
 }
 
+const modelsFile = process.env.MOCK_ACP_MODELS_FILE
+const sessionModels = (): unknown => {
+  if (modelsFile === undefined) return undefined
+  try { return JSON.parse(readFileSync(modelsFile, 'utf8')) } catch { return undefined }
+}
+
 const historyFile = (sessionId: string): string => join(stateDir, `${sessionId}.json`)
 const readHistory = (sessionId: string): string[] => existsSync(historyFile(sessionId))
   ? JSON.parse(readFileSync(historyFile(sessionId), 'utf8')) as string[]
@@ -196,7 +202,8 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
       })
     }
     const modes = { currentModeId: 'ask', availableModes: [{ id: 'ask', name: '问答' }, { id: 'plan', name: '计划' }] }
-    return Promise.resolve({ sessionId, configOptions: currentConfigOptions(), ...process.env.MOCK_MODES === '1' ? { modes } : {} })
+    const models = sessionModels()
+    return Promise.resolve({ sessionId, configOptions: currentConfigOptions(), ...process.env.MOCK_MODES === '1' ? { modes } : {}, ...models === undefined ? {} : { models } })
   })
   .onRequest(methods.agent.session.setMode, ({ params }) => {
     writeFileSync(join(stateDir, 'mode'), params.modeId)
@@ -205,7 +212,8 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
   .onRequest(methods.agent.session.resume, ({ params }) => {
     requireAuth()
     if (!existsSync(historyFile(params.sessionId))) throw RequestError.resourceNotFound(params.sessionId)
-    return Promise.resolve({ configOptions: resumedConfigOptions() })
+    const models = sessionModels()
+    return Promise.resolve({ configOptions: resumedConfigOptions(), ...models === undefined ? {} : { models } })
   })
   .onRequest(methods.agent.session.load, async ({ params, client }) => {
     requireAuth()
@@ -216,7 +224,8 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `replayed ${text}` } },
       })
     }
-    return { configOptions: resumedConfigOptions() }
+    const models = sessionModels()
+    return { configOptions: resumedConfigOptions(), ...models === undefined ? {} : { models } }
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
     const previous = { ...options }

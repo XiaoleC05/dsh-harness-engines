@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { agyModelsFromConfig, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile } from '../src/model-catalog.ts'
+import { acpModelsFromSession, agyModelsFromConfig, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile } from '../src/model-catalog.ts'
 
 const directories: string[] = []
 
@@ -145,5 +145,33 @@ describe('agy model catalog reader', () => {
     const explicit = join(home, 'explicit.json')
     expect(resolveAgyCatalogFile(explicit, { home })).toBe(explicit)
     expect(resolveAgyCatalogFile(join(home, 'missing.json'), { home })).toBe(join(home, 'missing.json'))
+  })
+})
+
+describe('ACP session model catalog', () => {
+  const policy = [{ id: 'old', name: 'Old', default: true, efforts: ['default', 'low', 'high'], defaultEffort: 'default', inputModalities: ['text', 'image'] as ('text' | 'image')[] }]
+
+  it('normalizes ACP availableModels and keeps the advertised default model', () => {
+    const rows = acpModelsFromSession({
+      currentModelId: 'custom_provider:demo/MiniMax-M5',
+      availableModels: [
+        { modelId: 'minimax/MiniMax-M4', name: 'M4', _meta: { 'minimax-code/model': { contextLimit: 400000, thinking: { effortOptions: ['low', 'high', 'default'], defaultEffort: 'default' } } } },
+        { modelId: 'custom_provider:demo/MiniMax-M5', name: 'MiniMax-M5', _meta: { 'minimax-code/model': { contextLimit: 1000000, thinking: { mode: 'switchable' } } } },
+        { modelId: 'minimax/MiniMax-M4', name: 'duplicate' },
+      ],
+    }, policy)
+    expect(rows?.map(model => model.id)).toEqual(['minimax/MiniMax-M4', 'custom_provider:demo/MiniMax-M5'])
+    expect(rows?.[0]).toMatchObject({ name: 'M4', default: false, contextWindow: 400000, efforts: ['low', 'high', 'default'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
+    expect(rows?.[1]).toMatchObject({ name: 'MiniMax-M5', default: true, contextWindow: 1000000, efforts: ['default', 'low', 'high'], defaultEffort: 'default', inputModalities: ['text', 'image'] })
+  })
+
+  it('falls back to the previous default id, then the first row, then undefined', () => {
+    expect(acpModelsFromSession({ availableModels: [{ modelId: 'new' }, { modelId: 'old' }] }, policy)?.find(model => model.default)?.id).toBe('old')
+    expect(acpModelsFromSession({ currentModelId: 'missing', availableModels: [{ modelId: 'new' }, { modelId: 'old' }] }, policy)?.find(model => model.default)?.id).toBe('old')
+    expect(acpModelsFromSession({ availableModels: [{ modelId: 'new' }] }, policy)?.find(model => model.default)?.id).toBe('new')
+    expect(acpModelsFromSession({ availableModels: [] }, policy)).toBeUndefined()
+    expect(acpModelsFromSession({ availableModels: [{ name: 'no id' }] }, policy)).toBeUndefined()
+    expect(acpModelsFromSession({ availableModels: 'no' }, policy)).toBeUndefined()
+    expect(acpModelsFromSession(null, policy)).toBeUndefined()
   })
 })

@@ -515,6 +515,20 @@ export async function openAcpConversation(spec, request) {
             return during(operation(), stage);
         }
     };
+    /** Forward an ACP `models` catalog without letting an observer break the conversation. */
+    const reportModels = (result) => {
+        if (result === null || typeof result !== 'object')
+            return;
+        const models = Reflect.get(result, 'models');
+        if (models === undefined)
+            return;
+        try {
+            spec.onModels?.(models);
+        }
+        catch (error) {
+            spec.warn(`${spec.displayName} model catalog observer failed`, error);
+        }
+    };
     const resumeSession = async (initialized, id) => {
         const capabilities = initialized.agentCapabilities;
         const failures = [];
@@ -528,6 +542,7 @@ export async function openAcpConversation(spec, request) {
                     const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers }), 'session resume');
                     advertisedOptions = result.configOptions ?? null;
                     receiveModes(result.configOptions, result.modes);
+                    reportModels(result);
                     return result.configOptions;
                 }
                 else {
@@ -536,6 +551,7 @@ export async function openAcpConversation(spec, request) {
                         const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers }), 'session load');
                         advertisedOptions = result?.configOptions ?? null;
                         receiveModes(result?.configOptions, result?.modes);
+                        reportModels(result);
                         return result?.configOptions;
                     }
                     finally {
@@ -576,6 +592,7 @@ export async function openAcpConversation(spec, request) {
             sessionId = id;
             advertisedOptions = created.configOptions ?? null;
             receiveModes(created.configOptions, created.modes);
+            reportModels(created);
         }
         else {
             await resumeSession(initialized, request.resume.externalSessionId);

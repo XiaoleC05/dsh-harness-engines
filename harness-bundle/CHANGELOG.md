@@ -1,6 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.27`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.28`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.28 — 2026-12-18
+
+- MiniMax Code 模型目录改为动态同步：bundle 开启 `modelsFromAcp: true` 并监听 `~/.minimax/config.yaml`。插件启动时及该文件变化后，用短生命周期 ACP 探针读取 `session/new` 的 `models.availableModels`，生成 DSH 路由目录并发出 `llm/models-updated`；CC Switch 增删模型、改名、修改上下文/推理档位或当前默认模型后，DSH 模型菜单自动刷新，不再需要改静态列表或重新发版。
+- 静态 9 个 MiniMax 模型保留为探针完成前或失败时的回退。ACP `_meta.minimax-code/model` 的 `contextLimit`、`thinking.effortOptions`、`thinking.defaultEffort` 优先；缺失时继承对应回退模型；`currentModelId` 成为 DSH 路由默认模型。
+- ACP 引擎层新增可复用配置 `modelsFromAcp` 与 `modelCatalogWatchFile`；新增 `onModels` 观察回调、availableModels 规范化、启动/文件变化刷新与回退测试。全套 318 passed / 5 skipped。
 
 ## 0.3.0-alpha.27 — 2026-12-18
 

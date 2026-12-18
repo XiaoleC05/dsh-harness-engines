@@ -5,11 +5,12 @@
  * @module dsh-harness-engine-acp
  */
 import { existsSync, watch } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import z from '@deepseek-ai/schemastery';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { openAcpConversation } from "./conversation.js";
-import { agySwitchSettingsFile, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile } from "./model-catalog.js";
+import { acpModelsFromSession, agySwitchSettingsFile, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile } from "./model-catalog.js";
 export const name = 'harness-engine-acp';
 export const inject = ['harness', 'subprocess'];
 /** Deprecated gateway model excluded unless a config explicitly overrides the list. */
@@ -36,6 +37,8 @@ export const Config = z.object({
     preset: z.string().min(1).required().description('Agent preset whose sessions this engine serves.'),
     command: z.string().min(1).required().description('Executable started for each session\'s conversation.'),
     modelCatalogFile: z.string().min(1).description('Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback.'),
+    modelsFromAcp: z.boolean().default(false).description('Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback.'),
+    modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP models.availableModels probe; ~ expands to the home directory.'),
     unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description('Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route.'),
     args: z.array(z.string()).default([]).description('Arguments of the executable.'),
     modelArgs: z.union([z.object({
@@ -163,7 +166,10 @@ export function apply(ctx, config) {
     let reportedFallback = false;
     const unavailable = new Set((resolved.unavailableModels ?? DEFAULT_UNAVAILABLE_MODELS).map(id => id.trim()).filter(id => id.length > 0));
     const visible = (models) => unavailable.size === 0 ? models : models.filter(model => !unavailable.has(model.id));
+    let liveModels;
     const read = (route) => {
+        if (liveModels !== undefined)
+            return visible(liveModels);
         refreshCatalogFile();
         if (catalogFile === undefined)
             return visible(route.models);
@@ -214,6 +220,95 @@ export function apply(ctx, config) {
     });
     if (catalogFile !== undefined || autoCatalog)
         watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes);
+    if (resolved.modelsFromAcp === true) {
+        const entry = Object.entries(resolved.routes)[0];
+        if (entry !== undefined) {
+            const [providerName, primary] = entry;
+            const watchFile = resolved.modelCatalogWatchFile === undefined ? undefined : expandCatalogPath(resolved.modelCatalogWatchFile);
+            let lastCatalogKey = modelCatalogKey(primary.models);
+            const ingest = (raw) => {
+                const derived = acpModelsFromSession(raw, primary.models);
+                if (derived === undefined)
+                    return;
+                liveModels = derived.map(toModelConfig);
+                const next = catalogKey(routes);
+                if (next === lastCatalogKey)
+                    return;
+                lastCatalogKey = next;
+                for (const provider of Object.keys(routes))
+                    ctx.emit('llm/models-updated', provider);
+            };
+            let probing = false;
+            let pending = false;
+            let activeProbe;
+            let timer;
+            let watcher;
+            const probe = () => {
+                if (probing) {
+                    pending = true;
+                    return;
+                }
+                probing = true;
+                pending = false;
+                const controller = new AbortController();
+                activeProbe = controller;
+                const seed = liveModels?.[0]?.id ?? primary.models[0]?.id ?? 'probe';
+                const request = {
+                    provider: providerName, model: seed, cwd: process.cwd(), env: { ...primary.env }, signal: controller.signal,
+                };
+                const probeSpec = { ...spec, onModels: raw => { ingest(raw); controller.abort(); } };
+                void openAcpConversation(probeSpec, request).then(conversation => conversation.close(), (error) => {
+                    if (controller.signal.aborted)
+                        return;
+                    ctx.logger.warn(`harness-engine-acp "${resolved.engine}": live model probe failed: %o`, error);
+                }).finally(() => {
+                    if (activeProbe === controller)
+                        activeProbe = undefined;
+                    probing = false;
+                    if (pending) {
+                        pending = false;
+                        probe();
+                    }
+                });
+            };
+            const schedule = () => {
+                if (timer !== undefined)
+                    clearTimeout(timer);
+                timer = setTimeout(() => { timer = undefined; probe(); }, 300);
+            };
+            if (watchFile !== undefined) {
+                try {
+                    watcher = watch(dirname(watchFile), { persistent: false }, (_event, filename) => {
+                        if (filename != null && basename(filename.toString()) !== basename(watchFile))
+                            return;
+                        schedule();
+                    });
+                    watcher.on('error', (error) => {
+                        ctx.logger.warn(`harness-engine-acp "${resolved.engine}": stopped watching ${watchFile}: %o`, error);
+                        try {
+                            watcher?.close();
+                        }
+                        catch { }
+                        watcher = undefined;
+                    });
+                }
+                catch (error) {
+                    ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error);
+                }
+            }
+            ctx.effect(() => () => {
+                if (timer !== undefined)
+                    clearTimeout(timer);
+                try {
+                    watcher?.close();
+                }
+                catch { }
+                watcher = undefined;
+                activeProbe?.abort();
+            }, `harness-engine-acp "${resolved.engine}": live model watch`);
+            probe();
+        }
+    }
     if (typeof ctx.harness.registerAcpFactory === 'function') {
         ctx.effect(() => ctx.harness.registerAcpFactory(({ id, name, command, args, model }) => {
             const custom = {
@@ -336,6 +431,26 @@ function watchCatalog(ctx, engine, fileOf, refresh, watchSwitchSettings, routes)
         catch { /* already closed */ }
         settingsWatcher = undefined;
     }, `harness-engine-acp "${engine}": catalog watch`);
+}
+/** Expand a leading `~` in a configured watch path. */
+function expandCatalogPath(file) {
+    if (file === '~')
+        return homedir();
+    if (file.startsWith('~/') || file.startsWith('~\\'))
+        return join(homedir(), file.slice(2));
+    return file;
+}
+function toModelConfig(model) {
+    return {
+        id: model.id, name: model.name, default: model.default,
+        ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+        efforts: [...model.efforts],
+        ...(model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort }),
+        inputModalities: [...model.inputModalities],
+    };
+}
+function modelCatalogKey(models) {
+    return models.map(model => `${model.id}\t${model.name}\t${model.default === true ? 'default' : 'other'}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n');
 }
 function catalogKey(routes) {
     return Object.entries(routes).map(([provider, route]) => `${provider}\n${route.models.map(model => `${model.id}\t${model.name}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n')}`).join('\n');

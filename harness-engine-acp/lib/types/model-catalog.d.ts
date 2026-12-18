@@ -53,5 +53,34 @@ export declare function normalizeAgyRootDir(dir: string, home?: string): string 
  * @returns an existing config file path, or undefined when none is available.
  */
 export declare function resolveAgyCatalogFile(configured: string | undefined, options?: AgyDiscoveryOptions): string | undefined;
+/** One live ACP model row mapped onto the ACP route model shape. */
+export interface AcpCatalogModel {
+    readonly id: string;
+    readonly name: string;
+    readonly default: boolean;
+    readonly contextWindow?: number;
+    readonly efforts: readonly string[];
+    readonly defaultEffort?: string;
+    readonly inputModalities: readonly ('text' | 'image')[];
+}
+/** Static fallback fields used to fill facts the ACP `availableModels` rows do not carry. */
+export interface AcpCatalogFallback {
+    readonly id: string;
+    readonly name?: string;
+    readonly default?: boolean;
+    readonly contextWindow?: number;
+    readonly efforts?: readonly string[];
+    readonly defaultEffort?: string;
+    readonly inputModalities?: readonly ('text' | 'image')[];
+}
+/**
+ * Normalize an ACP `models` catalog from session/new or session/load into route rows.
+ * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
+ * unknown models inherit effort, effort default, context, and modality policy from the route's static rows.
+ * @param value - raw ACP `models` object.
+ * @param fallback - configured route rows used for policy and unchanged defaults.
+ * @returns normalized rows, or undefined when the agent advertised no usable model.
+ */
+export declare function acpModelsFromSession(value: unknown, fallback: readonly AcpCatalogFallback[]): AcpCatalogModel[] | undefined;
 export {};
 //# sourceMappingURL=model-catalog.d.ts.map

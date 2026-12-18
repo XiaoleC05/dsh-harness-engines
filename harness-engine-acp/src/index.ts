@@ -6,14 +6,15 @@
  */
 
 import { existsSync, watch, type FSWatcher } from 'node:fs'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type { HarnessEngineRoute, HarnessPermissionMode } from 'dsh-harness'
+import type { HarnessEngineOpenRequest, HarnessEngineRoute, HarnessPermissionMode } from 'dsh-harness'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { openAcpConversation, type AcpConversationSpec } from './conversation.ts'
-import { agySwitchSettingsFile, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile, type AgyCatalogModel } from './model-catalog.ts'
+import { acpModelsFromSession, agySwitchSettingsFile, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile, type AcpCatalogModel, type AgyCatalogModel } from './model-catalog.ts'
 
 export const name = 'harness-engine-acp'
 export const inject = ['harness', 'subprocess']
@@ -109,6 +110,10 @@ export interface Config {
    * CC Switch's `agyConfigDir` or `~/.gemini`. Route models are the fallback when the file is unavailable.
    */
   modelCatalogFile?: string
+  /** Read the live model directory from the ACP session/new `models.availableModels` response. Configured route models stay the fallback before the first probe and when it fails. */
+  modelsFromAcp?: boolean
+  /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */
+  modelCatalogWatchFile?: string
   /** Model ids excluded from the derived and static catalog. Defaults to `[gemini-4-argon]`; pass `[]` to restore it. Keep at least one model per route. */
   unavailableModels?: string[]
   /** Arguments of the executable. */
@@ -166,6 +171,8 @@ export const Config: z<Config> = z.object({
   preset: z.string().min(1).required().description('Agent preset whose sessions this engine serves.'),
   command: z.string().min(1).required().description('Executable started for each session\'s conversation.'),
   modelCatalogFile: z.string().min(1).description('Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback.'),
+  modelsFromAcp: z.boolean().default(false).description('Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback.'),
+  modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP models.availableModels probe; ~ expands to the home directory.'),
   unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description('Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route.'),
   args: z.array(z.string()).default([]).description('Arguments of the executable.'),
   modelArgs: z.union([z.object({
@@ -269,7 +276,7 @@ function selectionOf(
 }
 
 /** Fields the schema always fills, so `apply` reads them as present. */
-type Defaulted = 'args' | 'resume' | 'permission' | 'idleTimeoutMs' | 'startTimeoutMs' | 'cancelGraceMs' | 'disposeEofGraceMs' | 'disposeGraceMs'
+type Defaulted = 'args' | 'modelsFromAcp' | 'resume' | 'permission' | 'idleTimeoutMs' | 'startTimeoutMs' | 'cancelGraceMs' | 'disposeEofGraceMs' | 'disposeGraceMs'
 
 /**
  * Register the configured ACP engine on `ctx.harness` for this plugin's lifetime.
@@ -300,7 +307,9 @@ export function apply(ctx: Context, config: Config): void {
   const unavailable = new Set((resolved.unavailableModels ?? DEFAULT_UNAVAILABLE_MODELS).map(id => id.trim()).filter(id => id.length > 0))
   const visible = (models: ModelConfig[]): ModelConfig[] =>
     unavailable.size === 0 ? models : models.filter(model => !unavailable.has(model.id))
+  let liveModels: ModelConfig[] | undefined
   const read = (route: RouteConfig): ModelConfig[] => {
+    if (liveModels !== undefined) return visible(liveModels)
     refreshCatalogFile()
     if (catalogFile === undefined) return visible(route.models)
     const derived = readAgyCatalogFile(catalogFile)
@@ -349,6 +358,75 @@ export function apply(ctx: Context, config: Config): void {
     open: request => openAcpConversation(spec, request),
   })
   if (catalogFile !== undefined || autoCatalog) watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes)
+  if (resolved.modelsFromAcp === true) {
+    const entry = Object.entries(resolved.routes)[0]
+    if (entry !== undefined) {
+      const [providerName, primary] = entry
+      const watchFile = resolved.modelCatalogWatchFile === undefined ? undefined : expandCatalogPath(resolved.modelCatalogWatchFile)
+      let lastCatalogKey = modelCatalogKey(primary.models)
+      const ingest = (raw: unknown): void => {
+        const derived = acpModelsFromSession(raw, primary.models)
+        if (derived === undefined) return
+        liveModels = derived.map(toModelConfig)
+        const next = catalogKey(routes)
+        if (next === lastCatalogKey) return
+        lastCatalogKey = next
+        for (const provider of Object.keys(routes)) ctx.emit('llm/models-updated', provider)
+      }
+      let probing = false
+      let pending = false
+      let activeProbe: AbortController | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let watcher: FSWatcher | undefined
+      const probe = (): void => {
+        if (probing) { pending = true; return }
+        probing = true
+        pending = false
+        const controller = new AbortController()
+        activeProbe = controller
+        const seed = liveModels?.[0]?.id ?? primary.models[0]?.id ?? 'probe'
+        const request = {
+          provider: providerName, model: seed, cwd: process.cwd(), env: { ...primary.env }, signal: controller.signal,
+        } as unknown as HarnessEngineOpenRequest
+        const probeSpec: AcpConversationSpec = { ...spec, onModels: raw => { ingest(raw); controller.abort() } }
+        void openAcpConversation(probeSpec, request).then(conversation => conversation.close(), (error: unknown) => {
+          if (controller.signal.aborted) return
+          ctx.logger.warn(`harness-engine-acp "${resolved.engine}": live model probe failed: %o`, error)
+        }).finally(() => {
+          if (activeProbe === controller) activeProbe = undefined
+          probing = false
+          if (pending) { pending = false; probe() }
+        })
+      }
+      const schedule = (): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        timer = setTimeout(() => { timer = undefined; probe() }, 300)
+      }
+      if (watchFile !== undefined) {
+        try {
+          watcher = watch(dirname(watchFile), { persistent: false }, (_event, filename) => {
+            if (filename != null && basename(filename.toString()) !== basename(watchFile)) return
+            schedule()
+          })
+          watcher.on('error', (error: unknown) => {
+            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": stopped watching ${watchFile}: %o`, error)
+            try { watcher?.close() } catch {}
+            watcher = undefined
+          })
+        } catch (error: unknown) {
+          ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error)
+        }
+      }
+      ctx.effect(() => () => {
+        if (timer !== undefined) clearTimeout(timer)
+        try { watcher?.close() } catch {}
+        watcher = undefined
+        activeProbe?.abort()
+      }, `harness-engine-acp "${resolved.engine}": live model watch`)
+      probe()
+    }
+  }
+
   if (typeof ctx.harness.registerAcpFactory === 'function') {
     ctx.effect(() => ctx.harness.registerAcpFactory(({ id, name, command, args, model }) => {
       const custom: AcpConversationSpec = {
@@ -464,6 +542,28 @@ function watchCatalog(
     try { settingsWatcher?.close() } catch { /* already closed */ }
     settingsWatcher = undefined
   }, `harness-engine-acp "${engine}": catalog watch`)
+}
+
+
+/** Expand a leading `~` in a configured watch path. */
+function expandCatalogPath(file: string): string {
+  if (file === '~') return homedir()
+  if (file.startsWith('~/') || file.startsWith('~\\')) return join(homedir(), file.slice(2))
+  return file
+}
+
+function toModelConfig(model: AcpCatalogModel): ModelConfig {
+  return {
+    id: model.id, name: model.name, default: model.default,
+    ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+    efforts: [...model.efforts],
+    ...(model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort }),
+    inputModalities: [...model.inputModalities],
+  }
+}
+
+function modelCatalogKey(models: readonly ModelConfig[]): string {
+  return models.map(model => `${model.id}\t${model.name}\t${model.default === true ? 'default' : 'other'}\t${model.contextWindow ?? ''}\t${model.defaultEffort ?? ''}\t${(model.efforts ?? []).join(',')}\t${(model.inputModalities ?? ['text']).join(',')}`).join('\n')
 }
 
 function catalogKey(routes: Record<string, HarnessEngineRoute>): string {
