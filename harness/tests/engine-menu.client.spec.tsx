@@ -217,11 +217,15 @@ it('only renders a route in the header, leaving context and activities to DSH', 
   expect(screen.queryByRole('meter')).toBeNull()
 })
 
-it('blocks the locked host model trigger without changing its native tone, then restores it on unlock', async () => {
+it('keeps the locked host model trigger hoverable, shows the lock notice on activation, then restores it', async () => {
   const host = document.createElement('button')
   host.setAttribute('aria-haspopup', 'menu')
   host.innerHTML = '<span data-provider-id="claude-code" data-model-id="MiniMax-M4[1m]">model</span>'
   document.body.append(host)
+  // Land the stale alpha.23 lock styles so the hot-reload cleanup is exercised too.
+  host.style.pointerEvents = 'none'
+  host.tabIndex = -1
+  host.setAttribute('data-harness-model-locked', '')
   let opens = 0
   host.addEventListener('click', () => { opens += 1 })
   const common = {
@@ -235,27 +239,26 @@ it('blocks the locked host model trigger without changing its native tone, then 
   await waitFor(() => expect(host.getAttribute('aria-disabled')).toBe('true'))
   expect(host.disabled).toBe(false)
   expect(host.matches(':disabled')).toBe(false)
-  expect(host.style.pointerEvents).toBe('none')
-  expect(host.tabIndex).toBe(-1)
+  expect(host.style.pointerEvents).toBe('', 'hover is no longer blocked by pointer-events')
+  expect(host.tabIndex).toBe(0)
   expect(host.hasAttribute('data-harness-model-locked')).toBe(true)
   fireEvent.click(host)
-  expect(opens).toBe(0)
+  expect(opens).toBe(0, 'the native model menu must not open')
+  expect(screen.getByRole('alert').textContent).toContain('This session is locked to one engine and model. Start a new session to switch.')
   let keys = 0
   host.addEventListener('keydown', () => { keys += 1 })
   fireEvent.keyDown(host, { key: 'Enter' })
   expect(keys).toBe(0)
   // A host render that resets the DOM attributes must not reopen the model seat.
-  host.style.pointerEvents = 'auto'
   host.removeAttribute('aria-disabled')
-  host.tabIndex = 0
-  await waitFor(() => expect(host.style.pointerEvents).toBe('none'))
-  expect(host.getAttribute('aria-disabled')).toBe('true')
-  expect(host.tabIndex).toBe(-1)
+  await waitFor(() => expect(host.getAttribute('aria-disabled')).toBe('true'))
+  expect(host.style.pointerEvents).toBe('')
+  expect(host.tabIndex).toBe(0)
   view.rerender(<SessionRouteLabel {...common} useProjection={(key: string) => key === 'modelSelectionLock' ? null : rowProps().useProjection(key)} />)
-  await waitFor(() => expect(host.style.pointerEvents).toBe(''))
-  expect(host.hasAttribute('aria-disabled')).toBe(false)
+  await waitFor(() => expect(host.hasAttribute('aria-disabled')).toBe(false))
   expect(host.tabIndex).toBe(0)
   expect(host.hasAttribute('data-harness-model-locked')).toBe(false)
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
   view.unmount()
   host.remove()
 })

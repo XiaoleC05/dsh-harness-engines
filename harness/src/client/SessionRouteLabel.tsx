@@ -1,9 +1,10 @@
 /** 会话标题仅保留路由，活动由原生面板管理。 */
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
+import { IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ModelCatalogSnapshot } from './route.ts'
 import { routeDetails } from './route.ts'
 import type { NS } from './locales.ts'
@@ -41,27 +42,42 @@ export function SessionRouteLabel(props: SessionRouteLabelProps): ReactNode {
   const route = useSessionRoute(props)
   const engines = route.engines ?? roster?.engines
   const details = routeDetails({ ...route, engines })
-  useLockedModelSeat(route.locked)
+  const noticeSeq = useRef(0)
+  const [lockNotice, setLockNotice] = useState<{ seq: number; anchor: HTMLElement | null } | null>(null)
+  useLockedModelSeat(route.locked, button => {
+    noticeSeq.current += 1
+    setLockNotice({ seq: noticeSeq.current, anchor: button.closest<HTMLElement>('[data-composer-card]') })
+  })
+  useEffect(() => { if (!route.locked) setLockNotice(null) }, [route.locked])
   if (details === undefined) return null
   const parts = [details.engine, details.model, details.effort].filter((part): part is string => part !== undefined)
   const summary = parts.join('，')
   const segments = [details.engine, details.model, details.effort]
   return (
-    <Tooltip label={route.locked ? `${summary}（${props.t('panel.locked')}）` : summary} side="bottom" delayMs={250} maxWidth={360}>
-      <span className={css.label} aria-label={props.t('header.aria', { summary })}>
-        {segments.map((part, index) => part === undefined ? null : (
-          <span key={index} className={css.part} data-route-detail={['engine', 'model', 'effort'][index]}>{part}</span>
-        ))}
-      </span>
-    </Tooltip>
+    <>
+      <Tooltip label={route.locked ? `${summary}（${props.t('panel.locked')}）` : summary} side="bottom" delayMs={250} maxWidth={360}>
+        <span className={css.label} aria-label={props.t('header.aria', { summary })}>
+          {segments.map((part, index) => part === undefined ? null : (
+            <span key={index} className={css.part} data-route-detail={['engine', 'model', 'effort'][index]}>{part}</span>
+          ))}
+        </span>
+      </Tooltip>
+      {lockNotice === null ? null : (
+        <Toast key={lockNotice.seq} text={props.t('panel.locked')} icon={<IconWarningOutlineRegular />}
+          anchor={lockNotice.anchor} holdMs={4000}
+          onDone={() => setLockNotice(current => current?.seq === lockNotice.seq ? null : current)} />
+      )}
+    </>
   )
 }
 
-/** Keep the locked host model seat at its normal tone while removing its click target and hover chrome. */
-function useLockedModelSeat(locked: boolean): void {
+/** Keep the locked host model seat in its native tone and hover frame; activation shows the lock notice. */
+function useLockedModelSeat(locked: boolean, showLocked: (button: HTMLButtonElement) => void): void {
+  const showLockedRef = useRef(showLocked)
+  showLockedRef.current = showLocked
   useEffect(() => {
     if (!locked || typeof document === 'undefined') return
-    type Saved = { tabIndex: number; ariaDisabled: string | null; pointerEvents: string; onBlock: (event: Event) => void }
+    type Saved = { ariaDisabled: string | null; onBlock: (event: Event) => void }
     const owned = new Map<HTMLButtonElement, Saved>()
     const block = (event: Event): void => {
       if (event.type === 'keydown') {
@@ -70,35 +86,29 @@ function useLockedModelSeat(locked: boolean): void {
       }
       event.preventDefault()
       event.stopImmediatePropagation()
+      showLockedRef.current(event.currentTarget as HTMLButtonElement)
     }
     const seal = (): void => {
       for (const button of document.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')) {
         if (button.querySelector('[data-model-id]') === null) continue
         if (!owned.has(button)) {
-          owned.set(button, {
-            tabIndex: button.tabIndex,
-            ariaDisabled: button.getAttribute('aria-disabled'),
-            pointerEvents: button.style.pointerEvents,
-            onBlock: block,
-          })
+          owned.set(button, { ariaDisabled: button.getAttribute('aria-disabled'), onBlock: block })
           button.addEventListener('click', block, true)
           button.addEventListener('keydown', block, true)
         }
-        if (button.style.pointerEvents !== 'none') button.style.pointerEvents = 'none'
+        // alpha.23 wrote these legacy lock styles; clear them on hot reload so hover works again.
+        if (button.style.pointerEvents === 'none') button.style.pointerEvents = ''
+        if (button.tabIndex === -1) button.removeAttribute('tabindex')
         if (button.getAttribute('aria-disabled') !== 'true') button.setAttribute('aria-disabled', 'true')
-        if (button.tabIndex !== -1) button.tabIndex = -1
         if (!button.hasAttribute('data-harness-model-locked')) button.setAttribute('data-harness-model-locked', '')
-        if (document.activeElement === button) button.blur()
       }
     }
     const release = (): void => {
       for (const [button, saved] of owned) {
         button.removeEventListener('click', saved.onBlock, true)
         button.removeEventListener('keydown', saved.onBlock, true)
-        button.style.pointerEvents = saved.pointerEvents
         if (saved.ariaDisabled === null) button.removeAttribute('aria-disabled')
         else button.setAttribute('aria-disabled', saved.ariaDisabled)
-        button.tabIndex = saved.tabIndex
         button.removeAttribute('data-harness-model-locked')
       }
       owned.clear()
@@ -106,7 +116,7 @@ function useLockedModelSeat(locked: boolean): void {
     seal()
     if (typeof MutationObserver === 'undefined') return release
     const observer = new MutationObserver(seal)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'aria-disabled', 'tabindex', 'data-harness-model-locked'] })
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-disabled', 'data-harness-model-locked'] })
     return () => { observer.disconnect(); release() }
   }, [locked, MODEL_SEAT_LOCK_EPOCH])
 }

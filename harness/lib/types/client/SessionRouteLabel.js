@@ -1,6 +1,7 @@
-import { jsx as _jsx } from "react/jsx-runtime";
+import { jsx as _jsx, Fragment as _Fragment, jsxs as _jsxs } from "react/jsx-runtime";
 /** 会话标题仅保留路由，活动由原生面板管理。 */
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { IconWarningOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import { routeDetails } from "./route.js";
 import css from './SessionRouteLabel.module.css';
 import { Tooltip } from "./Tooltip.js";
@@ -21,16 +22,25 @@ export function SessionRouteLabel(props) {
     const route = useSessionRoute(props);
     const engines = route.engines ?? roster?.engines;
     const details = routeDetails({ ...route, engines });
-    useLockedModelSeat(route.locked);
+    const noticeSeq = useRef(0);
+    const [lockNotice, setLockNotice] = useState(null);
+    useLockedModelSeat(route.locked, button => {
+        noticeSeq.current += 1;
+        setLockNotice({ seq: noticeSeq.current, anchor: button.closest('[data-composer-card]') });
+    });
+    useEffect(() => { if (!route.locked)
+        setLockNotice(null); }, [route.locked]);
     if (details === undefined)
         return null;
     const parts = [details.engine, details.model, details.effort].filter((part) => part !== undefined);
     const summary = parts.join('，');
     const segments = [details.engine, details.model, details.effort];
-    return (_jsx(Tooltip, { label: route.locked ? `${summary}（${props.t('panel.locked')}）` : summary, side: "bottom", delayMs: 250, maxWidth: 360, children: _jsx("span", { className: css.label, "aria-label": props.t('header.aria', { summary }), children: segments.map((part, index) => part === undefined ? null : (_jsx("span", { className: css.part, "data-route-detail": ['engine', 'model', 'effort'][index], children: part }, index))) }) }));
+    return (_jsxs(_Fragment, { children: [_jsx(Tooltip, { label: route.locked ? `${summary}（${props.t('panel.locked')}）` : summary, side: "bottom", delayMs: 250, maxWidth: 360, children: _jsx("span", { className: css.label, "aria-label": props.t('header.aria', { summary }), children: segments.map((part, index) => part === undefined ? null : (_jsx("span", { className: css.part, "data-route-detail": ['engine', 'model', 'effort'][index], children: part }, index))) }) }), lockNotice === null ? null : (_jsx(Toast, { text: props.t('panel.locked'), icon: _jsx(IconWarningOutlineRegular, {}), anchor: lockNotice.anchor, holdMs: 4000, onDone: () => setLockNotice(current => current?.seq === lockNotice.seq ? null : current) }, lockNotice.seq))] }));
 }
-/** Keep the locked host model seat at its normal tone while removing its click target and hover chrome. */
-function useLockedModelSeat(locked) {
+/** Keep the locked host model seat in its native tone and hover frame; activation shows the lock notice. */
+function useLockedModelSeat(locked, showLocked) {
+    const showLockedRef = useRef(showLocked);
+    showLockedRef.current = showLocked;
     useEffect(() => {
         if (!locked || typeof document === 'undefined')
             return;
@@ -43,43 +53,36 @@ function useLockedModelSeat(locked) {
             }
             event.preventDefault();
             event.stopImmediatePropagation();
+            showLockedRef.current(event.currentTarget);
         };
         const seal = () => {
             for (const button of document.querySelectorAll('button[aria-haspopup="menu"]')) {
                 if (button.querySelector('[data-model-id]') === null)
                     continue;
                 if (!owned.has(button)) {
-                    owned.set(button, {
-                        tabIndex: button.tabIndex,
-                        ariaDisabled: button.getAttribute('aria-disabled'),
-                        pointerEvents: button.style.pointerEvents,
-                        onBlock: block,
-                    });
+                    owned.set(button, { ariaDisabled: button.getAttribute('aria-disabled'), onBlock: block });
                     button.addEventListener('click', block, true);
                     button.addEventListener('keydown', block, true);
                 }
-                if (button.style.pointerEvents !== 'none')
-                    button.style.pointerEvents = 'none';
+                // alpha.23 wrote these legacy lock styles; clear them on hot reload so hover works again.
+                if (button.style.pointerEvents === 'none')
+                    button.style.pointerEvents = '';
+                if (button.tabIndex === -1)
+                    button.removeAttribute('tabindex');
                 if (button.getAttribute('aria-disabled') !== 'true')
                     button.setAttribute('aria-disabled', 'true');
-                if (button.tabIndex !== -1)
-                    button.tabIndex = -1;
                 if (!button.hasAttribute('data-harness-model-locked'))
                     button.setAttribute('data-harness-model-locked', '');
-                if (document.activeElement === button)
-                    button.blur();
             }
         };
         const release = () => {
             for (const [button, saved] of owned) {
                 button.removeEventListener('click', saved.onBlock, true);
                 button.removeEventListener('keydown', saved.onBlock, true);
-                button.style.pointerEvents = saved.pointerEvents;
                 if (saved.ariaDisabled === null)
                     button.removeAttribute('aria-disabled');
                 else
                     button.setAttribute('aria-disabled', saved.ariaDisabled);
-                button.tabIndex = saved.tabIndex;
                 button.removeAttribute('data-harness-model-locked');
             }
             owned.clear();
@@ -88,7 +91,7 @@ function useLockedModelSeat(locked) {
         if (typeof MutationObserver === 'undefined')
             return release;
         const observer = new MutationObserver(seal);
-        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'aria-disabled', 'tabindex', 'data-harness-model-locked'] });
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-disabled', 'data-harness-model-locked'] });
         return () => { observer.disconnect(); release(); };
     }, [locked, MODEL_SEAT_LOCK_EPOCH]);
 }
