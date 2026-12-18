@@ -71,6 +71,8 @@ export interface AcpConversationSpec {
   /** ACP session configuration options that receive the model and the effort. */
   readonly configOptions?: { readonly model?: string; readonly effort?: string }
   readonly discoverModel?: boolean
+  /** Receives the agent's advertised `models` catalog from session/new, resume, or load. */
+  readonly onModels?: (models: unknown) => void
   /** Authentication method used when the agent answers `auth_required`. */
   readonly authenticate?: { readonly methodId: string }
   /** Resumption methods tried in order for a recorded conversation. */
@@ -602,6 +604,16 @@ export async function openAcpConversation(
     }
   }
 
+  /** Forward an ACP `models` catalog without letting an observer break the conversation. */
+  const reportModels = (result: unknown): void => {
+    if (result === null || typeof result !== 'object') return
+    const models: unknown = Reflect.get(result, 'models')
+    if (models === undefined) return
+    try { spec.onModels?.(models) } catch (error: unknown) {
+      spec.warn(`${spec.displayName} model catalog observer failed`, error)
+    }
+  }
+
   const resumeSession = async (initialized: InitializeResponse, id: string): Promise<SessionConfigOption[] | null | undefined> => {
     const capabilities = initialized.agentCapabilities
     const failures: unknown[] = []
@@ -613,6 +625,7 @@ export async function openAcpConversation(
           const result = await authenticated(() => agent.request(methods.agent.session.resume, { sessionId: id, cwd: request.cwd, mcpServers }), 'session resume')
           advertisedOptions = result.configOptions ?? null
           receiveModes(result.configOptions, result.modes)
+          reportModels(result)
           return result.configOptions
         } else {
           loading = true
@@ -620,6 +633,7 @@ export async function openAcpConversation(
             const result = await authenticated(() => agent.request(methods.agent.session.load, { sessionId: id, cwd: request.cwd, mcpServers }), 'session load')
             advertisedOptions = result?.configOptions ?? null
             receiveModes(result?.configOptions, result?.modes)
+            reportModels(result)
             return result?.configOptions
           } finally {
             loading = false
@@ -661,6 +675,7 @@ export async function openAcpConversation(
       sessionId = id
       advertisedOptions = created.configOptions ?? null
       receiveModes(created.configOptions, created.modes)
+      reportModels(created)
     } else {
       await resumeSession(initialized, request.resume.externalSessionId)
       sessionId = request.resume.externalSessionId

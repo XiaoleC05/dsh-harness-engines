@@ -222,3 +222,71 @@ export function resolveAgyCatalogFile(configured: string | undefined, options: A
   const fallback = join(home, DEFAULT_AGY_CONFIG_DIR, 'config', 'config.json')
   return existsSync(fallback) ? fallback : undefined
 }
+
+/** One live ACP model row mapped onto the ACP route model shape. */
+export interface AcpCatalogModel {
+  readonly id: string
+  readonly name: string
+  readonly default: boolean
+  readonly contextWindow?: number
+  readonly efforts: readonly string[]
+  readonly defaultEffort?: string
+  readonly inputModalities: readonly ('text' | 'image')[]
+}
+
+/** Static fallback fields used to fill facts the ACP `availableModels` rows do not carry. */
+export interface AcpCatalogFallback {
+  readonly id: string
+  readonly name?: string
+  readonly default?: boolean
+  readonly contextWindow?: number
+  readonly efforts?: readonly string[]
+  readonly defaultEffort?: string
+  readonly inputModalities?: readonly ('text' | 'image')[]
+}
+
+/**
+ * Normalize an ACP `models` catalog from session/new or session/load into route rows.
+ * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
+ * unknown models inherit effort, effort default, context, and modality policy from the route's static rows.
+ * @param value - raw ACP `models` object.
+ * @param fallback - configured route rows used for policy and unchanged defaults.
+ * @returns normalized rows, or undefined when the agent advertised no usable model.
+ */
+export function acpModelsFromSession(value: unknown, fallback: readonly AcpCatalogFallback[]): AcpCatalogModel[] | undefined {
+  if (!record(value) || !Array.isArray(value.availableModels)) return undefined
+  const policy = fallback.find(model => model.default === true) ?? fallback[0]
+  const rows: Omit<AcpCatalogModel, 'default'>[] = []
+  const seen = new Set<string>()
+  for (const raw of value.availableModels) {
+    if (!record(raw)) continue
+    const id = text(raw.modelId)
+    if (id === undefined || seen.has(id)) continue
+    seen.add(id)
+    const known = fallback.find(model => model.id === id)
+    const meta = record(raw._meta) && record(raw._meta['minimax-code/model']) ? raw._meta['minimax-code/model'] : undefined
+    const thinking = meta !== undefined && record(meta.thinking) ? meta.thinking : undefined
+    const advertisedEfforts = Array.isArray(thinking?.effortOptions)
+      ? thinking.effortOptions.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
+      : []
+    const efforts = [...new Set(advertisedEfforts.length > 0 ? advertisedEfforts : (known?.efforts ?? policy?.efforts ?? []))]
+    const preferredEffort = text(thinking?.defaultEffort) ?? known?.defaultEffort ?? policy?.defaultEffort
+    const defaultEffort = preferredEffort !== undefined && efforts.includes(preferredEffort) ? preferredEffort : undefined
+    const contextWindow = positiveInteger(meta?.contextLimit) ?? known?.contextWindow ?? policy?.contextWindow
+    const inputModalities = [...(known?.inputModalities ?? policy?.inputModalities ?? ['text'])]
+    rows.push({
+      id,
+      name: text(raw.name) ?? known?.name ?? id,
+      ...contextWindow === undefined ? {} : { contextWindow },
+      efforts,
+      ...defaultEffort === undefined ? {} : { defaultEffort },
+      inputModalities,
+    })
+  }
+  if (rows.length === 0) return undefined
+  const current = text(value.currentModelId)
+  const previousDefault = fallback.find(model => model.default === true)?.id
+  const defaultId = current !== undefined && rows.some(row => row.id === current) ? current
+    : previousDefault !== undefined && rows.some(row => row.id === previousDefault) ? previousDefault : rows[0]!.id
+  return rows.map(row => ({ ...row, default: row.id === defaultId }))
+}

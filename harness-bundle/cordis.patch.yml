@@ -537,6 +537,9 @@
         configOptions:
           model: model
           effort: thinkingEffort
+        # CC Switch writes ~/.minimax/config.yaml; re-probe ACP availableModels when it changes.
+        modelsFromAcp: true
+        modelCatalogWatchFile: '~/.minimax/config.yaml'
         resume: [load]
         routes:
           minimax-code:

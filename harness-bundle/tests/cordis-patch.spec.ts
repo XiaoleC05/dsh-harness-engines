@@ -218,7 +218,7 @@ describe('harness bundle routes', () => {
       .toMatch(/^ {16}default: true\s*$/mu)
   })
 
-  it('adds MiniMax Code as a node-launched ACP engine with all nine advertised models (including CC Switch custom provider models) and thinkingEffort configOptions', () => {
+  it('adds MiniMax Code as a node-launched ACP engine whose live ACP catalog falls back to the configured nine models', () => {
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     const rows = patch.split(/^ {4}- id: /mu).slice(1)
     const row = rows.find(item => /^harness-engine-minimax-code\s*\r?\n/u.test(item))!
@@ -229,6 +229,8 @@ describe('harness bundle routes', () => {
     expect(row).toContain("args: ['D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js', acp]")
     expect(row).not.toContain('mcode.cmd')
     expect(row).toMatch(/^ {8}configOptions:\s*\r?\n {10}model: model\s*\r?\n {10}effort: thinkingEffort\s*$/mu)
+    expect(row).toMatch(/^ {8}modelsFromAcp: true\s*$/mu)
+    expect(row).toMatch(/^ {8}modelCatalogWatchFile: '~\/\.minimax\/config\.yaml'\s*$/mu)
     expect(row).not.toMatch(/^\s+modelArgs:/mu)
     const ids = [...row.matchAll(/^ {14}- id: (\S+)\s*$/gmu)].map(match => match[1])
     expect(ids).toEqual(['minimax/MiniMax-M4', 'minimax/DeepSeek-Flash', 'minimax/MiniMax-M3.1-Flash', 'minimax/MiniMax-M3#none-thinking', 'minimax/MiniMax-M3#thinking', 'custom_provider:mini-max-payg/MiniMax-M4', 'custom_provider:mini-max-payg/MiniMax-M3.1-Flash', 'custom_provider:mini-max-payg/MiniMax-M3', 'custom_provider:mini-max-payg/MiniMax-M4-Highspeed'])

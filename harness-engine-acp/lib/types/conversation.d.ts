@@ -27,6 +27,8 @@ export interface AcpConversationSpec {
         readonly effort?: string;
     };
     readonly discoverModel?: boolean;
+    /** Receives the agent's advertised `models` catalog from session/new, resume, or load. */
+    readonly onModels?: (models: unknown) => void;
     /** Authentication method used when the agent answers `auth_required`. */
     readonly authenticate?: {
         readonly methodId: string;
