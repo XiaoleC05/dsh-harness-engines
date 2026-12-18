@@ -2,6 +2,11 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.26 — 2026-12-18
+
+- 按 MiniMax Code 0.8.9 的 ACP `session/new` 实际声明同步模型目录到 9 个：保留 5 个内置模型（M4、DeepSeek-Flash-1214、M3.1-Flash、M3、M3 · thinking），补入 CC Switch 自定义供应商 `custom_provider:mini-max-payg` 的 4 个模型（MiniMax-M4、MiniMax-M3.1-Flash、MiniMax-M3、MiniMax-M4-Highspeed），显示名与 ACP 一致。新会话模型选择器现在能看到并选择用户配置的模型。
+- 默认仍为 `minimax/MiniMax-M3.1-Flash`；新增模型沿用 efforts `[default, low, medium, high, xhigh, max]` / defaultEffort `default` / text,image。`custom_provider:mini-max-payg/MiniMax-M4-Highspeed` 已通过真实 ACP `session/prompt` 返回 `end_turn`（正常）。
+
 ## 0.3.0-alpha.25 — 2026-12-18
 
 - 协作模式菜单行改用 `@deepseek-ai/dsh-client-ui-primitives/client` 的原生 `Switch` 控件：去掉文字版「协作模式 开启/关闭」的整行 menuitem，按宿主 TeamModePane 的 row 布局与整行点击/hover 规则排列（标签 + Switch）。

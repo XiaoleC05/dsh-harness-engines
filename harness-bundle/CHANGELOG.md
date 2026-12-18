@@ -1,6 +1,11 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.25`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.26`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.26 — 2026-12-18
+
+- 按 MiniMax Code 0.8.9 的 ACP `session/new` 实际声明同步模型目录到 9 个：保留 5 个内置模型（M4、DeepSeek-Flash-1214、M3.1-Flash、M3、M3 · thinking），补入 CC Switch 自定义供应商 `custom_provider:mini-max-payg` 的 4 个模型（MiniMax-M4、MiniMax-M3.1-Flash、MiniMax-M3、MiniMax-M4-Highspeed），显示名与 ACP 一致。新会话模型选择器现在能看到并选择用户配置的模型。
+- 默认仍为 `minimax/MiniMax-M3.1-Flash`；新增模型沿用 efforts `[default, low, medium, high, xhigh, max]` / defaultEffort `default` / text,image。`custom_provider:mini-max-payg/MiniMax-M4-Highspeed` 已通过真实 ACP `session/prompt` 返回 `end_turn`（正常）。
 
 ## 0.3.0-alpha.25 — 2026-12-18
 
