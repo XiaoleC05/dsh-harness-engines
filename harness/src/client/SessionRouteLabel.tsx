@@ -54,25 +54,56 @@ export function SessionRouteLabel(props: SessionRouteLabelProps): ReactNode {
   )
 }
 
-/** The host model seat stays interactive when this plugin locks a Session; mirror that lock onto its trigger. */
+/** Keep the locked host model seat at its normal tone while removing its click target and hover chrome. */
 function useLockedModelSeat(locked: boolean): void {
   useEffect(() => {
     if (!locked || typeof document === 'undefined') return
-    const owned = new Set<HTMLButtonElement>()
+    type Saved = { tabIndex: number; ariaDisabled: string | null; pointerEvents: string; onBlock: (event: Event) => void }
+    const owned = new Map<HTMLButtonElement, Saved>()
+    const block = (event: Event): void => {
+      if (event.type === 'keydown') {
+        const key = (event as KeyboardEvent).key
+        if (key !== 'Enter' && key !== ' ') return
+      }
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
     const seal = (): void => {
       for (const button of document.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')) {
-        if (button.querySelector('[data-model-id]') === null || button.disabled) continue
-        button.disabled = true
-        owned.add(button)
+        if (button.querySelector('[data-model-id]') === null) continue
+        if (!owned.has(button)) {
+          owned.set(button, {
+            tabIndex: button.tabIndex,
+            ariaDisabled: button.getAttribute('aria-disabled'),
+            pointerEvents: button.style.pointerEvents,
+            onBlock: block,
+          })
+          button.addEventListener('click', block, true)
+          button.addEventListener('keydown', block, true)
+        }
+        if (button.style.pointerEvents !== 'none') button.style.pointerEvents = 'none'
+        if (button.getAttribute('aria-disabled') !== 'true') button.setAttribute('aria-disabled', 'true')
+        if (button.tabIndex !== -1) button.tabIndex = -1
+        if (!button.hasAttribute('data-harness-model-locked')) button.setAttribute('data-harness-model-locked', '')
+        if (document.activeElement === button) button.blur()
       }
     }
-    seal()
-    if (typeof MutationObserver === 'undefined') return () => { for (const button of owned) button.disabled = false }
-    const observer = new MutationObserver(seal)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] })
-    return () => {
-      observer.disconnect()
-      for (const button of owned) if (button.isConnected) button.disabled = false
+    const release = (): void => {
+      for (const [button, saved] of owned) {
+        button.removeEventListener('click', saved.onBlock, true)
+        button.removeEventListener('keydown', saved.onBlock, true)
+        button.style.pointerEvents = saved.pointerEvents
+        if (saved.ariaDisabled === null) button.removeAttribute('aria-disabled')
+        else button.setAttribute('aria-disabled', saved.ariaDisabled)
+        button.tabIndex = saved.tabIndex
+        button.removeAttribute('data-harness-model-locked')
+      }
+      owned.clear()
     }
+    seal()
+    if (typeof MutationObserver === 'undefined') return release
+    const observer = new MutationObserver(seal)
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'aria-disabled', 'tabindex', 'data-harness-model-locked'] })
+    return () => { observer.disconnect(); release() }
   }, [locked])
 }

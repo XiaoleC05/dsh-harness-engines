@@ -1,7 +1,7 @@
 {
   "name": "dsh-harness-engine-acp",
   "description": "Generic ACP engine for the harness: one persistent ACP agent conversation per Session",
-  "version": "0.3.0-alpha.21",
+  "version": "0.3.0-alpha.22",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",

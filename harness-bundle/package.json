@@ -1,7 +1,7 @@
 {
   "name": "dsh-harness-bundle",
   "description": "Per-Session harness selection: lock each Session's harness and model, and run Antigravity, Grok Build, OpenCode, Oh My Pi, Kimi Code, MiniMax Code, and ZCode as Session harnesses over ACP",
-  "version": "0.3.0-alpha.21",
+  "version": "0.3.0-alpha.22",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/XiaoleC05/dsh-harness-engines.git",

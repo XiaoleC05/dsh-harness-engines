@@ -2,6 +2,10 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.22 — 2026-12-18
+
+- 锁定后的模型选择按钮不再使用原生 disabled 变暗：文字、徽章保持原色。改为 pointer-events:none、aria-disabled 与 tabIndex=-1，并拦截 click/Enter/Space；悬停不再出现背景框，也无法展开菜单。解锁或新建会话时恢复可点击。
+
 ## 0.3.0-alpha.21 — 2026-12-18
 
 - 顶栏路由详情把引擎、模型、推理强度渲染为三个独立段，用 8px 间距分隔，不再用圆点连接；悬停提示和无障碍摘要也采用逗号分组，并放宽标签最大宽度。

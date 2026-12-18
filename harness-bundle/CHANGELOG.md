@@ -1,6 +1,10 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.21`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.22`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.22 — 2026-12-18
+
+- 锁定后的模型选择按钮不再使用原生 disabled 变暗：文字、徽章保持原色。改为 pointer-events:none、aria-disabled 与 tabIndex=-1，并拦截 click/Enter/Space；悬停不再出现背景框，也无法展开菜单。解锁或新建会话时恢复可点击。
 
 ## 0.3.0-alpha.21 — 2026-12-18
 

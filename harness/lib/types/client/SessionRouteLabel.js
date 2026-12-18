@@ -27,32 +27,67 @@ export function SessionRouteLabel(props) {
     const segments = [details.engine, details.model, details.effort];
     return (_jsx(Tooltip, { label: route.locked ? `${summary}（${props.t('panel.locked')}）` : summary, side: "bottom", delayMs: 250, maxWidth: 360, children: _jsx("span", { className: css.label, "aria-label": props.t('header.aria', { summary }), children: segments.map((part, index) => part === undefined ? null : (_jsx("span", { className: css.part, "data-route-detail": ['engine', 'model', 'effort'][index], children: part }, index))) }) }));
 }
-/** The host model seat stays interactive when this plugin locks a Session; mirror that lock onto its trigger. */
+/** Keep the locked host model seat at its normal tone while removing its click target and hover chrome. */
 function useLockedModelSeat(locked) {
     useEffect(() => {
         if (!locked || typeof document === 'undefined')
             return;
-        const owned = new Set();
+        const owned = new Map();
+        const block = (event) => {
+            if (event.type === 'keydown') {
+                const key = event.key;
+                if (key !== 'Enter' && key !== ' ')
+                    return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        };
         const seal = () => {
             for (const button of document.querySelectorAll('button[aria-haspopup="menu"]')) {
-                if (button.querySelector('[data-model-id]') === null || button.disabled)
+                if (button.querySelector('[data-model-id]') === null)
                     continue;
-                button.disabled = true;
-                owned.add(button);
+                if (!owned.has(button)) {
+                    owned.set(button, {
+                        tabIndex: button.tabIndex,
+                        ariaDisabled: button.getAttribute('aria-disabled'),
+                        pointerEvents: button.style.pointerEvents,
+                        onBlock: block,
+                    });
+                    button.addEventListener('click', block, true);
+                    button.addEventListener('keydown', block, true);
+                }
+                if (button.style.pointerEvents !== 'none')
+                    button.style.pointerEvents = 'none';
+                if (button.getAttribute('aria-disabled') !== 'true')
+                    button.setAttribute('aria-disabled', 'true');
+                if (button.tabIndex !== -1)
+                    button.tabIndex = -1;
+                if (!button.hasAttribute('data-harness-model-locked'))
+                    button.setAttribute('data-harness-model-locked', '');
+                if (document.activeElement === button)
+                    button.blur();
             }
+        };
+        const release = () => {
+            for (const [button, saved] of owned) {
+                button.removeEventListener('click', saved.onBlock, true);
+                button.removeEventListener('keydown', saved.onBlock, true);
+                button.style.pointerEvents = saved.pointerEvents;
+                if (saved.ariaDisabled === null)
+                    button.removeAttribute('aria-disabled');
+                else
+                    button.setAttribute('aria-disabled', saved.ariaDisabled);
+                button.tabIndex = saved.tabIndex;
+                button.removeAttribute('data-harness-model-locked');
+            }
+            owned.clear();
         };
         seal();
         if (typeof MutationObserver === 'undefined')
-            return () => { for (const button of owned)
-                button.disabled = false; };
+            return release;
         const observer = new MutationObserver(seal);
-        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
-        return () => {
-            observer.disconnect();
-            for (const button of owned)
-                if (button.isConnected)
-                    button.disabled = false;
-        };
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'aria-disabled', 'tabindex', 'data-harness-model-locked'] });
+        return () => { observer.disconnect(); release(); };
     }, [locked]);
 }
 //# sourceMappingURL=SessionRouteLabel.js.map
