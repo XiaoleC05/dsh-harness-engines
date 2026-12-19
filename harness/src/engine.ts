@@ -33,6 +33,7 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { HarnessEngineError, stepFailure } from './error.ts'
+import { renderCapabilitySkills, type HarnessCapabilityPolicy } from './capability-policy.ts'
 import type { HarnessMcpBridge } from './mcp.ts'
 import type { EngineProcessStatus, EngineTool, TurnMetrics } from './preferences.ts'
 import { formatContextWindow } from './context-window.ts'
@@ -40,6 +41,7 @@ import type {
   HarnessBinding,
   HarnessDeliveredRecord,
   HarnessEngine,
+  HarnessEngineCapabilities,
   HarnessEngineConversation,
   HarnessEngineEvent,
   HarnessEngineImage,
@@ -316,6 +318,7 @@ export class EngineRoute {
    * @param records - binding and conversation records owned by the harness service.
    * @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
    * @param auxiliaryFallback - resolves the host's native route for auxiliary requests without an explicit route.
+   * @param policy - Skills Console capability policy; absent keeps legacy skill and MCP behavior.
    */
   constructor(
     private readonly ctx: Context,
@@ -323,6 +326,7 @@ export class EngineRoute {
     private readonly records: EngineRecords,
     private readonly bridge: HarnessMcpBridge | undefined = undefined,
     private readonly auxiliaryFallback: (() => Promise<{ readonly provider: string; readonly model: string } | undefined>) | undefined = undefined,
+    private readonly policy: HarnessCapabilityPolicy | undefined = undefined,
   ) {
     this.adapter = new EngineRouteAdapter(this)
   }
@@ -465,9 +469,11 @@ export class EngineRoute {
       || binding.model !== options.model || (binding.reasoningEffort !== undefined && binding.reasoningEffort !== options.reasoningEffort && !clearedEffort))) {
       throw stepFailure('HARNESS_MODEL_LOCKED', `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`)
     }
+    // One snapshot per turn so input filtering, instructions, and the open request agree.
+    const capabilities = this.policy?.forEngine(this.engine.id)
     const recorded = this.records.conversationOf(agent.session, this.engine.id)
     const previous = recorded?.inherited || (recorded && recorded.cwd !== this.directoryOf(agent)) ? undefined : recorded
-    const fresh = await this.newInput(agent.session, options.messages, previous?.deliveredThrough ?? null, options, signal)
+    const fresh = await this.newInput(agent.session, options.messages, previous?.deliveredThrough ?? null, options, signal, capabilities)
     if (fresh === undefined) {
       throw stepFailure('HARNESS_ENGINE_NO_INPUT', `${name} already received every message of this session; send a new message to continue.`)
     }
@@ -491,15 +497,15 @@ export class EngineRoute {
       let input = fresh
       let entry: PoolEntry
       try {
-        entry = await this.conversationFor(agent, options, previous, signal)
+        entry = await this.conversationFor(agent, options, previous, signal, capabilities)
       } catch (error) {
         // 只在首条消息送出前恢复。
         if (!previous || !(error instanceof Error) || Reflect.get(error, 'code') !== 'HARNESS_ENGINE_SESSION_LOST') throw error
         signal.throwIfAborted()
-        const restored = await this.newInput(agent.session, options.messages, null, options, signal)
+        const restored = await this.newInput(agent.session, options.messages, null, options, signal, capabilities)
         if (!restored) throw error
         input = restored
-        entry = await this.conversationFor(agent, options, undefined, signal)
+        entry = await this.conversationFor(agent, options, undefined, signal, capabilities)
       }
       opened = entry
       entry.tools.clear()
@@ -649,14 +655,17 @@ export class EngineRoute {
    * native loop. Several engines keep their own system prompt: the rendered text is appended there.
    * @param agent - Agent whose Session and preset the prompt describes.
    * @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
+   * @param capabilities - resolved Skills Console capabilities; when present the unified skills section is appended.
    * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
    */
-  private async instructionsOf(agent: Agent, mcpMounted: boolean): Promise<string | undefined> {
+  private async instructionsOf(agent: Agent, mcpMounted: boolean, capabilities: HarnessEngineCapabilities | undefined): Promise<string | undefined> {
     const systemPrompt = this.ctx.get('systemPrompt')
     if (systemPrompt === undefined) return undefined
     try {
       const text = renderPrompt(await systemPrompt.assemble({ agent, session: agent.session })).trim()
-      return text.length === 0 ? undefined : `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`
+      if (text.length === 0) return undefined
+      const notice = `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`
+      return capabilities === undefined ? notice : `${notice}\n\n${renderCapabilitySkills(this.engine.displayName, capabilities)}`
     } catch (error: unknown) {
       // A malformed section must not take the engine conversation down with it.
       this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error)
@@ -669,6 +678,7 @@ export class EngineRoute {
     options: GenerateOptions,
     previous: HarnessEngineSessionState | undefined,
     signal: AbortSignal,
+    capabilities: HarnessEngineCapabilities | undefined,
   ): Promise<PoolEntry> {
     if (this.closing) throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${this.engine.displayName} is unloading.`)
     const cwd = this.directoryOf(agent)
@@ -684,7 +694,7 @@ export class EngineRoute {
     const endpoint = await this.bridge?.endpointFor(agent)
     let conversation: HarnessEngineConversation
     try {
-      const instructions = await this.instructionsOf(agent, endpoint !== undefined)
+      const instructions = await this.instructionsOf(agent, endpoint !== undefined, capabilities)
       signal.throwIfAborted()
       conversation = await this.engine.open({
         agent,
@@ -695,6 +705,7 @@ export class EngineRoute {
         env,
         ...instructions === undefined ? {} : { instructions },
         ...endpoint === undefined ? {} : { mcpServers: [{ name: 'dsh', url: endpoint.url, headers: endpoint.headers }] },
+        ...capabilities === undefined ? {} : { capabilities },
         ...previous === undefined ? {} : { resume: { externalSessionId: previous.externalSessionId } },
         signal,
       })
@@ -775,6 +786,7 @@ export class EngineRoute {
     deliveredThrough: string | null,
     options: GenerateOptions,
     signal: AbortSignal,
+    capabilities: HarnessEngineCapabilities | undefined,
   ): Promise<EngineInput | undefined> {
     let start = deliveredThrough === null ? -1 : messages.findIndex(message => message.id === deliveredThrough)
     if (start === -1) start = messages.findLastIndex(message => message.role === 'assistant')
@@ -789,11 +801,21 @@ export class EngineRoute {
     const content: HarnessEngineInput[] = []
     let through: string | undefined
     let continuation: string | undefined
+    // With a policy in force the engine gets skills through the unified section only: the Host's
+    // skill catalog entries are dropped, and a skill invocation passes only for an enabled name.
+    const enabledSkills = capabilities === undefined ? undefined : new Set(capabilities.skills.map(skill => skill.name))
     for (const message of messages.slice(start + 1)) {
       if (message.role !== 'user' || message.source === undefined) continue
+      const source = message.source as { readonly kind?: unknown; readonly name?: unknown } | null
+      if (source === null) continue
+      const kind = typeof source.kind === 'string' ? source.kind : undefined
       // 转交任务、技能目录、项目指令和召回内容都由宿主发出。
-      if (String(message.source.kind) === 'model-selection') continue
-      if (message.source.kind === 'user' && message.content.length === 0) {
+      if (kind === 'model-selection') continue
+      if (enabledSkills !== undefined) {
+        if (kind === 'skill-catalog') continue
+        if (kind === 'skill-invocation' && (typeof source.name !== 'string' || !enabledSkills.has(source.name))) continue
+      }
+      if (kind === 'user' && message.content.length === 0) {
         continuation = message.id
         continue
       }

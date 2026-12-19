@@ -188,8 +188,23 @@ export class HarnessMcpBridge {
         if (tools === undefined)
             return [];
         return tools.getAll(record.agent)
-            .filter(({ name }) => record.tools === undefined || record.tools.includes(name))
+            .filter(({ name }) => this.visible(record, name))
             .map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters }));
+    }
+    /** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
+    visible(record, name) {
+        if (record.tools !== undefined && !record.tools.includes(name))
+            return false;
+        const visible = this.options.visible;
+        if (visible === undefined)
+            return true;
+        try {
+            return visible(record.agent, name) === true;
+        }
+        catch (error) {
+            this.options.warn(`harness mcp: visibility check for tool ${name} failed`, error);
+            return false;
+        }
     }
     definition(tools, name, agent) {
         try {
@@ -205,7 +220,7 @@ export class HarnessMcpBridge {
         const tools = this.ctx.get('tools');
         if (tools === undefined)
             return { content: [{ type: 'text', text: 'The Host has no tool registry.' }], isError: true };
-        if (record.closed || (record.tools !== undefined && !record.tools.includes(name))
+        if (record.closed || !this.visible(record, name)
             || this.definition(tools, name, record.agent) === undefined) {
             return { content: [{ type: 'text', text: `unknown tool ${JSON.stringify(name)}` }], isError: true };
         }

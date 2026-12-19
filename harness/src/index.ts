@@ -6,6 +6,8 @@
  * @module dsh-harness
  */
 
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { z as validate } from 'zod'
 import { diagnose, network, probeModelReceipt } from './diagnostics.ts'
 import { switchEnvironment } from './switch.ts'
@@ -42,6 +44,7 @@ import {
   type SelectionLock,
 } from './records.ts'
 import { HarnessMcpBridge } from './mcp.ts'
+import { HarnessCapabilityPolicy, capabilityToolVisible } from './capability-policy.ts'
 import type { HarnessBinding, HarnessEngine } from './types.ts'
 
 export { HarnessEngineError } from './error.ts'
@@ -91,6 +94,14 @@ export interface Config {
     enabled?: boolean
     /** Candidate tool names; a name no tool registers for the Session is skipped. */
     tools?: readonly string[]
+  } | undefined
+  /**
+   * Skills Console capability catalog that scopes skills and MCP servers per engine.
+   * A missing or invalid catalog keeps the legacy behavior.
+   */
+  capabilities?: {
+    /** Resolved snapshot; defaults to `<DSH_HOME>/storages/dsh-skills-console/catalog.json`. */
+    catalogFile?: string
   } | undefined
 }
 
@@ -159,6 +170,9 @@ export class HarnessService extends Service {
       enabled: z.boolean(),
       tools: (z.array(z.string().min(1)) as z<string[] | undefined>).default(undefined),
     }).description('Offer Host tools to engine conversations over a loopback MCP endpoint.'),
+    capabilities: z.object({
+      catalogFile: z.string().min(1),
+    }).description('Skills Console catalog snapshot that scopes skills and DSH MCP servers per engine.'),
   })
 
   private bindingHandle!: ProjectionHandle<BindingState>
@@ -166,6 +180,7 @@ export class HarnessService extends Service {
   private readonly owner: Context
   private readonly engines = new Map<string, EngineEntry>()
   private readonly bridge: HarnessMcpBridge | undefined
+  private readonly policy: HarnessCapabilityPolicy
   private readonly metrics: TurnMetrics[] = []
   private readonly nativeMetrics = new NativeMetrics()
   private readonly recoveries = new WeakMap<Agent, { sessionId: string; model: string }>()
@@ -177,12 +192,17 @@ export class HarnessService extends Service {
    * @param ctx - Host context carrying Agents, LLM, and Session projections.
    * @param config - validated harness settings.
    */
-  constructor(ctx: Context, public config: Pick<Config, 'nativeDefault' | 'mcp'> & { enginePreferences: Volatile<EnginePreferences[]>; customEngines: Volatile<CustomEngine[]>; sessionDefaults?: Volatile<NewSessionDefaults | undefined> }) {
+  constructor(ctx: Context, public config: Pick<Config, 'nativeDefault' | 'mcp' | 'capabilities'> & { enginePreferences: Volatile<EnginePreferences[]>; customEngines: Volatile<CustomEngine[]>; sessionDefaults?: Volatile<NewSessionDefaults | undefined> }) {
     super(ctx, 'harness')
     this.owner = ctx
+    this.policy = new HarnessCapabilityPolicy(
+      config.capabilities?.catalogFile
+      ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'storages', 'dsh-skills-console', 'catalog.json'),
+    )
     this.bridge = (config.mcp?.enabled ?? true)
       ? new HarnessMcpBridge(ctx, {
         tools: config.mcp?.tools,
+        visible: (agent, name) => this.mcpToolVisible(agent, name),
         warn: (message, error) => { ctx.logger.warn(`${message}: %o`, error) },
       })
       : undefined
@@ -307,6 +327,19 @@ export class HarnessService extends Service {
     return this.bindingHandle.stateOf(session)?.binding ?? null
   }
 
+  /**
+   * Whether a Host tool stays visible to the Agent's engine under the Skills Console catalog.
+   * The bound engine selects the policy; unbound Sessions and the native loop read the `dsh` policy.
+   * Absent capabilities or an engine the catalog does not cover keep the tool visible.
+   * @param agent - Agent whose Session binding selects the engine policy.
+   * @param name - Host tool name as the loopback MCP bridge lists it.
+   */
+  mcpToolVisible(agent: Agent, name: string): boolean {
+    const bound = this.bindingOf(agent.session)?.engine
+    const engine = bound && bound !== NATIVE_ENGINE_ID ? bound : 'dsh'
+    return capabilityToolVisible(this.policy.forEngine(engine), name)
+  }
+
   /** Read the live teamwork state when the Host exposes a readable team service. */
   private collaborationSnapshot(agent: Agent): boolean | undefined {
     const teams = this.owner.get('agentTeams' as never) as TeamControl | undefined
@@ -397,7 +430,7 @@ export class HarnessService extends Service {
     }
     return this.ctx.effect(() => {
       this.assertRegistrable(engine)
-      const route = new EngineRoute(this.owner, engine, records, this.bridge, () => this.nativeAuxiliaryRoute())
+      const route = new EngineRoute(this.owner, engine, records, this.bridge, () => this.nativeAuxiliaryRoute(), this.policy)
       const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter)
       this.engines.set(engine.id, { engine, route, source })
       return async () => {

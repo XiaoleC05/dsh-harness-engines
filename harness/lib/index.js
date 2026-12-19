@@ -1,10 +1,10 @@
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { execFile, spawn } from "node:child_process";
 import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { constants, existsSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { constants, existsSync, readFileSync } from "node:fs";
 import { promisify } from "node:util";
-import { homedir, tmpdir } from "node:os";
 import { LlmAdapter, LlmError, assistantStreamFirstTokenTime, createAssistantMessage, createToolResultMessage, lastAssistantStreamChunk, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
@@ -1123,6 +1123,240 @@ const turnStatsProjection = {
 	}
 };
 //#endregion
+//#region lib/types/capability-policy.js
+/**
+* Read-only view of the Skills Console capability catalog (`catalog.json`) for one engine.
+*
+* The catalog is a secret-free snapshot: flat `skills` and `mcp` variant lists, each variant carrying
+* resolved cells per engine id. A missing, unreadable, or malformed snapshot resolves to no
+* capabilities so the harness falls back to its legacy behavior instead of failing a turn or a tool
+* call. The file is read on every lookup: the snapshot is small and a stale cache would keep a
+* disabled skill or MCP server alive after the console toggled it.
+* @module dsh-harness/capability-policy
+*/
+/** Engine ids the capability catalog covers, including the native `dsh` loop. */
+const HARNESS_CAPABILITY_ENGINE_IDS = [
+	"dsh",
+	"claude-code",
+	"codex",
+	"pi",
+	"antigravity",
+	"grok-build",
+	"opencode",
+	"kimi-code",
+	"zcode",
+	"oh-my-pi",
+	"minimax-code"
+];
+/** Engine id a Session binding records for the native loop; the catalog names it `dsh`. */
+const NATIVE_BINDING_ENGINE_ID = "deepseek-harness";
+/** Catalog id of the native loop and of DSH-owned skills and MCP servers. */
+const DSH_ENGINE_ID = "dsh";
+const CATALOG_SCHEMA_VERSION = 1;
+const KNOWN_ENGINES = new Set(HARNESS_CAPABILITY_ENGINE_IDS);
+/** Default catalog location: `<DSH_HOME>/storages/dsh-skills-console/catalog.json`. */
+function defaultCapabilityCatalogFile() {
+	return join(process.env.DSH_HOME || join(homedir(), ".dsh"), "storages", "dsh-skills-console", "catalog.json");
+}
+/**
+* Normalize a binding or engine id to a catalog engine id.
+* @param engineId - engine identity, including `deepseek-harness` for the native loop.
+* @returns the catalog id, or undefined when the catalog does not cover the engine.
+*/
+function normalizeCapabilityEngineId(engineId) {
+	if (typeof engineId !== "string") return void 0;
+	const id = engineId === NATIVE_BINDING_ENGINE_ID ? DSH_ENGINE_ID : engineId;
+	return KNOWN_ENGINES.has(id) ? id : void 0;
+}
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function parseEngineIds(value) {
+	if (value === void 0) return new Set(KNOWN_ENGINES);
+	if (!Array.isArray(value)) return void 0;
+	const ids = /* @__PURE__ */ new Set();
+	for (const entry of value) if (typeof entry === "string") ids.add(entry);
+	else if (isRecord(entry) && typeof entry.id === "string") ids.add(entry.id);
+	return ids;
+}
+function parseCells(value) {
+	const cells = /* @__PURE__ */ new Map();
+	if (!isRecord(value)) return cells;
+	for (const [engine, raw] of Object.entries(value)) {
+		if (!isRecord(raw)) continue;
+		cells.set(engine, {
+			enabled: raw.enabled === true,
+			supported: raw.supported === true
+		});
+	}
+	return cells;
+}
+function parseSkill(raw) {
+	if (!isRecord(raw)) return void 0;
+	if (typeof raw.name !== "string" || raw.name.trim().length === 0) return void 0;
+	const path = typeof raw.path === "string" && raw.path.length > 0 ? raw.path : void 0;
+	return {
+		id: typeof raw.id === "string" ? raw.id : raw.name,
+		name: raw.name,
+		description: typeof raw.description === "string" ? raw.description : "",
+		...path === void 0 ? {} : { path },
+		virtual: raw.virtual === true,
+		origin: typeof raw.origin === "string" ? raw.origin : "",
+		valid: raw.valid !== false,
+		engines: parseCells(raw.engines)
+	};
+}
+function parseMcp(raw) {
+	if (!isRecord(raw) || typeof raw.name !== "string" || raw.name.trim().length === 0) return void 0;
+	const bindings = Array.isArray(raw.bindings) ? raw.bindings.flatMap((binding) => isRecord(binding) && typeof binding.engine === "string" ? [binding.engine] : []) : [];
+	return {
+		name: raw.name,
+		origin: typeof raw.origin === "string" ? raw.origin : "",
+		bindings,
+		engines: parseCells(raw.engines)
+	};
+}
+/**
+* Validate a decoded catalog snapshot. Anything that is not schema version 1 with the variant shape
+* the console writes is rejected as a whole, so a half-written file never narrows what engines see.
+* @param raw - parsed JSON value.
+* @returns the validated snapshot, or undefined when the shape does not match.
+*/
+function parseCapabilityCatalog(raw) {
+	if (!isRecord(raw) || raw.schemaVersion !== CATALOG_SCHEMA_VERSION) return void 0;
+	const engines = parseEngineIds(raw.engines);
+	if (engines === void 0) return void 0;
+	if (raw.skills !== void 0 && !Array.isArray(raw.skills)) return void 0;
+	if (raw.mcp !== void 0 && !Array.isArray(raw.mcp)) return void 0;
+	const skills = [];
+	for (const entry of raw.skills ?? []) {
+		const parsed = parseSkill(entry);
+		if (parsed !== void 0) skills.push(parsed);
+	}
+	const mcp = [];
+	for (const entry of raw.mcp ?? []) {
+		const parsed = parseMcp(entry);
+		if (parsed !== void 0) mcp.push(parsed);
+	}
+	return {
+		engines,
+		skills,
+		mcp
+	};
+}
+/**
+* Read and validate one catalog file. Never throws: a missing or unreadable file, invalid JSON, or
+* an unsupported schema all resolve to undefined.
+* @param catalogFile - absolute path of `catalog.json`.
+*/
+function readCapabilityCatalog(catalogFile) {
+	try {
+		const text = readFileSync(catalogFile, "utf8");
+		return parseCapabilityCatalog(JSON.parse(text.charCodeAt(0) === 65279 ? text.slice(1) : text));
+	} catch {
+		return;
+	}
+}
+/**
+* Resolve the capability policy for one engine from a validated snapshot.
+* @param catalog - validated snapshot.
+* @param engineId - binding engine id; `deepseek-harness` is normalized to `dsh`.
+* @returns the resolved policy, or undefined when the engine is unknown or absent from the snapshot.
+*/
+function resolveEngineCapabilities(catalog, engineId) {
+	const engine = normalizeCapabilityEngineId(engineId);
+	if (engine === void 0 || !catalog.engines.has(engine)) return void 0;
+	const skills = [];
+	const taken = /* @__PURE__ */ new Set();
+	for (const variant of catalog.skills) {
+		if (taken.has(variant.name) || !variant.valid) continue;
+		const cell = variant.engines.get(engine);
+		if (cell === void 0 || !cell.enabled || !cell.supported) continue;
+		taken.add(variant.name);
+		skills.push({
+			id: variant.id,
+			name: variant.name,
+			description: variant.description,
+			...variant.path === void 0 ? {} : { path: variant.path },
+			...variant.virtual ? { virtual: true } : {},
+			origin: variant.origin
+		});
+	}
+	const dshMcp = /* @__PURE__ */ new Map();
+	for (const variant of catalog.mcp) {
+		if (variant.origin !== DSH_ENGINE_ID) continue;
+		const cell = variant.engines.get(engine);
+		if (cell === void 0) continue;
+		dshMcp.set(variant.name, (dshMcp.get(variant.name) ?? false) || cell.enabled);
+	}
+	const nativeMcp = /* @__PURE__ */ new Map();
+	for (const variant of catalog.mcp) {
+		if (variant.origin === DSH_ENGINE_ID || !variant.bindings.includes(engine)) continue;
+		const enabled = variant.engines.get(engine)?.enabled === true;
+		nativeMcp.set(variant.name, (nativeMcp.get(variant.name) ?? false) || enabled);
+	}
+	return {
+		engine,
+		skills,
+		nativeMcp: Object.fromEntries(nativeMcp),
+		dshMcp: Object.fromEntries(dshMcp)
+	};
+}
+/**
+* Whether a Host tool name is visible to an engine under resolved capabilities. Absent capabilities
+* keep every tool visible. The `skill` loader stays only while a DSH registry (or virtual/pathless
+* DSH) skill is enabled. A `mcp__<server>__<tool>` name is hidden only when the catalog lists its
+* DSH MCP server as disabled; servers the snapshot does not know yet stay visible.
+* @param capabilities - resolved capabilities of the Agent's engine, or undefined for legacy behavior.
+* @param name - Host tool name.
+*/
+function capabilityToolVisible(capabilities, name) {
+	if (capabilities === void 0) return true;
+	if (name === "skill") return capabilities.skills.some((skill) => skill.origin === DSH_ENGINE_ID || skill.virtual === true || skill.path === void 0 || skill.path.length === 0);
+	const match = /^mcp__(.+?)__/.exec(name);
+	if (match !== null && capabilities.dshMcp[match[1]] === false) return false;
+	return true;
+}
+/**
+* Render the unified skills section appended to an engine conversation's instructions.
+* @param displayName - engine display name used in the heading.
+* @param capabilities - resolved capabilities of that engine.
+*/
+function renderCapabilitySkills(displayName, capabilities) {
+	const lines = [`## Unified skills enabled for ${displayName}`, ""];
+	if (capabilities.skills.length === 0) {
+		lines.push("No skills are enabled for this engine. Do not use skills from any other source.");
+		return lines.join("\n");
+	}
+	for (const skill of capabilities.skills) {
+		const description = skill.description.replace(/\s+/gu, " ").trim();
+		const label = description.length === 0 ? skill.name : `${skill.name}: ${description}`;
+		const fileBacked = skill.virtual !== true && skill.path !== void 0 && skill.path.length > 0;
+		lines.push(fileBacked ? `- ${label} — read ${skill.path} before applying` : `- ${label} — load with the DSH skill tool when the dsh MCP server is mounted`);
+	}
+	return lines.join("\n");
+}
+/** Resolves the Skills Console catalog for one engine, reading the current snapshot on every call. */
+var HarnessCapabilityPolicy = class {
+	/** Absolute path of the catalog snapshot this policy reads. */
+	catalogFile;
+	/**
+	* @param catalogFile - catalog snapshot path; defaults to the DSH_HOME location.
+	*/
+	constructor(catalogFile = defaultCapabilityCatalogFile()) {
+		this.catalogFile = catalogFile;
+	}
+	/**
+	* Resolve the current capabilities for one engine.
+	* @param engineId - binding engine id; `deepseek-harness` is normalized to `dsh`.
+	* @returns the resolved policy, or undefined when the catalog is missing/invalid or names no such engine.
+	*/
+	forEngine(engineId) {
+		const catalog = readCapabilityCatalog(this.catalogFile);
+		return catalog === void 0 ? void 0 : resolveEngineCapabilities(catalog, engineId);
+	}
+};
+//#endregion
 //#region lib/types/context-window.js
 /** Compact context badge: whole K or M units, no decimal places. */
 function formatContextWindow(tokens) {
@@ -1401,6 +1635,7 @@ var EngineRoute = class {
 	records;
 	bridge;
 	auxiliaryFallback;
+	policy;
 	/** The adapter registered on `ctx.llm` for every route of the engine. */
 	adapter;
 	entries = /* @__PURE__ */ new Map();
@@ -1414,13 +1649,15 @@ var EngineRoute = class {
 	* @param records - binding and conversation records owned by the harness service.
 	* @param bridge - loopback MCP endpoint handed to each conversation, when the Host offers one.
 	* @param auxiliaryFallback - resolves the host's native route for auxiliary requests without an explicit route.
+	* @param policy - Skills Console capability policy; absent keeps legacy skill and MCP behavior.
 	*/
-	constructor(ctx, engine, records, bridge = void 0, auxiliaryFallback = void 0) {
+	constructor(ctx, engine, records, bridge = void 0, auxiliaryFallback = void 0, policy = void 0) {
 		this.ctx = ctx;
 		this.engine = engine;
 		this.records = records;
 		this.bridge = bridge;
 		this.auxiliaryFallback = auxiliaryFallback;
+		this.policy = policy;
 		this.adapter = new EngineRouteAdapter(this);
 	}
 	answerMode(agent) {
@@ -1545,9 +1782,10 @@ var EngineRoute = class {
 		const binding = this.records.bindingOf(agent.session);
 		const clearedEffort = binding !== null && binding.reasoningEffort !== void 0 && options.reasoningEffort === void 0 && !(this.engine.routes[options.provider]?.models.find((model) => model.id === options.model)?.efforts ?? []).includes(binding.reasoningEffort);
 		if (binding !== null && (binding.engine !== this.engine.id || binding.provider !== options.provider || binding.model !== options.model || binding.reasoningEffort !== void 0 && binding.reasoningEffort !== options.reasoningEffort && !clearedEffort)) throw stepFailure("HARNESS_MODEL_LOCKED", `This session is bound to ${binding.provider}/${binding.model}; start a new session to use ${name}.`);
+		const capabilities = this.policy?.forEngine(this.engine.id);
 		const recorded = this.records.conversationOf(agent.session, this.engine.id);
 		const previous = recorded?.inherited || recorded && recorded.cwd !== this.directoryOf(agent) ? void 0 : recorded;
-		const fresh = await this.newInput(agent.session, options.messages, previous?.deliveredThrough ?? null, options, signal);
+		const fresh = await this.newInput(agent.session, options.messages, previous?.deliveredThrough ?? null, options, signal, capabilities);
 		if (fresh === void 0) throw stepFailure("HARNESS_ENGINE_NO_INPUT", `${name} already received every message of this session; send a new message to continue.`);
 		signal.throwIfAborted();
 		const started = Date.now();
@@ -1572,14 +1810,14 @@ var EngineRoute = class {
 			let input = fresh;
 			let entry;
 			try {
-				entry = await this.conversationFor(agent, options, previous, signal);
+				entry = await this.conversationFor(agent, options, previous, signal, capabilities);
 			} catch (error) {
 				if (!previous || !(error instanceof Error) || Reflect.get(error, "code") !== "HARNESS_ENGINE_SESSION_LOST") throw error;
 				signal.throwIfAborted();
-				const restored = await this.newInput(agent.session, options.messages, null, options, signal);
+				const restored = await this.newInput(agent.session, options.messages, null, options, signal, capabilities);
 				if (!restored) throw error;
 				input = restored;
-				entry = await this.conversationFor(agent, options, void 0, signal);
+				entry = await this.conversationFor(agent, options, void 0, signal, capabilities);
 			}
 			opened = entry;
 			entry.tools.clear();
@@ -1745,9 +1983,10 @@ var EngineRoute = class {
 	* native loop. Several engines keep their own system prompt: the rendered text is appended there.
 	* @param agent - Agent whose Session and preset the prompt describes.
 	* @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
+	* @param capabilities - resolved Skills Console capabilities; when present the unified skills section is appended.
 	* @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
 	*/
-	async instructionsOf(agent, mcpMounted) {
+	async instructionsOf(agent, mcpMounted, capabilities) {
 		const systemPrompt = this.ctx.get("systemPrompt");
 		if (systemPrompt === void 0) return void 0;
 		try {
@@ -1755,13 +1994,15 @@ var EngineRoute = class {
 				agent,
 				session: agent.session
 			})).trim();
-			return text.length === 0 ? void 0 : `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`;
+			if (text.length === 0) return void 0;
+			const notice = `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`;
+			return capabilities === void 0 ? notice : `${notice}\n\n${renderCapabilitySkills(this.engine.displayName, capabilities)}`;
 		} catch (error) {
 			this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error);
 			return;
 		}
 	}
-	async conversationFor(agent, options, previous, signal) {
+	async conversationFor(agent, options, previous, signal, capabilities) {
 		if (this.closing) throw stepFailure("HARNESS_ENGINE_UNAVAILABLE", `${this.engine.displayName} is unloading.`);
 		const cwd = this.directoryOf(agent);
 		const existing = this.entries.get(agent.id);
@@ -1776,7 +2017,7 @@ var EngineRoute = class {
 		const endpoint = await this.bridge?.endpointFor(agent);
 		let conversation;
 		try {
-			const instructions = await this.instructionsOf(agent, endpoint !== void 0);
+			const instructions = await this.instructionsOf(agent, endpoint !== void 0, capabilities);
 			signal.throwIfAborted();
 			conversation = await this.engine.open({
 				agent,
@@ -1791,6 +2032,7 @@ var EngineRoute = class {
 					url: endpoint.url,
 					headers: endpoint.headers
 				}] },
+				...capabilities === void 0 ? {} : { capabilities },
 				...previous === void 0 ? {} : { resume: { externalSessionId: previous.externalSessionId } },
 				signal
 			});
@@ -1864,7 +2106,7 @@ var EngineRoute = class {
 			...await this.records.providerEnv?.()
 		};
 	}
-	async newInput(session, messages, deliveredThrough, options, signal) {
+	async newInput(session, messages, deliveredThrough, options, signal, capabilities) {
 		let start = deliveredThrough === null ? -1 : messages.findIndex((message) => message.id === deliveredThrough);
 		if (start === -1) start = messages.findLastIndex((message) => message.role === "assistant");
 		if (deliveredThrough === null && session.inheritedEventCount > 0) {
@@ -1876,10 +2118,18 @@ var EngineRoute = class {
 		const content = [];
 		let through;
 		let continuation;
+		const enabledSkills = capabilities === void 0 ? void 0 : new Set(capabilities.skills.map((skill) => skill.name));
 		for (const message of messages.slice(start + 1)) {
 			if (message.role !== "user" || message.source === void 0) continue;
-			if (String(message.source.kind) === "model-selection") continue;
-			if (message.source.kind === "user" && message.content.length === 0) {
+			const source = message.source;
+			if (source === null) continue;
+			const kind = typeof source.kind === "string" ? source.kind : void 0;
+			if (kind === "model-selection") continue;
+			if (enabledSkills !== void 0) {
+				if (kind === "skill-catalog") continue;
+				if (kind === "skill-invocation" && (typeof source.name !== "string" || !enabledSkills.has(source.name))) continue;
+			}
+			if (kind === "user" && message.content.length === 0) {
 				continuation = message.id;
 				continue;
 			}
@@ -2748,11 +2998,23 @@ var HarnessMcpBridge = class {
 	tools(record) {
 		const tools = this.ctx.get("tools");
 		if (tools === void 0) return [];
-		return tools.getAll(record.agent).filter(({ name }) => record.tools === void 0 || record.tools.includes(name)).map(({ name, description, parameters }) => ({
+		return tools.getAll(record.agent).filter(({ name }) => this.visible(record, name)).map(({ name, description, parameters }) => ({
 			name,
 			description,
 			inputSchema: parameters
 		}));
+	}
+	/** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
+	visible(record, name) {
+		if (record.tools !== void 0 && !record.tools.includes(name)) return false;
+		const visible = this.options.visible;
+		if (visible === void 0) return true;
+		try {
+			return visible(record.agent, name) === true;
+		} catch (error) {
+			this.options.warn(`harness mcp: visibility check for tool ${name} failed`, error);
+			return false;
+		}
 	}
 	definition(tools, name, agent) {
 		try {
@@ -2771,7 +3033,7 @@ var HarnessMcpBridge = class {
 			}],
 			isError: true
 		};
-		if (record.closed || record.tools !== void 0 && !record.tools.includes(name) || this.definition(tools, name, record.agent) === void 0) return {
+		if (record.closed || !this.visible(record, name) || this.definition(tools, name, record.agent) === void 0) return {
 			content: [{
 				type: "text",
 				text: `unknown tool ${JSON.stringify(name)}`
@@ -2868,13 +3130,15 @@ var HarnessService = class extends Service {
 		mcp: z$1.object({
 			enabled: z$1.boolean(),
 			tools: z$1.array(z$1.string().min(1)).default(void 0)
-		}).description("Offer Host tools to engine conversations over a loopback MCP endpoint.")
+		}).description("Offer Host tools to engine conversations over a loopback MCP endpoint."),
+		capabilities: z$1.object({ catalogFile: z$1.string().min(1) }).description("Skills Console catalog snapshot that scopes skills and DSH MCP servers per engine.")
 	});
 	bindingHandle;
 	conversationHandle;
 	owner;
 	engines = /* @__PURE__ */ new Map();
 	bridge;
+	policy;
 	metrics = [];
 	nativeMetrics = new NativeMetrics();
 	recoveries = /* @__PURE__ */ new WeakMap();
@@ -2889,8 +3153,10 @@ var HarnessService = class extends Service {
 		super(ctx, "harness");
 		this.config = config;
 		this.owner = ctx;
+		this.policy = new HarnessCapabilityPolicy(config.capabilities?.catalogFile ?? join(process.env.DSH_HOME || join(homedir(), ".dsh"), "storages", "dsh-skills-console", "catalog.json"));
 		this.bridge = config.mcp?.enabled ?? true ? new HarnessMcpBridge(ctx, {
 			tools: config.mcp?.tools,
+			visible: (agent, name) => this.mcpToolVisible(agent, name),
 			warn: (message, error) => {
 				ctx.logger.warn(`${message}: %o`, error);
 			}
@@ -3015,6 +3281,18 @@ var HarnessService = class extends Service {
 	bindingOf(session) {
 		return this.bindingHandle.stateOf(session)?.binding ?? null;
 	}
+	/**
+	* Whether a Host tool stays visible to the Agent's engine under the Skills Console catalog.
+	* The bound engine selects the policy; unbound Sessions and the native loop read the `dsh` policy.
+	* Absent capabilities or an engine the catalog does not cover keep the tool visible.
+	* @param agent - Agent whose Session binding selects the engine policy.
+	* @param name - Host tool name as the loopback MCP bridge lists it.
+	*/
+	mcpToolVisible(agent, name) {
+		const bound = this.bindingOf(agent.session)?.engine;
+		const engine = bound && bound !== NATIVE_ENGINE_ID ? bound : "dsh";
+		return capabilityToolVisible(this.policy.forEngine(engine), name);
+	}
 	/** Read the live teamwork state when the Host exposes a readable team service. */
 	collaborationSnapshot(agent) {
 		const teams = this.owner.get("agentTeams");
@@ -3097,7 +3375,7 @@ var HarnessService = class extends Service {
 		};
 		return this.ctx.effect(() => {
 			this.assertRegistrable(engine);
-			const route = new EngineRoute(this.owner, engine, records, this.bridge, () => this.nativeAuxiliaryRoute());
+			const route = new EngineRoute(this.owner, engine, records, this.bridge, () => this.nativeAuxiliaryRoute(), this.policy);
 			const routes = this.ctx.llm.registerAdapter(Object.keys(engine.routes), route.adapter);
 			this.engines.set(engine.id, {
 				engine,

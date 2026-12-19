@@ -51,6 +51,14 @@ export interface Config {
         /** Candidate tool names; a name no tool registers for the Session is skipped. */
         tools?: readonly string[];
     } | undefined;
+    /**
+     * Skills Console capability catalog that scopes skills and MCP servers per engine.
+     * A missing or invalid catalog keeps the legacy behavior.
+     */
+    capabilities?: {
+        /** Resolved snapshot; defaults to `<DSH_HOME>/storages/dsh-skills-console/catalog.json`. */
+        catalogFile?: string;
+    } | undefined;
 }
 /** A provider, model, and optional effort, whether branded by the Agent model API or plain from a Remote request. */
 interface RouteChoice {
@@ -64,7 +72,7 @@ interface RouteChoice {
  * another route, so a Session keeps one harness and one model for its lifetime.
  */
 export declare class HarnessService extends Service {
-    config: Pick<Config, 'nativeDefault' | 'mcp'> & {
+    config: Pick<Config, 'nativeDefault' | 'mcp' | 'capabilities'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
         customEngines: Volatile<CustomEngine[]>;
         sessionDefaults?: Volatile<NewSessionDefaults | undefined>;
@@ -161,6 +169,11 @@ export declare class HarnessService extends Service {
             enabled: z<boolean, boolean, "plain">;
             tools: z<string[] | undefined, string[] | undefined, "defined">;
         }>>, "plain">;
+        capabilities: z<Schemastery.ObjectS<NoInfer<{
+            catalogFile: z<string, string, "plain">;
+        }>>, Schemastery.ObjectT<NoInfer<{
+            catalogFile: z<string, string, "plain">;
+        }>>, "plain">;
     }>>, Schemastery.ObjectT<NoInfer<{
         enginePreferences: z<NoInfer<({
             id?: string | null;
@@ -252,12 +265,18 @@ export declare class HarnessService extends Service {
             enabled: z<boolean, boolean, "plain">;
             tools: z<string[] | undefined, string[] | undefined, "defined">;
         }>>, "plain">;
+        capabilities: z<Schemastery.ObjectS<NoInfer<{
+            catalogFile: z<string, string, "plain">;
+        }>>, Schemastery.ObjectT<NoInfer<{
+            catalogFile: z<string, string, "plain">;
+        }>>, "plain">;
     }>>, "plain">;
     private bindingHandle;
     private conversationHandle;
     private readonly owner;
     private readonly engines;
     private readonly bridge;
+    private readonly policy;
     private readonly metrics;
     private readonly nativeMetrics;
     private readonly recoveries;
@@ -268,7 +287,7 @@ export declare class HarnessService extends Service {
      * @param ctx - Host context carrying Agents, LLM, and Session projections.
      * @param config - validated harness settings.
      */
-    constructor(ctx: Context, config: Pick<Config, 'nativeDefault' | 'mcp'> & {
+    constructor(ctx: Context, config: Pick<Config, 'nativeDefault' | 'mcp' | 'capabilities'> & {
         enginePreferences: Volatile<EnginePreferences[]>;
         customEngines: Volatile<CustomEngine[]>;
         sessionDefaults?: Volatile<NewSessionDefaults | undefined>;
@@ -280,6 +299,14 @@ export declare class HarnessService extends Service {
      * @returns the binding, or null before the first model step.
      */
     bindingOf(session: Session): HarnessBinding | null;
+    /**
+     * Whether a Host tool stays visible to the Agent's engine under the Skills Console catalog.
+     * The bound engine selects the policy; unbound Sessions and the native loop read the `dsh` policy.
+     * Absent capabilities or an engine the catalog does not cover keep the tool visible.
+     * @param agent - Agent whose Session binding selects the engine policy.
+     * @param name - Host tool name as the loopback MCP bridge lists it.
+     */
+    mcpToolVisible(agent: Agent, name: string): boolean;
     /** Read the live teamwork state when the Host exposes a readable team service. */
     private collaborationSnapshot;
     /** Refuse an admitted step when the live teamwork state drifted from the binding snapshot. */

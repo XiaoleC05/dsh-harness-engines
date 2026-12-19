@@ -104,6 +104,32 @@ export interface HarnessEngineMcpServer {
     /** Request headers that bind the endpoint to this Session. */
     readonly headers?: Readonly<Record<string, string>>;
 }
+/** One skill enabled for an engine by the Skills Console capability policy. */
+export interface HarnessEngineSkill {
+    /** Catalog variant id. */
+    readonly id: string;
+    /** Skill name the engine and the Host address it by. */
+    readonly name: string;
+    /** Short description from the skill's frontmatter. */
+    readonly description: string;
+    /** Host path of the skill file to read before applying it; absent for virtual or non-file-backed skills. */
+    readonly path?: string;
+    /** Whether the skill only exists in the DSH skill registry and is loaded with the `skill` tool. */
+    readonly virtual?: boolean;
+    /** Origin of the variant; `dsh` for skills registered with the DSH skill registry. */
+    readonly origin: string;
+}
+/** Unified skill and MCP selection resolved for one engine from the Skills Console catalog. */
+export interface HarnessEngineCapabilities {
+    /** Normalized catalog engine id the selection was resolved for (`deepseek-harness` becomes `dsh`). */
+    readonly engine: string;
+    /** Enabled, supported, valid skills, deduplicated by name in catalog order. */
+    readonly skills: readonly HarnessEngineSkill[];
+    /** Native MCP servers owned by this engine: server name to effective enabled state. */
+    readonly nativeMcp: Readonly<Record<string, boolean>>;
+    /** DSH MCP servers reachable through the loopback bridge: server name to enabled state. */
+    readonly dshMcp: Readonly<Record<string, boolean>>;
+}
 /** One Session's request to open or resume its external engine conversation. */
 export interface HarnessEngineOpenRequest {
     /** Live Agent whose Session the conversation serves. */
@@ -129,6 +155,12 @@ export interface HarnessEngineOpenRequest {
      * Absent when the Host offers no such endpoint, which leaves the engine with its own tools only.
      */
     readonly mcpServers?: readonly HarnessEngineMcpServer[];
+    /**
+     * Skill and MCP selection resolved for this engine from the Skills Console catalog.
+     * Absent when the catalog is missing, unreadable, or does not cover the engine; adapters then keep
+     * their legacy discovery behavior.
+     */
+    readonly capabilities?: HarnessEngineCapabilities;
     /** Conversation recorded for this Session; the engine resumes it or fails. Absent for a new conversation. */
     readonly resume?: {
         readonly externalSessionId: string;

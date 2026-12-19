@@ -21,6 +21,11 @@ import { Server as McpServer, type CallToolResult, type Tool } from '@modelconte
 export interface HarnessMcpOptions {
   /** Candidate tool names; a name no tool registers for the Agent is skipped at listing time. */
   readonly tools: readonly string[] | undefined
+  /**
+   * Per-Agent visibility filter, applied on top of `tools` both when listing and when calling.
+   * A throw counts as invisible. Absent keeps every allowlisted tool visible.
+   */
+  readonly visible?: (agent: Agent, name: string) => boolean
   /** Host diagnostic sink. */
   readonly warn: (message: string, error: unknown) => void
 }
@@ -214,8 +219,21 @@ export class HarnessMcpBridge {
     const tools = this.ctx.get('tools')
     if (tools === undefined) return []
     return tools.getAll(record.agent)
-      .filter(({ name }) => record.tools === undefined || record.tools.includes(name))
+      .filter(({ name }) => this.visible(record, name))
       .map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters as Tool['inputSchema'] }))
+  }
+
+  /** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
+  private visible(record: EndpointRecord, name: string): boolean {
+    if (record.tools !== undefined && !record.tools.includes(name)) return false
+    const visible = this.options.visible
+    if (visible === undefined) return true
+    try {
+      return visible(record.agent, name) === true
+    } catch (error: unknown) {
+      this.options.warn(`harness mcp: visibility check for tool ${name} failed`, error)
+      return false
+    }
   }
 
   private definition(tools: ToolsService, name: string, agent: Agent): ToolDefinition | undefined {
@@ -231,7 +249,7 @@ export class HarnessMcpBridge {
   private async call(record: EndpointRecord, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> {
     const tools = this.ctx.get('tools')
     if (tools === undefined) return { content: [{ type: 'text', text: 'The Host has no tool registry.' }], isError: true }
-    if (record.closed || (record.tools !== undefined && !record.tools.includes(name))
+    if (record.closed || !this.visible(record, name)
       || this.definition(tools, name, record.agent) === undefined) {
       return { content: [{ type: 'text', text: `unknown tool ${JSON.stringify(name)}` }], isError: true }
     }

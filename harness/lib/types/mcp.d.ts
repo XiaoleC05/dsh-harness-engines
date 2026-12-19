@@ -12,6 +12,11 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 export interface HarnessMcpOptions {
     /** Candidate tool names; a name no tool registers for the Agent is skipped at listing time. */
     readonly tools: readonly string[] | undefined;
+    /**
+     * Per-Agent visibility filter, applied on top of `tools` both when listing and when calling.
+     * A throw counts as invisible. Absent keeps every allowlisted tool visible.
+     */
+    readonly visible?: (agent: Agent, name: string) => boolean;
     /** Host diagnostic sink. */
     readonly warn: (message: string, error: unknown) => void;
 }
@@ -57,6 +62,8 @@ export declare class HarnessMcpBridge {
     private connection;
     /** Definitions of the configured names the Agent can call right now, as MCP tools. */
     private tools;
+    /** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
+    private visible;
     private definition;
     private call;
 }
