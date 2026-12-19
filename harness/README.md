@@ -38,7 +38,12 @@ Mount the service on the Host beside the Agent loop, the Session projection regi
 |---|---|---|
 | `nativeDefault` | none | Default model when switching to the native engine, and the first auxiliary candidate after any saved native preference for engines without an explicit `auxiliaryRoute`. Without it, the menu and auxiliary calls choose a native catalog model owned by no external engine. |
 | `mcp` | `{ enabled: true }` | Tool endpoint offered to engine conversations. `tools` replaces the default name list; `enabled: false` hands out no endpoint. |
+| `capabilities` | `{ catalogFile: <DSH_HOME>/storages/dsh-skills-console/catalog.json }` | Skills Console capability snapshot. When present, it scopes skills and DSH-bridge MCP tools per engine, passes a resolved `capabilities` snapshot to engine adapters, and replaces the unfiltered DSH skill catalog with a unified skills section. A missing or invalid file keeps legacy behavior. |
 | `sessionDefaults` | none | New-Session defaults: `selection` (provider, model, optional reasoningEffort) and `collaboration`. Saved from the console and applied once only to a newly created blank root Session; existing, reused, resumed and bound Sessions are not changed. |
+
+### Skills and MCP policy
+
+The Skills Console writes the secret-free `catalog.json` snapshot. When it exists, the bridge hides and rejects disabled DSH MCP tools (`mcp__<server>__*`) per engine and hides `skill` when no DSH skill is enabled. External engines receive a policy-filtered skills section in their rendered instructions instead of the Host's unfiltered skill catalog. Adapters consume `request.capabilities`: Claude Code isolates native skills and MCP with `--disable-slash-commands --strict-mcp-config` and passes only enabled native servers, Codex sets `-c skills.include_instructions=false` and disables excluded native MCP servers, and Pi adds explicit `--skill <path>` entries and selected MCP registrations. Native ACP discovery is left as-is; the console marks those items read-only. Missing catalog files fall back to the legacy skill and MCP behavior.
 
 ### Choosing a harness and a model
 

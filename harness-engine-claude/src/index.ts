@@ -267,6 +267,7 @@ export function apply(ctx: Context, config: Config): void {
     displayName: resolved.displayName,
     command: resolved.command,
     args: resolved.args,
+    ...settingsFile === undefined ? {} : { settingsFile },
     startTimeoutMs: resolved.startTimeoutMs,
     cancelGraceMs: resolved.cancelGraceMs,
     disposeEofGraceMs: resolved.disposeEofGraceMs,

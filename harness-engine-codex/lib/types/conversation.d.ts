@@ -13,6 +13,8 @@ export interface CodexConversationSpec {
     readonly command: string;
     /** Arguments of the executable, normally `app-server` and `--stdio`. */
     readonly args: readonly string[];
+    /** Native MCP server names from the resolved Codex settings, used only when capabilities are present. */
+    readonly nativeMcpServers?: readonly string[];
     /** Bound for startup, in milliseconds. */
     readonly startTimeoutMs: number;
     /** Wait for a cancelled turn to finish before the process is released, in milliseconds. */
@@ -26,6 +28,17 @@ export interface CodexConversationSpec {
     /** Host diagnostic sink. */
     readonly warn: (message: string, error: unknown) => void;
 }
+/** The capability-bearing part of an open request; legacy hosts omit `capabilities`. */
+type CapabilityRequest = Pick<HarnessEngineOpenRequest, 'mcpServers'> & {
+    readonly capabilities?: {
+        readonly nativeMcp: Readonly<Record<string, boolean>>;
+    };
+};
+/**
+ * Enforce a resolved capability policy through app-server config overrides.
+ * Legacy requests without capabilities return no arguments and keep Codex discovery unchanged.
+ */
+export declare function capabilityOverrides(request: CapabilityRequest, nativeMcpServers?: readonly string[]): string[];
 export declare function providerOverrides(env: Readonly<Record<string, string>>): string[];
 type Ask = NonNullable<HarnessEngineTurnRequest['ask']>;
 export declare function askForm(ask: Ask, raw: Record<string, unknown>): Promise<{

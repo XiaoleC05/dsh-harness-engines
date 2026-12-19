@@ -5,10 +5,11 @@
  * @module dsh-harness-engine-codex
  */
 
-import { watch, type FSWatcher } from 'node:fs'
+import { readFileSync, watch, type FSWatcher } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { parse } from 'smol-toml'
 import type { HarnessEngineRoute, HarnessPermissionMode } from 'dsh-harness'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
@@ -69,6 +70,20 @@ export interface AuxiliaryRouteConfig {
 }
 
 const APP_SERVER_ARGS = ['app-server', '--stdio']
+
+/** Read only the native MCP server names from Codex settings. Never retain values or credentials. */
+function nativeMcpServers(file: string): string[] {
+  try {
+    const settings = parse(readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''))
+    const servers = settings.mcp_servers
+    return typeof servers === 'object' && servers !== null && !Array.isArray(servers)
+      ? Object.keys(servers)
+      : []
+  } catch {
+    // Model discovery reports unreadable settings; capability enforcement then leaves MCP untouched.
+    return []
+  }
+}
 
 /** Engine identity, Codex executable, and policy settings. */
 export interface Config {
@@ -270,6 +285,7 @@ export function apply(ctx: Context, config: Config): void {
     cancelGraceMs: resolved.cancelGraceMs,
     disposeEofGraceMs: resolved.disposeEofGraceMs,
     disposeGraceMs: resolved.disposeGraceMs,
+    get nativeMcpServers() { return configFile === undefined ? [] : nativeMcpServers(configFile) },
     spawn: request => ctx.subprocess.spawn(configFile && request.env?.CODEX_HOME === undefined
       ? { ...request, env: { ...request.env, CODEX_HOME: dirname(configFile) } }
       : request),

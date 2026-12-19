@@ -44,6 +44,8 @@ export interface CodexConversationSpec {
   readonly command: string
   /** Arguments of the executable, normally `app-server` and `--stdio`. */
   readonly args: readonly string[]
+  /** Native MCP server names from the resolved Codex settings, used only when capabilities are present. */
+  readonly nativeMcpServers?: readonly string[]
   /** Bound for startup, in milliseconds. */
   readonly startTimeoutMs: number
   /** Wait for a cancelled turn to finish before the process is released, in milliseconds. */
@@ -87,6 +89,30 @@ function mcpOverrides(servers: readonly HarnessEngineMcpServer[] | undefined, en
       args.push('-c', `mcp_servers.${server.name}.bearer_token_env_var=${JSON.stringify(key)}`)
     }
     args.push('-c', `mcp_servers.${server.name}.url=${JSON.stringify(url.href)}`)
+  }
+  return args
+}
+
+/** The capability-bearing part of an open request; legacy hosts omit `capabilities`. */
+type CapabilityRequest = Pick<HarnessEngineOpenRequest, 'mcpServers'> & {
+  readonly capabilities?: {
+    readonly nativeMcp: Readonly<Record<string, boolean>>
+  }
+}
+
+/**
+ * Enforce a resolved capability policy through app-server config overrides.
+ * Legacy requests without capabilities return no arguments and keep Codex discovery unchanged.
+ */
+export function capabilityOverrides(request: CapabilityRequest, nativeMcpServers: readonly string[] = []): string[] {
+  const capabilities = request.capabilities
+  if (capabilities === undefined) return []
+  const injected = new Set((request.mcpServers ?? []).map(server => server.name))
+  const args = ['-c', 'skills.include_instructions=false']
+  for (const name of nativeMcpServers) {
+    if (injected.has(name) || capabilities.nativeMcp[name] !== false) continue
+    const key = /^[\w-]+$/u.test(name) ? name : JSON.stringify(name)
+    args.push('-c', `mcp_servers.${key}.enabled=false`)
   }
   return args
 }
@@ -255,7 +281,10 @@ export async function openCodexConversation(
   try {
     const env = { ...request.env }
     child = spec.spawn({
-      argv: [spec.command, ...spec.args, ...providerOverrides(env), ...mcpOverrides(request.mcpServers, env)],
+      argv: [
+        spec.command, ...spec.args, ...providerOverrides(env),
+        ...capabilityOverrides(request, spec.nativeMcpServers), ...mcpOverrides(request.mcpServers, env),
+      ],
       cwd: request.cwd,
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
       graceMs: spec.disposeGraceMs,

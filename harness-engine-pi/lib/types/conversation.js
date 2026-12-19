@@ -1,8 +1,8 @@
 /** Pi Coding Agent JSONL RPC. Each open conversation owns one persistent child process. */
 import { randomUUID } from 'node:crypto';
-import { unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 function object(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : undefined;
@@ -17,11 +17,101 @@ function failure(error) {
     // Provider errors can include headers and response bodies. Keep them out of the transcript.
     return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: 'Pi could not complete this turn. Check the selected model and Pi configuration.' };
 }
-function sessionExtension(server, name) {
+function capabilitiesOf(request) {
+    return request.capabilities;
+}
+/**
+ * Explicit skill paths for capability-aware sessions. Virtual or pathless entries cannot be passed
+ * to Pi's CLI and are skipped; enabled file-backed skills keep their original order.
+ * @param capabilities - skills selected by the Host.
+ * @returns non-empty paths to pass as repeated `--skill` arguments.
+ */
+export function piSkillPaths(capabilities) {
+    const paths = [];
+    for (const skill of capabilities.skills ?? []) {
+        if (skill.virtual === true)
+            continue;
+        if (typeof skill.path !== 'string' || skill.path.trim() === '')
+            continue;
+        paths.push(skill.path);
+    }
+    return paths;
+}
+async function readPiMcpServers(dir) {
+    const servers = new Map();
+    try {
+        const parsed = JSON.parse(await readFile(join(dir, 'mcp.json'), 'utf8'));
+        const entries = object(object(parsed)?.mcpServers);
+        if (entries === undefined)
+            return servers;
+        for (const [name, value] of Object.entries(entries)) {
+            const entry = object(value);
+            if (entry !== undefined)
+                servers.set(name, entry);
+        }
+    }
+    catch {
+        // Missing or malformed user configuration contributes no native servers.
+    }
+    return servers;
+}
+function piMcpConfig(entry) {
+    if (entry.enabled === false)
+        return undefined;
+    if (typeof entry.url === 'string' && entry.url.length > 0) {
+        const headers = object(entry.headers);
+        return {
+            url: entry.url,
+            ...headers === undefined ? {} : { headers },
+            exposure: 'direct',
+        };
+    }
+    if (typeof entry.command === 'string' && entry.command.length > 0) {
+        const config = { command: entry.command };
+        if (Array.isArray(entry.args))
+            config.args = entry.args;
+        const env = object(entry.env);
+        if (env !== undefined)
+            config.env = env;
+        if (typeof entry.cwd === 'string')
+            config.cwd = entry.cwd;
+        config.exposure = 'direct';
+        return config;
+    }
+    return undefined;
+}
+/**
+ * Select native Pi MCP servers. The original agent directory supplies the base entries, the
+ * DSH-managed directory overrides same-named entries, and an omitted capability flag keeps a
+ * server. Only transports and fields accepted by `pi.registerMcpServer` are emitted.
+ * @param capabilities - selected native server names.
+ * @param nativeAgentDir - original Pi agent directory.
+ * @param agentDir - DSH-managed Pi agent directory whose entries win name collisions.
+ * @returns registration objects in source order.
+ */
+export async function selectPiNativeMcpServers(capabilities, nativeAgentDir, agentDir) {
+    const merged = await readPiMcpServers(nativeAgentDir);
+    for (const [name, entry] of await readPiMcpServers(agentDir))
+        merged.set(name, entry);
+    const selected = [];
+    for (const [name, entry] of merged) {
+        if (capabilities.nativeMcp?.[name] === false)
+            continue;
+        if (!/^[A-Za-z0-9_-]+$/u.test(name))
+            continue;
+        const config = piMcpConfig(entry);
+        if (config !== undefined)
+            selected.push({ name, config });
+    }
+    return selected;
+}
+function sessionExtension(server, name, native = []) {
     return `
 export default function (pi) {
   const dsh = ${JSON.stringify(server ? { name, url: server.url, headers: server.headers } : null)}
   if (dsh) pi.registerMcpServer(dsh.name, { url: dsh.url, headers: dsh.headers, exposure: "direct" })
+  const native = ${JSON.stringify(native)}
+  for (const entry of native) pi.registerMcpServer(entry.name, entry.config)
   pi.on("tool_call", async (event, ctx) => {
     if (dsh && event.toolName.startsWith("mcp__" + dsh.name + "__")) return
     const input = event.input || {}
@@ -43,11 +133,20 @@ export async function openPiConversation(spec, request) {
         return file;
     };
     const resume = request.resume?.externalSessionId;
+    const capabilities = capabilitiesOf(request);
     const args = [spec.command, ...spec.args, '--mode', 'rpc', '--offline', '--no-approve', '--no-extensions',
         '--no-prompt-templates', '--no-skills', '--model', request.model];
+    if (capabilities !== undefined) {
+        for (const path of piSkillPaths(capabilities))
+            args.push('--skill', path);
+    }
     const server = request.mcpServers?.find(entry => entry.name === 'dsh');
     const serverName = server ? 'dsh_' + randomUUID().replaceAll('-', '').slice(0, 12) : '';
-    if (server)
+    const nativeAgentDir = resolve(spec.nativeAgentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'));
+    const agentDir = resolve(spec.agentDir ?? request.env.PI_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'));
+    const nativeMcp = capabilities === undefined ? [] : await selectPiNativeMcpServers(capabilities, nativeAgentDir, agentDir);
+    const hasMcp = server !== undefined || nativeMcp.length > 0;
+    if (hasMcp)
         args.push('--extension', 'builtin:mcp');
     if (spec.provider)
         args.push('--provider', spec.provider);
@@ -59,14 +158,19 @@ export async function openPiConversation(spec, request) {
         }
         args.push('--session', resume);
     }
+    const mcpPatterns = [
+        ...server ? ['mcp__' + serverName + '__*'] : [],
+        ...nativeMcp.map(entry => 'mcp__' + entry.name.replace(/[^A-Za-z0-9_]/gu, '_') + '__*'),
+    ];
+    const needsExtension = Boolean(spec.tools?.length || hasMcp);
     let session;
     try {
-        if (spec.tools?.length || server)
-            args.push('--extension', await temporary('js', sessionExtension(server, serverName)));
+        if (needsExtension)
+            args.push('--extension', await temporary('js', sessionExtension(server, serverName, nativeMcp)));
         if (spec.tools?.length)
-            args.push('--tools', [...spec.tools, ...server ? ['mcp__' + serverName + '__*'] : []].join(','));
+            args.push('--tools', [...spec.tools, ...mcpPatterns].join(','));
         else
-            args.push(server ? '--no-builtin-tools' : '--no-tools');
+            args.push(hasMcp ? '--no-builtin-tools' : '--no-tools');
         if (request.instructions)
             args.push('--append-system-prompt', await temporary('md', request.instructions));
         request.signal.throwIfAborted();
@@ -79,7 +183,7 @@ export async function openPiConversation(spec, request) {
             await child.done.catch(() => { });
             throw new Error('Missing Pi RPC streams');
         }
-        session = new PiSession(spec, child, child.stdin, child.stdout);
+        session = new PiSession(spec, child, child.stdin, child.stdout, needsExtension);
         await session.open(request);
         return session;
     }
@@ -116,6 +220,7 @@ class PiSession {
     spec;
     child;
     stdin;
+    needsExtension;
     externalSessionId = '';
     contextUsed;
     contextWindow;
@@ -129,10 +234,11 @@ class PiSession {
     buffer = '';
     ended = false;
     get childCount() { return this.commands.size; }
-    constructor(spec, child, stdin, stdout) {
+    constructor(spec, child, stdin, stdout, needsExtension = false) {
         this.spec = spec;
         this.child = child;
         this.stdin = stdin;
+        this.needsExtension = needsExtension;
         this.closed = child.done.then(() => this.end(), (error) => {
             spec.warn('Pi process failed', error);
             this.end();
@@ -204,7 +310,7 @@ class PiSession {
             || (model.id !== request.model && `${String(model.provider)}/${String(model.id)}` !== request.model)) {
             throw new HarnessError('Pi selected a different model. Check the configured provider and model ID.', 'HARNESS_ENGINE_START_FAILED');
         }
-        if ((this.spec.tools?.length || request.mcpServers?.some(server => server.name === 'dsh')) && !this.permissionsReady) {
+        if (this.needsExtension && !this.permissionsReady) {
             throw new HarnessError('Pi 未加载会话扩展。请检查 Pi 版本和扩展权限。', 'HARNESS_ENGINE_START_FAILED');
         }
         this.sessionId = id;

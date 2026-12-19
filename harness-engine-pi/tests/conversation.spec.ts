@@ -1,13 +1,28 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import type { HarnessEngineEvent, HarnessEngineOpenRequest, HarnessEngineTurnRequest } from 'dsh-harness'
-import { openPiConversation, type PiConversationSpec } from '../src/conversation.ts'
+import {
+  openPiConversation, piSkillPaths, selectPiNativeMcpServers,
+  type PiCapabilities, type PiConversationSpec,
+} from '../src/conversation.ts'
 
 type Frame = Record<string, unknown>
+const directories: string[] = []
+afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+function directory(prefix: string): string {
+  const path = mkdtempSync(join(tmpdir(), prefix))
+  directories.push(path)
+  return path
+}
+function capabilities(overrides: Partial<PiCapabilities> = {}): PiCapabilities {
+  return { engine: 'pi', skills: [], nativeMcp: {}, dshMcp: {}, ...overrides }
+}
 
 /** Script both halves of the wire, including fragmented UTF-8 and LF-only framing. */
-function mock(tools: string[] = [], ready = true, mcp = false) {
+function mock(tools: string[] = [], ready = true, mcp = false, nativeMcp = false) {
   const stdin = new PassThrough()
   const stdout = new PassThrough()
   const exit = Promise.withResolvers<{ exitCode: number; signal: null }>()
@@ -25,7 +40,7 @@ function mock(tools: string[] = [], ready = true, mcp = false) {
     frames.push(cmd)
     const reply = { id: cmd.id, type: 'response', command: cmd.type, success: true }
     if (cmd.type === 'get_state') {
-      if ((tools.length || mcp) && ready) send({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'dsh-permissions', statusText: 'ready' })
+      if ((tools.length || mcp || nativeMcp) && ready) send({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'dsh-permissions', statusText: 'ready' })
       send({ ...reply, data: { sessionId: 'pi-123', model: { provider: 'test', id: 'mini', contextWindow: 200_000 } } })
     } else if (cmd.type === 'get_session_stats') {
       send({ ...reply, data: { tokens: { total: 9000 }, contextUsage: { tokens: 87, contextWindow: 128_000 } } })
@@ -37,6 +52,8 @@ function mock(tools: string[] = [], ready = true, mcp = false) {
     }
   })
   const argv: string[] = []
+  let extensionSource = ''
+  let extensionPath = ''
   const spec: PiConversationSpec = {
     displayName: 'Pi', command: 'node', args: ['pi.js'], provider: 'test', tools,
     startTimeoutMs: 2000, cancelGraceMs: 10, disposeGraceMs: 100, disposeEofGraceMs: 100,
@@ -46,11 +63,17 @@ function mock(tools: string[] = [], ready = true, mcp = false) {
       const brief = argv[argv.indexOf('--append-system-prompt') + 1]!
       expect(readFileSync(brief, 'utf8')).toBe('test instructions')
       if (mcp) {
-        expect(argv).toContain('--no-builtin-tools')
+        if (tools.length === 0) expect(argv).toContain('--no-builtin-tools')
         expect(argv).toContain('builtin:mcp')
         const extension = readFileSync(argv[argv.lastIndexOf('--extension') + 1]!, 'utf8')
         expect(extension).toContain('pi.registerMcpServer(')
         expect(extension).toContain('http://127.0.0.1:1234/mcp')
+      }
+      const extensionIndex = argv.lastIndexOf('--extension')
+      const candidate = extensionIndex >= 0 ? argv[extensionIndex + 1] : undefined
+      if (candidate !== undefined && candidate !== 'builtin:mcp') {
+        extensionPath = candidate
+        extensionSource = readFileSync(extensionPath, 'utf8')
       }
       return {
         stdin, stdout, stderr: undefined, control: undefined, collected: {}, terminate,
@@ -68,7 +91,7 @@ function mock(tools: string[] = [], ready = true, mcp = false) {
     text: ['prompt'], images: [], signal: open.signal, delivered: vi.fn(),
     decide: vi.fn(async () => 'deny' as const), emit: event => events.push(event),
   }
-  return { open, spec, argv, frames, send, turn, events, terminate }
+  return { open, spec, argv, frames, send, turn, events, terminate, extensionSource: () => extensionSource, extensionPath: () => extensionPath }
 }
 
 it('sends Pi images and reasoning effort, awaits settlement through retries and samples context separately from billing', async () => {
@@ -235,4 +258,166 @@ it('interrupts the Pi run and releases an unresponsive child', async () => {
   expect(await pending).toEqual({ kind: 'cancelled' })
   await session.closed
   expect(terminate).toHaveBeenCalled()
+})
+
+function mcpFixture() {
+  const nativeDir = directory('dsh-pi-native-')
+  const agentDir = directory('dsh-pi-agent-')
+  writeFileSync(join(nativeDir, 'mcp.json'), JSON.stringify({
+    mcpServers: {
+      nativeHttp: {
+        type: 'http', url: 'http://127.0.0.1:4101/mcp', headers: { Authorization: 'Bearer dummy-native' },
+        description: 'not forwarded', enabled: true,
+      },
+      shared: { type: 'stdio', command: 'old-node', args: ['old.js'], env: { OLD: '1' } },
+      nativeStdio: { type: 'stdio', command: 'node', args: ['server.js'], env: { PROBE: '1' }, cwd: 'C:\\probe', timeout: 30 },
+      disabled: { type: 'http', url: 'http://127.0.0.1:4103/mcp' },
+      skipped: { type: 'stdio', command: 'node', enabled: false },
+    },
+  }))
+  writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({
+    mcpServers: {
+      shared: { url: 'http://127.0.0.1:4201/mcp', headers: { 'X-Origin': 'dsh' }, exposure: 'codemode' },
+      disabled: { url: 'http://127.0.0.1:4202/mcp' },
+      dshStdio: { command: 'node', args: ['dsh-server.js'], env: { FROM: 'dsh' }, cwd: 'D:\\dsh' },
+      'bad name': { url: 'http://127.0.0.1:4203/mcp' },
+    },
+  }))
+  return {
+    nativeDir, agentDir,
+    expected: [
+      { name: 'nativeHttp', config: { url: 'http://127.0.0.1:4101/mcp', headers: { Authorization: 'Bearer dummy-native' }, exposure: 'direct' } },
+      { name: 'shared', config: { url: 'http://127.0.0.1:4201/mcp', headers: { 'X-Origin': 'dsh' }, exposure: 'direct' } },
+      { name: 'nativeStdio', config: { command: 'node', args: ['server.js'], env: { PROBE: '1' }, cwd: 'C:\\probe', exposure: 'direct' } },
+      { name: 'dshStdio', config: { command: 'node', args: ['dsh-server.js'], env: { FROM: 'dsh' }, cwd: 'D:\\dsh', exposure: 'direct' } },
+    ],
+  }
+}
+
+it('keeps legacy Pi launches untouched and ignores native mcp.json without capabilities', async () => {
+  const fixture = mcpFixture()
+  const { open, spec, argv, extensionSource } = mock([], true, false)
+  const session = await openPiConversation(
+    { ...spec, agentDir: fixture.agentDir, nativeAgentDir: fixture.nativeDir },
+    { ...open, env: { ...open.env, PI_CODING_AGENT_DIR: fixture.agentDir } },
+  )
+  expect(argv).toContain('--no-skills')
+  expect(argv).toContain('--no-tools')
+  expect(argv).not.toContain('--skill')
+  expect(argv).not.toContain('builtin:mcp')
+  expect(argv).not.toContain('--extension')
+  expect(extensionSource()).toBe('')
+  await session.close()
+})
+
+it('passes enabled file-backed skills explicitly while keeping discovery disabled', async () => {
+  const root = directory('dsh-pi-skills-')
+  const alpha = join(root, 'skills', 'alpha')
+  const beta = join(root, 'skills', 'beta.md')
+  mkdirSync(alpha, { recursive: true })
+  writeFileSync(join(alpha, 'SKILL.md'), '---\nname: alpha\ndescription: Alpha.\n---\n')
+  writeFileSync(beta, '---\nname: beta\ndescription: Beta.\n---\n')
+  const selected = capabilities({
+    skills: [
+      { id: 'alpha', name: 'alpha', description: 'Alpha.', path: alpha, origin: 'dsh' },
+      { id: 'virtual', name: 'virtual', description: 'Virtual.', path: join(root, 'skills', 'virtual'), virtual: true, origin: 'dsh' },
+      { id: 'pathless', name: 'pathless', description: 'No path.', origin: 'dsh' },
+      { id: 'beta', name: 'beta', description: 'Beta.', path: beta, origin: 'user' },
+      { id: 'blank', name: 'blank', description: 'Blank.', path: '  ', origin: 'dsh' },
+    ],
+  })
+  expect(piSkillPaths(selected)).toEqual([alpha, beta])
+  const { open, spec, argv } = mock([], true, false)
+  const session = await openPiConversation(
+    { ...spec, agentDir: join(root, 'dsh-agent'), nativeAgentDir: join(root, 'native-agent') },
+    { ...open, capabilities: selected } as HarnessEngineOpenRequest,
+  )
+  const explicit = argv.flatMap((arg, index) => arg === '--skill' ? [argv[index + 1]!] : [])
+  expect(explicit).toEqual([alpha, beta])
+  expect(argv).toContain('--no-skills')
+  expect(argv).not.toContain('builtin:mcp')
+  expect(argv).not.toContain('--extension')
+  expect(argv).toContain('--no-tools')
+  await session.close()
+})
+
+it('merges native Pi MCP files with DSH overrides and keeps omitted selection flags', async () => {
+  const fixture = mcpFixture()
+  const pick = capabilities({ nativeMcp: { disabled: false } })
+  const selected = await selectPiNativeMcpServers(pick, fixture.nativeDir, fixture.agentDir)
+  expect(selected).toEqual(fixture.expected)
+})
+
+it('registers selected native MCP servers beside the random-named DSH bridge and whitelists their tools', async () => {
+  const fixture = mcpFixture()
+  const { open, spec, argv, extensionSource, extensionPath } = mock(['read', 'bash'], true, true, true)
+  const session = await openPiConversation(
+    { ...spec, agentDir: fixture.agentDir, nativeAgentDir: fixture.nativeDir },
+    { ...open, capabilities: capabilities({ nativeMcp: { disabled: false } }) } as HarnessEngineOpenRequest,
+  )
+  try {
+    expect(argv).toContain('builtin:mcp')
+    expect(argv.filter(arg => arg === '--extension')).toHaveLength(2)
+    expect(existsSync(extensionPath())).toBe(false)
+    const extension = extensionSource()
+    const factory = new Function(`return (${extension.replace('export default ', '')})`) as () => (pi: unknown) => void
+    const registered = new Map<string, unknown>()
+    const handlers: string[] = []
+    factory()({
+      registerMcpServer: (name: string, config: unknown) => registered.set(name, config),
+      on: (event: string) => handlers.push(event),
+    })
+    expect(handlers).toEqual(['tool_call', 'session_start'])
+    const dshName = [...registered.keys()].find(name => name.startsWith('dsh_'))
+    expect(dshName).toMatch(/^dsh_[0-9a-f]{12}$/u)
+    expect(registered.get(dshName!)).toEqual({ url: 'http://127.0.0.1:1234/mcp', headers: {}, exposure: 'direct' })
+    expect([...registered.entries()].filter(([name]) => name !== dshName))
+      .toEqual(fixture.expected.map(entry => [entry.name, entry.config]))
+    const tools = argv[argv.indexOf('--tools') + 1]!.split(',')
+    expect(tools).toEqual([
+      'read', 'bash', `mcp__${dshName}__*`, 'mcp__nativeHttp__*', 'mcp__shared__*', 'mcp__nativeStdio__*', 'mcp__dshStdio__*',
+    ])
+  } finally { await session.close() }
+})
+
+it('loads builtin:mcp for selected native MCP without tools or a DSH bridge', async () => {
+  const root = directory('dsh-pi-native-only-')
+  const nativeDir = join(root, 'native')
+  const agentDir = join(root, 'dsh')
+  mkdirSync(nativeDir)
+  mkdirSync(agentDir)
+  writeFileSync(join(nativeDir, 'mcp.json'), JSON.stringify({
+    mcpServers: { nativeOnly: { type: 'stdio', command: 'node', args: ['native.js'] } },
+  }))
+  const { open, spec, argv, extensionSource } = mock([], true, false, true)
+  const session = await openPiConversation(
+    { ...spec, agentDir, nativeAgentDir: nativeDir },
+    { ...open, capabilities: capabilities() } as HarnessEngineOpenRequest,
+  )
+  try {
+    expect(argv).toContain('builtin:mcp')
+    expect(argv).toContain('--no-builtin-tools')
+    expect(argv).not.toContain('--no-tools')
+    expect(argv).not.toContain('--tools')
+    expect(extensionSource()).toContain('"nativeOnly"')
+  } finally { await session.close() }
+})
+
+it('loads neither builtin:mcp nor an extension when capabilities select no MCP and the bridge is absent', async () => {
+  const fixture = mcpFixture()
+  const { open, spec, argv, extensionSource } = mock([], true, false, false)
+  const session = await openPiConversation(
+    { ...spec, agentDir: fixture.agentDir, nativeAgentDir: fixture.nativeDir },
+    {
+      ...open,
+      capabilities: capabilities({ nativeMcp: {
+        nativeHttp: false, shared: false, nativeStdio: false, dshStdio: false, disabled: false,
+      } }),
+    } as HarnessEngineOpenRequest,
+  )
+  expect(argv).not.toContain('builtin:mcp')
+  expect(argv).not.toContain('--extension')
+  expect(argv).toContain('--no-tools')
+  expect(extensionSource()).toBe('')
+  await session.close()
 })

@@ -3,8 +3,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
 import { randomUUID } from "node:crypto";
-import { rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 //#region lib/types/conversation.js
@@ -35,9 +35,10 @@ var ClaudeEngineError = class extends HarnessError {
 * @param resume - recorded Claude session id, when reopening.
 * @param systemPromptFile - file holding the Session's rendered prompt, appended to Claude's own.
 * @param mcpConfigFile - file holding the MCP servers of this conversation, when the Host offers any.
+* @param isolated - disable native slash commands/skills and non-CLI MCP sources for capability-aware sessions.
 * @returns the executable followed by its arguments.
 */
-function claudeArgv(spec, model, effort, resume, systemPromptFile, mcpConfigFile) {
+function claudeArgv(spec, model, effort, resume, systemPromptFile, mcpConfigFile, isolated = false) {
 	const args = [
 		...spec.args,
 		"--model",
@@ -47,6 +48,7 @@ function claudeArgv(spec, model, effort, resume, systemPromptFile, mcpConfigFile
 	if (resume !== void 0) args.push("--resume", resume);
 	if (systemPromptFile !== void 0) args.push("--append-system-prompt-file", systemPromptFile);
 	if (mcpConfigFile !== void 0) args.push("--mcp-config", mcpConfigFile);
+	if (isolated) args.push("--disable-slash-commands", "--strict-mcp-config");
 	return [spec.command, ...args];
 }
 /**
@@ -57,8 +59,19 @@ function claudeArgv(spec, model, effort, resume, systemPromptFile, mcpConfigFile
 */
 async function writeTemporary(contents, suffix) {
 	const file = join(tmpdir(), `dsh-harness-${process.pid}-${randomUUID()}${suffix}`);
-	await writeFile(file, contents, "utf8");
+	await writeFile(file, contents, {
+		encoding: "utf8",
+		flag: "wx",
+		mode: 384
+	});
 	return file;
+}
+function bridgeEntry(server) {
+	return {
+		type: "http",
+		url: server.url,
+		...server.headers === void 0 ? {} : { headers: server.headers }
+	};
 }
 /**
 * The Claude Code MCP configuration of this conversation.
@@ -67,11 +80,52 @@ async function writeTemporary(contents, suffix) {
 */
 function mcpConfig(servers) {
 	if (servers === void 0 || servers.length === 0) return void 0;
-	return JSON.stringify({ mcpServers: Object.fromEntries(servers.map((server) => [server.name, {
-		type: "http",
-		url: server.url,
-		...server.headers === void 0 ? {} : { headers: server.headers }
-	}])) });
+	return JSON.stringify({ mcpServers: Object.fromEntries(servers.map((server) => [server.name, bridgeEntry(server)])) });
+}
+/**
+* Resolve the Claude config directory from the engine's settings file, then the process environment.
+* @param settingsFile - resolved Claude settings file, when configured.
+* @param env - child environment overrides.
+* @returns the directory holding Claude's `.claude.json`.
+*/
+function resolveClaudeConfigDir(settingsFile, env = process.env) {
+	if (settingsFile !== void 0) return dirname(settingsFile);
+	return env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+}
+/**
+* Read native Claude MCP definitions. Missing, malformed, or unreadable files yield no entries.
+* @param configDir - directory holding `.claude.json`.
+* @returns the raw `mcpServers` object entries.
+*/
+async function readClaudeMcpServers(configDir) {
+	try {
+		const servers = objectOf(objectOf(JSON.parse(await readFile(join(configDir, ".claude.json"), "utf8")))?.mcpServers);
+		if (servers === void 0) return {};
+		return Object.fromEntries(Object.entries(servers).flatMap(([name, value]) => {
+			const entry = objectOf(value);
+			return entry === void 0 ? [] : [[name, entry]];
+		}));
+	} catch {
+		return {};
+	}
+}
+/**
+* Build the private `--mcp-config` contents for an isolated conversation. Native definitions pass
+* through unchanged; the DSH bridge wins a name collision.
+* @param servers - DSH bridge endpoints offered by the Host.
+* @param capabilities - selected native MCP servers; an omitted flag keeps the entry.
+* @param configDir - Claude config directory containing `.claude.json`.
+* @returns the JSON file contents, or undefined when no server is selected.
+*/
+async function claudeIsolatedMcpConfig(servers, capabilities, configDir) {
+	const merged = /* @__PURE__ */ new Map();
+	for (const [name, entry] of Object.entries(await readClaudeMcpServers(configDir))) if (capabilities.nativeMcp?.[name] !== false) merged.set(name, entry);
+	for (const server of servers ?? []) merged.set(server.name, bridgeEntry(server));
+	if (merged.size === 0) return void 0;
+	return JSON.stringify({ mcpServers: Object.fromEntries(merged) });
+}
+function capabilitiesOf(request) {
+	return request.capabilities;
 }
 /**
 * Write the Session's rendered prompt to a private file for `--append-system-prompt-file`.
@@ -223,11 +277,15 @@ var ClaudeSubagents = class {
 */
 async function openClaudeConversation(spec, request) {
 	request.signal.throwIfAborted();
+	const capabilities = capabilitiesOf(request);
 	let brief;
 	let mcpFile;
 	try {
 		brief = await writeInstructions(request.instructions);
-		const config = mcpConfig(request.mcpServers);
+		const config = capabilities === void 0 ? mcpConfig(request.mcpServers) : await claudeIsolatedMcpConfig(request.mcpServers, capabilities, resolveClaudeConfigDir(spec.settingsFile, {
+			...process.env,
+			...request.env
+		}));
 		mcpFile = config === void 0 ? void 0 : await writeTemporary(config, ".json");
 	} catch (error) {
 		await removeFile(brief);
@@ -236,7 +294,7 @@ async function openClaudeConversation(spec, request) {
 	let child;
 	try {
 		child = spec.spawn({
-			argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief, mcpFile),
+			argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief, mcpFile, capabilities !== void 0),
 			cwd: request.cwd,
 			stdio: {
 				stdin: "pipe",
@@ -1274,6 +1332,7 @@ function apply(ctx, config) {
 		displayName: resolved.displayName,
 		command: resolved.command,
 		args: resolved.args,
+		...settingsFile === void 0 ? {} : { settingsFile },
 		startTimeoutMs: resolved.startTimeoutMs,
 		cancelGraceMs: resolved.cancelGraceMs,
 		disposeEofGraceMs: resolved.disposeEofGraceMs,

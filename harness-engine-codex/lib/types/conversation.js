@@ -42,6 +42,24 @@ function mcpOverrides(servers, env) {
     }
     return args;
 }
+/**
+ * Enforce a resolved capability policy through app-server config overrides.
+ * Legacy requests without capabilities return no arguments and keep Codex discovery unchanged.
+ */
+export function capabilityOverrides(request, nativeMcpServers = []) {
+    const capabilities = request.capabilities;
+    if (capabilities === undefined)
+        return [];
+    const injected = new Set((request.mcpServers ?? []).map(server => server.name));
+    const args = ['-c', 'skills.include_instructions=false'];
+    for (const name of nativeMcpServers) {
+        if (injected.has(name) || capabilities.nativeMcp[name] !== false)
+            continue;
+        const key = /^[\w-]+$/u.test(name) ? name : JSON.stringify(name);
+        args.push('-c', `mcp_servers.${key}.enabled=false`);
+    }
+    return args;
+}
 export function providerOverrides(env) {
     const value = env.DSH_CODEX_BASE_URL?.trim();
     if (!value || !env.OPENAI_API_KEY?.trim())
@@ -208,7 +226,10 @@ export async function openCodexConversation(spec, request) {
     try {
         const env = { ...request.env };
         child = spec.spawn({
-            argv: [spec.command, ...spec.args, ...providerOverrides(env), ...mcpOverrides(request.mcpServers, env)],
+            argv: [
+                spec.command, ...spec.args, ...providerOverrides(env),
+                ...capabilityOverrides(request, spec.nativeMcpServers), ...mcpOverrides(request.mcpServers, env),
+            ],
             cwd: request.cwd,
             stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
             graceMs: spec.disposeGraceMs,

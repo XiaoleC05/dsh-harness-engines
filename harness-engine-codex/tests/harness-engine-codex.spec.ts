@@ -43,10 +43,17 @@ function directory(prefix: string): string {
   return path
 }
 
-async function rig(options: { permission?: codex.PermissionConfig; resume?: 'fail'; configFile?: string } = {}): Promise<Rig> {
+async function rig(options: {
+  permission?: codex.PermissionConfig
+  resume?: 'fail'
+  configFile?: string
+  capabilityCatalog?: object
+} = {}): Promise<Rig> {
   const state = directory('dsh-codex-state-')
   const sessions = directory('dsh-codex-sessions-')
   const workspace = directory('dsh-codex-workspace-')
+  const capabilityFile = join(state, 'capabilities.json')
+  if (options.capabilityCatalog !== undefined) writeFileSync(capabilityFile, JSON.stringify(options.capabilityCatalog))
   const ctx = new Context()
   contexts.push(ctx)
   ctx.baseUrl = new URL('./', import.meta.url).href
@@ -61,7 +68,7 @@ async function rig(options: { permission?: codex.PermissionConfig; resume?: 'fai
     async* apply(child: Context) { yield await child.agentPresets.register({ id: 'harness-mock', plugins: [] }) },
   })
   await ctx.plugin(LocalSubprocessRuntime)
-  await ctx.plugin(HarnessService, {})
+  await ctx.plugin(HarnessService, { capabilities: { catalogFile: capabilityFile } })
   await ctx.plugin(codex, {
     engine: 'codex',
     displayName: 'Codex',
@@ -142,6 +149,85 @@ describe('harness Codex engine', () => {
     expect(argv).toContain('-c mcp_servers.dsh.url="http://127.0.0.1:')
     expect(argv).toContain('mcp_servers.dsh.bearer_token_env_var=')
     expect(argv).not.toContain('token=')
+  })
+
+  it('keeps legacy Codex skills and native MCP arguments when capabilities are absent', { timeout: TIMEOUT }, async () => {
+    const root = directory('dsh-codex-legacy-')
+    const configFile = join(root, 'config.toml')
+    writeFileSync(configFile, [
+      'model = "m1"',
+      '[mcp_servers.native_legacy]',
+      'url = "http://127.0.0.1:1/legacy"',
+    ].join('\n'))
+    const { create, starts } = await rig({ configFile })
+    const { agent } = await create('codex-legacy-policy')
+    await send(agent, 'hello')
+    const argv = starts().at(-1) ?? ''
+    expect(argv).toContain('mcp_servers.dsh.url="http://127.0.0.1:')
+    expect(argv).not.toContain('skills.include_instructions=false')
+    expect(argv).not.toContain('mcp_servers.native_legacy.enabled=false')
+  })
+
+  it('enforces resolved skills and native MCP capabilities through app-server arguments', { timeout: TIMEOUT }, async () => {
+    const root = directory('dsh-codex-policy-')
+    const configFile = join(root, 'config.toml')
+    writeFileSync(configFile, [
+      'model = "m1"',
+      '[model_providers.custom]',
+      'experimental_bearer_token = "native-secret-should-not-leak"',
+      '[mcp_servers.native_off]',
+      'url = "http://127.0.0.1:1/off"',
+      '[mcp_servers.native_on]',
+      'url = "http://127.0.0.1:1/on"',
+      '[mcp_servers.native_unlisted]',
+      'url = "http://127.0.0.1:1/unlisted"',
+      '[mcp_servers.dsh]',
+      'url = "http://127.0.0.1:1/native-dsh"',
+    ].join('\n'))
+    const capabilityCatalog = {
+      schemaVersion: 1,
+      engines: ['codex'],
+      skills: [{
+        id: 'unified-probe', name: 'unified-probe', description: 'Unified probe skill',
+        path: 'C:/skills/unified-probe/SKILL.md', origin: 'dsh', valid: true,
+        engines: { codex: { enabled: true, supported: true } },
+      }],
+      mcp: [
+        {
+          name: 'native_off', origin: 'codex', bindings: [{ engine: 'codex' }],
+          engines: { codex: { enabled: false, supported: true } },
+        },
+        {
+          name: 'native_on', origin: 'codex', bindings: [{ engine: 'codex' }],
+          engines: { codex: { enabled: true, supported: true } },
+        },
+        {
+          name: 'configured_unknown', origin: 'codex', bindings: [{ engine: 'codex' }],
+          engines: { codex: { enabled: false, supported: true } },
+        },
+        {
+          name: 'dsh', origin: 'dsh', bindings: [],
+          engines: { codex: { enabled: true, supported: true } },
+        },
+      ],
+    }
+    const { create, starts, state } = await rig({ configFile, capabilityCatalog })
+    const { agent } = await create('codex-policy')
+    await send(agent, 'hello')
+    const argv = starts().at(-1) ?? ''
+    expect(argv).toContain('-c skills.include_instructions=false')
+    expect(argv).toContain('mcp_servers.native_off.enabled=false')
+    expect(argv).not.toContain('mcp_servers.native_on.enabled=')
+    expect(argv).not.toContain('mcp_servers.native_unlisted.enabled=')
+    expect(argv).not.toContain('mcp_servers.configured_unknown.enabled=')
+    expect(argv).not.toContain('mcp_servers.dsh.enabled=false')
+    expect(argv).toContain('mcp_servers.dsh.url="http://127.0.0.1:')
+    expect(argv).not.toContain('native-secret-should-not-leak')
+    const thread = JSON.parse(readFileSync(join(state, 'thread.json'), 'utf8')) as {
+      params?: { developerInstructions?: string }
+    }
+    expect(thread.params?.developerInstructions).toContain('unified-probe')
+    expect(thread.params?.developerInstructions).toContain('C:/skills/unified-probe/SKILL.md')
   })
 
   it('configures a Responses provider without exposing keys in arguments', () => {

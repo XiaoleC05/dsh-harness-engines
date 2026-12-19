@@ -1,6 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.33`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.34`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## 0.3.0-alpha.34 — 2026-12-19
+
+- 接入 Skills 控制台能力目录：harness 按引擎过滤 DSH 回环 MCP 工具并注入策略化的统一技能段；Claude Code、Codex、Pi 适配器分别隔离原生技能与原生 MCP，并只在策略允许时透传原生 MCP / `--skill`。
+- DSH 原生及所有外部引擎的 DSH 桥接 MCP 可按引擎开关；Claude Code / Codex / Pi 的原生 MCP 与文件型技能可按引擎开关；ACP 七引擎的原生项显示为只读。
+- 新增核心与适配器测试；全套 367 passed / 5 skipped，六包构建通过。
 
 ## 0.3.0-alpha.33 — 2026-12-19
 

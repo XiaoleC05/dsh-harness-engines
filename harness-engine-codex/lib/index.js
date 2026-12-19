@@ -1141,6 +1141,22 @@ function mcpOverrides(servers, env) {
 	}
 	return args;
 }
+/**
+* Enforce a resolved capability policy through app-server config overrides.
+* Legacy requests without capabilities return no arguments and keep Codex discovery unchanged.
+*/
+function capabilityOverrides(request, nativeMcpServers = []) {
+	const capabilities = request.capabilities;
+	if (capabilities === void 0) return [];
+	const injected = new Set((request.mcpServers ?? []).map((server) => server.name));
+	const args = ["-c", "skills.include_instructions=false"];
+	for (const name of nativeMcpServers) {
+		if (injected.has(name) || capabilities.nativeMcp[name] !== false) continue;
+		const key = /^[\w-]+$/u.test(name) ? name : JSON.stringify(name);
+		args.push("-c", `mcp_servers.${key}.enabled=false`);
+	}
+	return args;
+}
 function providerOverrides(env) {
 	const value = env.DSH_CODEX_BASE_URL?.trim();
 	if (!value || !env.OPENAI_API_KEY?.trim()) return [];
@@ -1302,6 +1318,7 @@ async function openCodexConversation(spec, request) {
 				spec.command,
 				...spec.args,
 				...providerOverrides(env),
+				...capabilityOverrides(request, spec.nativeMcpServers),
 				...mcpOverrides(request.mcpServers, env)
 			],
 			cwd: request.cwd,
@@ -1857,6 +1874,15 @@ var CodexSession = class {
 const name = "harness-engine-codex";
 const inject = ["harness", "subprocess"];
 const APP_SERVER_ARGS = ["app-server", "--stdio"];
+/** Read only the native MCP server names from Codex settings. Never retain values or credentials. */
+function nativeMcpServers(file) {
+	try {
+		const servers = parse(readFileSync(file, "utf8").replace(/^\uFEFF/u, "")).mcp_servers;
+		return typeof servers === "object" && servers !== null && !Array.isArray(servers) ? Object.keys(servers) : [];
+	} catch {
+		return [];
+	}
+}
 const permissionMode = z.union([
 	"allow",
 	"ask",
@@ -2008,6 +2034,9 @@ function apply(ctx, config) {
 		cancelGraceMs: resolved.cancelGraceMs,
 		disposeEofGraceMs: resolved.disposeEofGraceMs,
 		disposeGraceMs: resolved.disposeGraceMs,
+		get nativeMcpServers() {
+			return configFile === void 0 ? [] : nativeMcpServers(configFile);
+		},
 		spawn: (request) => ctx.subprocess.spawn(configFile && request.env?.CODEX_HOME === void 0 ? {
 			...request,
 			env: {

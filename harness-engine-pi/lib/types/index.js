@@ -62,7 +62,9 @@ export const Config = z.object({
 export function apply(ctx, config) {
     const settings = config;
     const launch = piLaunch(settings.command, settings.args);
-    const agentDir = resolve(settings.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent'));
+    const originalAgentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
+    const nativeAgentDir = resolve(originalAgentDir);
+    const agentDir = resolve(settings.agentDir ?? originalAgentDir);
     let catalog = readPiCatalog(agentDir, settings.routes);
     const providers = Object.fromEntries(Object.entries(catalog.routes).map(([id, row]) => [id, row.provider]));
     const routes = Object.fromEntries(Object.entries(providers).map(([id, provider]) => {
@@ -75,7 +77,7 @@ export function apply(ctx, config) {
             }];
     }));
     const spec = {
-        displayName: settings.displayName, ...launch, tools: settings.tools,
+        displayName: settings.displayName, ...launch, tools: settings.tools, agentDir, nativeAgentDir,
         startTimeoutMs: settings.startTimeoutMs, cancelGraceMs: settings.cancelGraceMs,
         disposeEofGraceMs: settings.disposeEofGraceMs, disposeGraceMs: settings.disposeGraceMs,
         spawn: request => ctx.subprocess.spawn(request),

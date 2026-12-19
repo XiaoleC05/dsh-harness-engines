@@ -38,7 +38,12 @@ kind: "package-reference"
 |---|---|---|
 | `nativeDefault` | 无 | 引擎按钮切回 DeepSeek Harness 时的默认模型；在未配置显式 `auxiliaryRoute` 的引擎上，它是已保存原生偏好之后的首个辅助候选。省略时，菜单与辅助调用选择目录中不属于任何引擎的原生模型 |
 | `mcp` | `{ enabled: true }` | 提供给引擎会话的工具端点。`tools` 替换默认名单；`enabled: false` 时不提供端点 |
+| `capabilities` | `{ catalogFile: <DSH_HOME>/storages/dsh-skills-console/catalog.json }` | Skills 控制台能力快照。存在时按引擎过滤技能与 DSH 桥接 MCP 工具，向引擎适配器传入解析后的 `capabilities`，并用统一技能段替换未过滤的 DSH 技能目录。文件缺失或无效时保持旧行为 |
 | `sessionDefaults` | 无 | 新会话默认值：`selection`（provider、model、可选 reasoningEffort）与 `collaboration`。由控制台保存，仅新建的空白根会话应用一次；已有的、复用的、恢复的与已绑定会话均不修改 |
+
+### 技能与 MCP 策略
+
+Skills 控制台写出不含密钥的 `catalog.json` 快照。文件存在时，桥接层按引擎隐藏并拒绝关闭的 DSH MCP 工具（`mcp__<server>__*`），没有任何 DSH 技能启用时隐藏 `skill`；外部引擎的 instructions 得到按策略过滤的统一技能段，不再收到宿主未过滤的技能目录。适配器读取 `request.capabilities`：Claude Code 用 `--disable-slash-commands --strict-mcp-config` 隔离原生技能和 MCP，只透传启用的原生 server；Codex 设置 `-c skills.include_instructions=false` 并禁用被关闭的原生 MCP；Pi 追加显式 `--skill <path>` 和选中的 MCP 注册。ACP 原生发现保持原样，控制台把这些项标为只读。目录文件缺失时回退旧行为。
 
 ### 选择 Harness 与模型
 

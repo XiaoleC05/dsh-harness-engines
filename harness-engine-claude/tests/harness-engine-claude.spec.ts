@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
@@ -13,10 +14,16 @@ import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import HarnessService from '../../harness/src/index.ts'
 import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
+import type { HarnessEngineOpenRequest } from 'dsh-harness'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import * as claude from '../src/index.ts'
+import {
+  claudeArgv, claudeIsolatedMcpConfig, openClaudeConversation, resolveClaudeConfigDir,
+  type ClaudeCapabilities, type ClaudeConversationSpec,
+} from '../src/conversation.ts'
 
 const mockClaude = fileURLToPath(new URL('./mock-claude.ts', import.meta.url))
 const TIMEOUT = 60_000
@@ -40,6 +47,53 @@ function directory(prefix: string): string {
   const path = mkdtempSync(join(tmpdir(), prefix))
   directories.push(path)
   return path
+}
+
+function claudeCapabilities(nativeMcp: Record<string, boolean> = {}): ClaudeCapabilities {
+  return { engine: 'claude-code', skills: [], nativeMcp, dshMcp: {} }
+}
+
+function conversationSpec(spawn: ClaudeConversationSpec['spawn'], options: Partial<ClaudeConversationSpec> = {}): ClaudeConversationSpec {
+  return {
+    displayName: 'Claude Code', command: 'claude', args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json'],
+    startTimeoutMs: 2_000, cancelGraceMs: 10, disposeEofGraceMs: 100, disposeGraceMs: 100, spawn, warn: vi.fn(), ...options,
+  }
+}
+
+function openRequest(options: Partial<HarnessEngineOpenRequest> & { capabilities?: ClaudeCapabilities } = {}): HarnessEngineOpenRequest {
+  return {
+    agent: {} as HarnessEngineOpenRequest['agent'], provider: 'mock', model: 'm1', cwd: process.cwd(), env: {},
+    signal: new AbortController().signal, ...options,
+  } as HarnessEngineOpenRequest
+}
+
+function fakeSpawn(): { spawn: ClaudeConversationSpec['spawn']; invocations: SubprocessSpawnSpec[] } {
+  const invocations: SubprocessSpawnSpec[] = []
+  const spawn: ClaudeConversationSpec['spawn'] = request => {
+    invocations.push({ ...request, argv: [...request.argv] })
+    const stdin = new PassThrough()
+    const stdout = new PassThrough()
+    const exit = Promise.withResolvers<SubprocessOutcome>()
+    const finish = (): void => exit.resolve({ exitCode: 0, signal: null })
+    stdin.on('finish', finish)
+    stdin.on('data', (chunk: Buffer | string) => {
+      for (const line of chunk.toString().split('\n')) {
+        if (!line.trim()) continue
+        const message = JSON.parse(line) as { type?: string; request_id?: string }
+        if (message.type === 'control_request' && typeof message.request_id === 'string') {
+          stdout.write(`${JSON.stringify({
+            type: 'control_response',
+            response: { subtype: 'success', request_id: message.request_id, response: {} },
+          })}\n`)
+        }
+      }
+    })
+    return {
+      stdin, stdout, stderr: undefined, control: undefined, collected: {}, terminate: finish,
+      done: exit.promise, waitForExit: async () => { finish(); return true },
+    } as unknown as SubprocessHandle
+  }
+  return { spawn, invocations }
 }
 
 async function rig(options: { permission?: claude.PermissionConfig; exit?: boolean; settingsFile?: string; initAfterUser?: boolean; startTimeoutMs?: number; thinking?: boolean } = {}): Promise<Rig> {
@@ -373,5 +427,142 @@ describe('harness Claude Code engine', () => {
     const { agent } = await create('claude-exit')
     await send(agent, 'hello')
     expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'error', error: { code: 'HARNESS_ENGINE_START_FAILED' } } })
+  })
+
+  it('adds isolation switches only to capability-aware argv without changing legacy ordering', () => {
+    const spec = conversationSpec(fakeSpawn().spawn)
+    const legacy = claudeArgv(spec, 'm1', 'high', 'session-1', 'brief.md', 'mcp.json')
+    expect(legacy).toEqual([
+      'claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+      '--model', 'm1', '--effort', 'high', '--resume', 'session-1',
+      '--append-system-prompt-file', 'brief.md', '--mcp-config', 'mcp.json',
+    ])
+    expect(claudeArgv(spec, 'm1', 'high', 'session-1', 'brief.md', 'mcp.json', true))
+      .toEqual([...legacy, '--disable-slash-commands', '--strict-mcp-config'])
+    expect(resolveClaudeConfigDir(undefined, {})).toBe(join(homedir(), '.claude'))
+  })
+
+  it('merges raw native MCP entries, filters false selections, and lets the DSH bridge win name collisions', async () => {
+    const root = directory('dsh-claude-config-')
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({
+      mcpServers: {
+        nativeStdio: { type: 'stdio', command: 'node', args: ['srv.js'], env: { NATIVE: '1' } },
+        nativeHttp: { type: 'http', url: 'http://127.0.0.1:4301/mcp', headers: { 'X-Native': 'yes' }, custom: 'keep-me' },
+        nativeSse: { type: 'sse', url: 'http://127.0.0.1:4302/sse', headers: { 'X-SSE': 'yes' } },
+        off: { type: 'http', url: 'http://127.0.0.1:4303/mcp' },
+        dsh: { type: 'http', url: 'http://127.0.0.1:9999/native-loses' },
+      },
+    }))
+    const capabilities = claudeCapabilities({ off: false, dsh: false })
+    const text = await claudeIsolatedMcpConfig([
+      { name: 'dsh', url: 'http://127.0.0.1:1234/mcp', headers: { authorization: 'Bearer dummy-bridge' } },
+      { name: 'extra', url: 'http://127.0.0.1:1235/mcp' },
+    ], capabilities, root)
+    const config = JSON.parse(text!) as { mcpServers: Record<string, unknown> }
+    expect(Object.keys(config.mcpServers)).toEqual(['nativeStdio', 'nativeHttp', 'nativeSse', 'dsh', 'extra'])
+    expect(config.mcpServers.nativeStdio).toEqual({ type: 'stdio', command: 'node', args: ['srv.js'], env: { NATIVE: '1' } })
+    expect(config.mcpServers.nativeHttp).toEqual({
+      type: 'http', url: 'http://127.0.0.1:4301/mcp', headers: { 'X-Native': 'yes' }, custom: 'keep-me',
+    })
+    expect(config.mcpServers.nativeSse).toEqual({ type: 'sse', url: 'http://127.0.0.1:4302/sse', headers: { 'X-SSE': 'yes' } })
+    expect(config.mcpServers.dsh).toEqual({
+      type: 'http', url: 'http://127.0.0.1:1234/mcp', headers: { authorization: 'Bearer dummy-bridge' },
+    })
+    expect(config.mcpServers.off).toBeUndefined()
+    expect(await claudeIsolatedMcpConfig(undefined, claudeCapabilities({
+      nativeStdio: false, nativeHttp: false, nativeSse: false, off: false, dsh: false,
+    }), root)).toBeUndefined()
+  })
+
+  it('runs capability-aware Claude with isolation switches and a private merged config removed on close', async () => {
+    const root = directory('dsh-claude-isolated-')
+    const settingsFile = join(root, 'settings.json')
+    writeFileSync(settingsFile, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' } }))
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({
+      mcpServers: {
+        nativeStdio: { type: 'stdio', command: 'node', args: ['fake.js'], env: { PROBE: 'dummy-native-secret' } },
+        nativeSse: { type: 'sse', url: 'http://127.0.0.1:4302/sse', headers: { 'X-Probe': 'dummy-sse-secret' } },
+        off: { type: 'http', url: 'http://127.0.0.1:4303/mcp' },
+        dsh: { type: 'http', url: 'http://127.0.0.1:9999/native-loses' },
+      },
+    }))
+    const { spawn, invocations } = fakeSpawn()
+    const warn = vi.fn()
+    const spec = conversationSpec(spawn, { settingsFile, warn })
+    const conversation = await openClaudeConversation(spec, openRequest({
+      mcpServers: [{ name: 'dsh', url: 'http://127.0.0.1:1234/mcp', headers: { authorization: 'Bearer dummy-bridge' } }],
+      capabilities: claudeCapabilities({ off: false }),
+    }))
+    expect(invocations).toHaveLength(1)
+    const argv = invocations[0]!.argv
+    expect(argv).toContain('--disable-slash-commands')
+    expect(argv).toContain('--strict-mcp-config')
+    expect(argv).not.toContain('--setting-sources')
+    const file = argv[argv.indexOf('--mcp-config') + 1]!
+    expect(existsSync(file)).toBe(true)
+    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600)
+    const config = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers: Record<string, unknown> }
+    expect(Object.keys(config.mcpServers)).toEqual(['nativeStdio', 'nativeSse', 'dsh'])
+    expect(config.mcpServers.nativeStdio).toMatchObject({ type: 'stdio', command: 'node' })
+    expect(config.mcpServers.dsh).toMatchObject({ type: 'http', url: 'http://127.0.0.1:1234/mcp' })
+    expect(warn).not.toHaveBeenCalled()
+    await conversation.close()
+    await vi.waitFor(() => expect(existsSync(file)).toBe(false), { timeout: 5_000 })
+  })
+
+  it('keeps legacy Claude argv/config and ignores native .claude.json without capabilities', async () => {
+    const root = directory('dsh-claude-legacy-')
+    const settingsFile = join(root, 'settings.json')
+    writeFileSync(settingsFile, '{}')
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({
+      mcpServers: { nativeStdio: { type: 'stdio', command: 'node', args: ['native.js'] } },
+    }))
+    const { spawn, invocations } = fakeSpawn()
+    const conversation = await openClaudeConversation(conversationSpec(spawn, { settingsFile }), openRequest({
+      mcpServers: [{ name: 'dsh', url: 'http://127.0.0.1:1234/mcp', headers: {} }],
+    }))
+    const argv = invocations[0]!.argv
+    expect(argv).not.toContain('--disable-slash-commands')
+    expect(argv).not.toContain('--strict-mcp-config')
+    const file = argv[argv.indexOf('--mcp-config') + 1]!
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+      mcpServers: { dsh: { type: 'http', url: 'http://127.0.0.1:1234/mcp', headers: {} } },
+    })
+    await conversation.close()
+    await vi.waitFor(() => expect(existsSync(file)).toBe(false), { timeout: 5_000 })
+  })
+
+  it('falls back to CLAUDE_CONFIG_DIR for isolated native MCP when no settings file is configured', async () => {
+    const root = directory('dsh-claude-env-dir-')
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({
+      mcpServers: { envNative: { type: 'stdio', command: 'node', args: ['env.js'] } },
+    }))
+    const { spawn, invocations } = fakeSpawn()
+    const conversation = await openClaudeConversation(conversationSpec(spawn), openRequest({
+      env: { CLAUDE_CONFIG_DIR: root }, capabilities: claudeCapabilities(),
+    }))
+    const argv = invocations[0]!.argv
+    const file = argv[argv.indexOf('--mcp-config') + 1]!
+    const config = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers: Record<string, unknown> }
+    expect(Object.keys(config.mcpServers)).toEqual(['envNative'])
+    await conversation.close()
+  })
+
+  it('still isolates slash commands and default MCP when capabilities select no server', async () => {
+    const root = directory('dsh-claude-no-mcp-')
+    const settingsFile = join(root, 'settings.json')
+    writeFileSync(settingsFile, '{}')
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({
+      mcpServers: { off: { type: 'http', url: 'http://127.0.0.1:4303/mcp' } },
+    }))
+    const { spawn, invocations } = fakeSpawn()
+    const conversation = await openClaudeConversation(conversationSpec(spawn, { settingsFile }), openRequest({
+      capabilities: claudeCapabilities({ off: false }),
+    }))
+    const argv = invocations[0]!.argv
+    expect(argv).toContain('--disable-slash-commands')
+    expect(argv).toContain('--strict-mcp-config')
+    expect(argv).not.toContain('--mcp-config')
+    await conversation.close()
   })
 })

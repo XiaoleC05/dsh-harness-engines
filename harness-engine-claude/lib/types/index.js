@@ -145,6 +145,7 @@ export function apply(ctx, config) {
         displayName: resolved.displayName,
         command: resolved.command,
         args: resolved.args,
+        ...settingsFile === undefined ? {} : { settingsFile },
         startTimeoutMs: resolved.startTimeoutMs,
         cancelGraceMs: resolved.cancelGraceMs,
         disposeEofGraceMs: resolved.disposeEofGraceMs,

@@ -4,15 +4,30 @@
  * process is released.
  * @module dsh-harness-engine-codex
  */
-import { watch } from 'node:fs';
+import { readFileSync, watch } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import z from '@deepseek-ai/schemastery';
+import { parse } from 'smol-toml';
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout';
 import { invalidateCodexConfig, readCodexCatalog, readCodexModels } from "./config-model.js";
 import { openCodexConversation } from "./conversation.js";
 export const name = 'harness-engine-codex';
 export const inject = ['harness', 'subprocess'];
 const APP_SERVER_ARGS = ['app-server', '--stdio'];
+/** Read only the native MCP server names from Codex settings. Never retain values or credentials. */
+function nativeMcpServers(file) {
+    try {
+        const settings = parse(readFileSync(file, 'utf8').replace(/^\uFEFF/u, ''));
+        const servers = settings.mcp_servers;
+        return typeof servers === 'object' && servers !== null && !Array.isArray(servers)
+            ? Object.keys(servers)
+            : [];
+    }
+    catch {
+        // Model discovery reports unreadable settings; capability enforcement then leaves MCP untouched.
+        return [];
+    }
+}
 const permissionMode = z.union(['allow', 'ask', 'reject']);
 const Model = z.object({
     id: z.string().min(1).required().description('Model id passed to the Codex thread.'),
@@ -160,6 +175,7 @@ export function apply(ctx, config) {
         cancelGraceMs: resolved.cancelGraceMs,
         disposeEofGraceMs: resolved.disposeEofGraceMs,
         disposeGraceMs: resolved.disposeGraceMs,
+        get nativeMcpServers() { return configFile === undefined ? [] : nativeMcpServers(configFile); },
         spawn: request => ctx.subprocess.spawn(configFile && request.env?.CODEX_HOME === undefined
             ? { ...request, env: { ...request.env, CODEX_HOME: dirname(configFile) } }
             : request),

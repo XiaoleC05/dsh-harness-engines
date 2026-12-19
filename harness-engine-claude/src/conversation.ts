@@ -6,14 +6,15 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { Readable, Writable } from 'node:stream'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
+  HarnessEngineCapabilities,
   HarnessEngineConversation,
   HarnessEngineMcpServer,
   HarnessEngineOpenRequest,
@@ -44,6 +45,8 @@ export interface ClaudeConversationSpec {
   readonly command: string
   /** Arguments before `--model`, `--effort`, and `--resume`. */
   readonly args: readonly string[]
+  /** Resolved Claude Code settings file; its directory holds `.claude.json`. */
+  readonly settingsFile?: string
   /** Bound for startup, in milliseconds. */
   readonly startTimeoutMs: number
   /** Wait for a cancelled turn to finish before the process is released, in milliseconds. */
@@ -57,6 +60,9 @@ export interface ClaudeConversationSpec {
   /** Host diagnostic sink. */
   readonly warn: (message: string, error: unknown) => void
 }
+
+/** Capability selection supplied by a harness core that supports engine isolation. */
+export type ClaudeCapabilities = HarnessEngineCapabilities
 
 interface ClaudeStepMeter {
   startedAt?: number
@@ -90,6 +96,7 @@ interface ActiveTurn {
  * @param resume - recorded Claude session id, when reopening.
  * @param systemPromptFile - file holding the Session's rendered prompt, appended to Claude's own.
  * @param mcpConfigFile - file holding the MCP servers of this conversation, when the Host offers any.
+ * @param isolated - disable native slash commands/skills and non-CLI MCP sources for capability-aware sessions.
  * @returns the executable followed by its arguments.
  */
 export function claudeArgv(
@@ -99,6 +106,7 @@ export function claudeArgv(
   resume: string | undefined,
   systemPromptFile?: string,
   mcpConfigFile?: string,
+  isolated = false,
 ): string[] {
   const args = [...spec.args, '--model', model]
   if (effort !== undefined) args.push('--effort', effort)
@@ -107,6 +115,7 @@ export function claudeArgv(
   if (systemPromptFile !== undefined) args.push('--append-system-prompt-file', systemPromptFile)
   // The profile's own MCP servers stay, because the config is not declared strict.
   if (mcpConfigFile !== undefined) args.push('--mcp-config', mcpConfigFile)
+  if (isolated) args.push('--disable-slash-commands', '--strict-mcp-config')
   return [spec.command, ...args]
 }
 
@@ -118,8 +127,16 @@ export function claudeArgv(
  */
 async function writeTemporary(contents: string, suffix: string): Promise<string> {
   const file = join(tmpdir(), `dsh-harness-${process.pid}-${randomUUID()}${suffix}`)
-  await writeFile(file, contents, 'utf8')
+  await writeFile(file, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
   return file
+}
+
+function bridgeEntry(server: HarnessEngineMcpServer): Record<string, unknown> {
+  return {
+    type: 'http',
+    url: server.url,
+    ...server.headers === undefined ? {} : { headers: server.headers },
+  }
 }
 
 /**
@@ -130,12 +147,67 @@ async function writeTemporary(contents: string, suffix: string): Promise<string>
 function mcpConfig(servers: readonly HarnessEngineMcpServer[] | undefined): string | undefined {
   if (servers === undefined || servers.length === 0) return undefined
   return JSON.stringify({
-    mcpServers: Object.fromEntries(servers.map(server => [server.name, {
-      type: 'http',
-      url: server.url,
-      ...server.headers === undefined ? {} : { headers: server.headers },
-    }])),
+    mcpServers: Object.fromEntries(servers.map(server => [server.name, bridgeEntry(server)])),
   })
+}
+
+/**
+ * Resolve the Claude config directory from the engine's settings file, then the process environment.
+ * @param settingsFile - resolved Claude settings file, when configured.
+ * @param env - child environment overrides.
+ * @returns the directory holding Claude's `.claude.json`.
+ */
+export function resolveClaudeConfigDir(
+  settingsFile: string | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  if (settingsFile !== undefined) return dirname(settingsFile)
+  return env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude')
+}
+
+/**
+ * Read native Claude MCP definitions. Missing, malformed, or unreadable files yield no entries.
+ * @param configDir - directory holding `.claude.json`.
+ * @returns the raw `mcpServers` object entries.
+ */
+export async function readClaudeMcpServers(configDir: string): Promise<Record<string, unknown>> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(configDir, '.claude.json'), 'utf8'))
+    const servers = objectOf(objectOf(parsed)?.mcpServers)
+    if (servers === undefined) return {}
+    return Object.fromEntries(Object.entries(servers).flatMap(([name, value]) => {
+      const entry = objectOf(value)
+      return entry === undefined ? [] : [[name, entry] as const]
+    }))
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Build the private `--mcp-config` contents for an isolated conversation. Native definitions pass
+ * through unchanged; the DSH bridge wins a name collision.
+ * @param servers - DSH bridge endpoints offered by the Host.
+ * @param capabilities - selected native MCP servers; an omitted flag keeps the entry.
+ * @param configDir - Claude config directory containing `.claude.json`.
+ * @returns the JSON file contents, or undefined when no server is selected.
+ */
+export async function claudeIsolatedMcpConfig(
+  servers: readonly HarnessEngineMcpServer[] | undefined,
+  capabilities: ClaudeCapabilities,
+  configDir: string,
+): Promise<string | undefined> {
+  const merged = new Map<string, unknown>()
+  for (const [name, entry] of Object.entries(await readClaudeMcpServers(configDir))) {
+    if (capabilities.nativeMcp?.[name] !== false) merged.set(name, entry)
+  }
+  for (const server of servers ?? []) merged.set(server.name, bridgeEntry(server))
+  if (merged.size === 0) return undefined
+  return JSON.stringify({ mcpServers: Object.fromEntries(merged) })
+}
+
+function capabilitiesOf(request: HarnessEngineOpenRequest): ClaudeCapabilities | undefined {
+  return request.capabilities
 }
 
 /**
@@ -314,11 +386,18 @@ export async function openClaudeConversation(
   request: HarnessEngineOpenRequest,
 ): Promise<HarnessEngineConversation> {
   request.signal.throwIfAborted()
+  const capabilities = capabilitiesOf(request)
   let brief: string | undefined
   let mcpFile: string | undefined
   try {
     brief = await writeInstructions(request.instructions)
-    const config = mcpConfig(request.mcpServers)
+    const config = capabilities === undefined
+      ? mcpConfig(request.mcpServers)
+      : await claudeIsolatedMcpConfig(
+          request.mcpServers,
+          capabilities,
+          resolveClaudeConfigDir(spec.settingsFile, { ...process.env, ...request.env }),
+        )
     mcpFile = config === undefined ? undefined : await writeTemporary(config, '.json')
   } catch (error: unknown) {
     await removeFile(brief)
@@ -327,7 +406,7 @@ export async function openClaudeConversation(
   let child: SubprocessHandle
   try {
     child = spec.spawn({
-      argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief, mcpFile),
+      argv: claudeArgv(spec, request.model, request.reasoningEffort, request.resume?.externalSessionId, brief, mcpFile, capabilities !== undefined),
       cwd: request.cwd,
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' },
       graceMs: spec.disposeGraceMs,

@@ -2,6 +2,14 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## 0.3.0-alpha.34 — 2026-12-19
+
+- 接入 Skills 控制台的按引擎能力策略：`dsh-harness` 读取 `<DSH_HOME>/storages/dsh-skills-console/catalog.json`（可由 `capabilities.catalogFile` 覆盖），按当前引擎解析技能、DSH 桥接 MCP 与原生 MCP 开关；目录缺失或损坏时保持旧行为。
+- DSH 回环 MCP 桥新增按 Agent 的可见性过滤：列出和调用时都隐藏/拒绝被关闭的 `mcp__<server>__*` 工具；没有任何 DSH 技能启用时隐藏 `skill` 工具。`newInput` 不再转发未过滤的 DSH 技能目录，`instructionsOf` 追加当前引擎启用的统一技能段（名称、描述、绝对 `SKILL.md` 路径或虚拟技能提示）。
+- Claude Code 适配器在策略生效时使用 `--disable-slash-commands` 与 `--strict-mcp-config`，仅临时透传启用的原生 MCP 与 DSH 桥；Codex 使用 `-c skills.include_instructions=false` 并按配置逐项 `-c mcp_servers.<name>.enabled=false`；Pi 在 `--no-skills` 下按策略逐项 `--skill <path>` 并由临时扩展注册选中的 MCP。
+- 七个 ACP 引擎共享 DSH 桥接过滤和统一技能段；原生 ACP 技能/MCP 仍由各 CLI 发现，Skills 控制台将其标为只读，不宣称可按项关闭。
+- 新增 `capability-policy.spec.ts` 与 Claude/Codex/Pi 适配器回归测试；全套 367 passed / 5 skipped，`npm run build` 通过。尚未在真实付费会话中逐引擎调用验证。
+
 ## 0.3.0-alpha.33 — 2026-12-19
 
 - 修复新空白会话中「模型显示 DeepSeek-V4.1-Flash Max，但引擎行显示 Claude Code 已选择」的错配。根因是本插件独立缓存的 `catalog.default` 只在 roster/models 事件刷新，没有跟随宿主全局默认模型的 `settings/document-updated` 更新；宿主原生模型按钮读取 `ModelDirectory` 的新默认，而本插件引擎行、引擎面板与会话顶栏仍用旧默认回退。
