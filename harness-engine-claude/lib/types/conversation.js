@@ -171,6 +171,480 @@ function textOf(value) {
 function tokenCount(value) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
+const PRIVATE_AGENT_TOOLS = new Set(['Agent', 'Task']);
+const AGENT_INPUT_KEYS = ['name', 'subagent_type', 'agent_type', 'model', 'run_in_background', 'resume', 'max_turns', 'mode', 'isolation', 'team_name', 'cwd', 'effort'];
+const RAW_OUTPUT_CLIP = 2_000;
+const RAW_OUTPUT_TOTAL = 4_000;
+const RAW_OUTPUT_ITEMS = 40;
+const RAW_OUTPUT_DEPTH = 5;
+const DIFF_CLIP = 12_000;
+const DIFF_LIMIT = 20;
+const ERROR_CLIP = 500;
+const DESCRIPTION_CLIP = 500;
+function clipped(text, max) {
+    return text.length <= max ? text : `${text.slice(0, max)}…[已截断 ${text.length - max} 字符]`;
+}
+function firstLine(text, max) {
+    if (text === undefined)
+        return undefined;
+    const line = text.split(/\r?\n/u).map(part => part.trim()).find(Boolean);
+    return line === undefined ? undefined : clipped(line, max);
+}
+function numericField(source, keys) {
+    if (source === undefined)
+        return undefined;
+    for (const key of keys) {
+        const value = source[key];
+        if (typeof value === 'number' && Number.isFinite(value))
+            return value;
+    }
+    return undefined;
+}
+function countField(source, keys) {
+    const value = numericField(source, keys);
+    return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+function exitCodeOf(raw) {
+    if (raw === undefined)
+        return undefined;
+    return numericField(raw, ['exitCode', 'exit_code', 'returnCode', 'return_code'])
+        ?? numericField(objectOf(raw.result), ['exitCode', 'exit_code', 'returnCode', 'return_code']);
+}
+/** Copy engine payload into bounded, JSON-safe data for rawOutput snapshots. */
+function compactRaw(value, depth = 0, budget = { chars: 0 }) {
+    if (value === null || typeof value === 'boolean')
+        return value;
+    if (typeof value === 'number')
+        return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'string') {
+        const remaining = Math.max(0, RAW_OUTPUT_TOTAL - budget.chars);
+        const text = clipped(value, Math.min(RAW_OUTPUT_CLIP, remaining));
+        budget.chars += text.length;
+        return text;
+    }
+    if (typeof value !== 'object' || budget.chars >= RAW_OUTPUT_TOTAL)
+        return undefined;
+    if (depth >= RAW_OUTPUT_DEPTH)
+        return '[嵌套过深]';
+    try {
+        if (Array.isArray(value)) {
+            const out = [];
+            for (const item of value.slice(0, RAW_OUTPUT_ITEMS)) {
+                if (budget.chars >= RAW_OUTPUT_TOTAL)
+                    break;
+                const clean = compactRaw(item, depth + 1, budget);
+                if (clean !== undefined)
+                    out.push(clean);
+            }
+            if (value.length > RAW_OUTPUT_ITEMS)
+                out.push(`…[其余 ${value.length - RAW_OUTPUT_ITEMS} 项已省略]`);
+            return out;
+        }
+        const source = value;
+        const out = {};
+        for (const key of Object.keys(source).slice(0, RAW_OUTPUT_ITEMS)) {
+            if (PRIVATE_RAW_KEYS.has(key))
+                continue;
+            if (budget.chars >= RAW_OUTPUT_TOTAL) {
+                out['…'] = '[内容已截断]';
+                break;
+            }
+            let item;
+            try {
+                item = source[key];
+            }
+            catch {
+                continue;
+            }
+            if (item === undefined || typeof item === 'function' || typeof item === 'symbol')
+                continue;
+            const clean = compactRaw(item, depth + 1, budget);
+            if (clean !== undefined)
+                out[clipped(key, 100)] = clean;
+        }
+        return out;
+    }
+    catch {
+        return '[无法序列化]';
+    }
+}
+function pickRaw(source, keys) {
+    const out = {};
+    const budget = { chars: 0 };
+    for (const key of keys) {
+        if (!Object.hasOwn(source, key))
+            continue;
+        let value;
+        try {
+            value = source[key];
+        }
+        catch {
+            continue;
+        }
+        if (value === undefined || typeof value === 'function' || typeof value === 'symbol')
+            continue;
+        const clean = compactRaw(value, 0, budget);
+        if (clean !== undefined)
+            out[clipped(key, 100)] = clean;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+// Never copy private task text, file bodies already carried by diffs, or inline image/base64 payloads.
+const PRIVATE_RAW_KEYS = new Set(['prompt', 'description', 'summary', 'result', 'originalFile', 'outputFile', 'data']);
+/** Keep only safe routing metadata of a subagent tool input; task prompts and descriptions never leave. */
+function safeAgentInput(value) {
+    const source = objectOf(value) ?? {};
+    const out = {};
+    for (const key of AGENT_INPUT_KEYS) {
+        const item = source[key];
+        if (typeof item === 'string') {
+            const safe = key === 'name' ? agentName(item) : clipped(item, 500);
+            if (safe !== undefined)
+                out[key] = safe;
+        }
+        else if (typeof item === 'boolean' || typeof item === 'number')
+            out[key] = item;
+    }
+    return out;
+}
+/** Bounded, non-private metadata of a subagent tool result. */
+function agentRawOutput(raw) {
+    const out = {};
+    for (const key of ['status', 'agentId', 'isAsync', 'totalDurationMs', 'totalTokens', 'totalToolUseCount']) {
+        const value = raw[key];
+        if (typeof value === 'string')
+            out[key] = clipped(value, 200);
+        else if (typeof value === 'number' && Number.isFinite(value))
+            out[key] = value;
+        else if (typeof value === 'boolean')
+            out[key] = value;
+    }
+    const usage = objectOf(raw.usage);
+    if (usage !== undefined) {
+        const picked = pickRaw(usage, ['total_tokens', 'totalTokens', 'duration_ms', 'durationMs', 'tool_uses', 'toolUses']);
+        if (picked !== undefined)
+            out.usage = picked;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+/** Readable result text from a string or an array of text/image/resource blocks; image bytes are never copied. */
+function toolResultText(content) {
+    const parts = [];
+    const imageMediaTypes = [];
+    const pushBlock = (block) => {
+        if (typeof block === 'string') {
+            if (block)
+                parts.push(block);
+            return;
+        }
+        const item = objectOf(block);
+        if (item === undefined)
+            return;
+        if (item.type === 'text' && typeof item.text === 'string') {
+            if (item.text)
+                parts.push(item.text);
+            return;
+        }
+        if (item.type === 'image') {
+            const source = objectOf(item.source);
+            const media = textOf(source?.media_type) ?? textOf(source?.mediaType) ?? 'image';
+            imageMediaTypes.push(media);
+            parts.push(`[图片: ${media}]`);
+            return;
+        }
+        if (item.type === 'resource' || item.type === 'resource_link') {
+            const resource = objectOf(item.resource);
+            const uri = textOf(resource?.uri) ?? textOf(item.uri);
+            if (uri !== undefined)
+                parts.push(`[资源: ${uri}]`);
+            return;
+        }
+        if (typeof item.type === 'string')
+            parts.push(`[${clipped(item.type, 40)}]`);
+    };
+    if (typeof content === 'string') {
+        if (content)
+            parts.push(content);
+    }
+    else if (Array.isArray(content)) {
+        for (const block of content)
+            pushBlock(block);
+    }
+    else {
+        const item = objectOf(content);
+        if (item?.type === 'text' && typeof item.text === 'string' && item.text)
+            parts.push(item.text);
+    }
+    return { text: parts.join('\n'), imageMediaTypes };
+}
+function fallbackOutput(raw) {
+    if (raw === undefined)
+        return undefined;
+    const pieces = [];
+    for (const key of ['stdout', 'stderr']) {
+        const value = textOf(raw[key]);
+        if (value !== undefined)
+            pieces.push(value);
+    }
+    if (pieces.length > 0)
+        return pieces.join('\n');
+    for (const key of ['result', 'output']) {
+        const value = textOf(raw[key]);
+        if (value !== undefined)
+            return value;
+    }
+    return textOf(objectOf(raw.file)?.content);
+}
+function filePathOf(raw, input) {
+    const file = objectOf(raw?.file);
+    return textOf(raw?.filePath) ?? textOf(raw?.file_path) ?? textOf(file?.filePath) ?? textOf(file?.file_path)
+        ?? textOf(input?.file_path) ?? textOf(input?.filePath) ?? textOf(input?.path);
+}
+function readRawOutput(raw) {
+    const out = {};
+    if (typeof raw.type === 'string')
+        out.type = clipped(raw.type, 40);
+    if (typeof raw.isImage === 'boolean')
+        out.isImage = raw.isImage;
+    const file = objectOf(raw.file);
+    if (file !== undefined) {
+        const meta = {};
+        for (const key of ['filePath', 'numLines', 'startLine', 'totalLines', 'endLine']) {
+            const value = file[key];
+            if (typeof value === 'string')
+                meta[key] = clipped(value, 500);
+            else if (typeof value === 'number' && Number.isFinite(value))
+                meta[key] = value;
+        }
+        if (Object.keys(meta).length > 0)
+            out.file = meta;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+/** Compact structured result per tool; large or private fields are omitted rather than duplicated. */
+function rawOutputOf(name, raw) {
+    if (raw === undefined)
+        return undefined;
+    switch (name) {
+        case 'Bash':
+        case 'PowerShell':
+            return pickRaw(raw, ['stdout', 'stderr', 'interrupted', 'isImage', 'backgroundTaskId', 'exitCode', 'exit_code', 'returnCode', 'signal']);
+        case 'Read':
+            return readRawOutput(raw);
+        case 'Edit':
+        case 'MultiEdit':
+        case 'NotebookEdit':
+            return pickRaw(raw, ['filePath', 'file_path', 'userModified', 'replaceAll', 'type']);
+        case 'Write':
+            return pickRaw(raw, ['type', 'filePath', 'file_path']);
+        case 'Grep':
+        case 'Glob':
+            return pickRaw(raw, ['filenames', 'numFiles', 'numLines', 'durationMs', 'mode']);
+        case 'WebFetch':
+            return pickRaw(raw, ['bytes', 'code', 'codeText', 'durationMs', 'url']);
+        default:
+            return pickRaw(raw, Object.keys(raw).filter(key => !PRIVATE_RAW_KEYS.has(key)));
+    }
+}
+/** Rebuild the old and new text of a Claude structuredPatch, dropping hunk structure and newline notes. */
+function reconstructPatch(value) {
+    if (!Array.isArray(value))
+        return undefined;
+    let oldText = '';
+    let newText = '';
+    let changed = false;
+    const limit = DIFF_CLIP * 2;
+    for (const hunk of value.slice(0, 40)) {
+        const lines = objectOf(hunk)?.lines;
+        if (!Array.isArray(lines))
+            continue;
+        for (const line of lines) {
+            if (typeof line !== 'string')
+                continue;
+            if (line.startsWith('\\'))
+                continue;
+            if (line.startsWith('+')) {
+                newText += `${line.slice(1)}\n`;
+                changed = true;
+            }
+            else if (line.startsWith('-')) {
+                oldText += `${line.slice(1)}\n`;
+                changed = true;
+            }
+            else if (line.startsWith(' ')) {
+                const body = `${line.slice(1)}\n`;
+                oldText += body;
+                newText += body;
+            }
+            else if (line === '') {
+                oldText += '\n';
+                newText += '\n';
+            }
+            if (oldText.length + newText.length > limit)
+                break;
+        }
+        if (oldText.length + newText.length > limit)
+            break;
+    }
+    if (!changed)
+        return undefined;
+    return { oldText: oldText.length > 0 ? clipped(oldText, DIFF_CLIP) : null, newText: clipped(newText, DIFF_CLIP) };
+}
+function diffOf(name, input, raw) {
+    const path = filePathOf(raw, input) ?? '';
+    if (name === 'Edit' || name === 'MultiEdit' || name === 'NotebookEdit') {
+        if (name === 'MultiEdit' && Array.isArray(input?.edits)) {
+            const diffs = [];
+            for (const edit of input.edits.slice(0, DIFF_LIMIT)) {
+                const entry = objectOf(edit);
+                const oldText = textOf(entry?.old_string);
+                const newText = typeof entry?.new_string === 'string' ? entry.new_string : undefined;
+                if (oldText === undefined || newText === undefined)
+                    continue;
+                diffs.push({ path, oldText: clipped(oldText, DIFF_CLIP), newText: clipped(newText, DIFF_CLIP) });
+            }
+            if (diffs.length > 0)
+                return diffs;
+        }
+        const patched = reconstructPatch(raw?.structuredPatch);
+        if (patched !== undefined)
+            return [{ path, ...patched }];
+        const oldText = textOf(raw?.oldString) ?? textOf(input?.old_string);
+        const newText = typeof raw?.newString === 'string' ? raw.newString : typeof input?.new_string === 'string' ? input.new_string : undefined;
+        if (oldText !== undefined && newText !== undefined) {
+            return [{ path, oldText: clipped(oldText, DIFF_CLIP), newText: clipped(newText, DIFF_CLIP) }];
+        }
+        return undefined;
+    }
+    if (name === 'Write') {
+        const patched = reconstructPatch(raw?.structuredPatch);
+        if (patched !== undefined && patched.newText.length > 0)
+            return [{ path, ...patched }];
+        const newText = typeof raw?.content === 'string' ? raw.content : typeof input?.content === 'string' ? input.content : undefined;
+        if (newText === undefined)
+            return undefined;
+        const original = typeof raw?.originalFile === 'string' ? clipped(raw.originalFile, DIFF_CLIP) : null;
+        return [{ path, oldText: original, newText: clipped(newText, DIFF_CLIP) }];
+    }
+    const patched = reconstructPatch(raw?.structuredPatch);
+    return patched === undefined ? undefined : [{ path, ...patched }];
+}
+function locationsOf(name, input, raw) {
+    const filenames = raw?.filenames;
+    if (Array.isArray(filenames)) {
+        const paths = filenames.filter((value) => typeof value === 'string' && value.length > 0).slice(0, 40);
+        if (paths.length > 0)
+            return paths.map(entry => ({ path: clipped(entry, 500) }));
+    }
+    const fileTool = name === 'Read' || name === 'Edit' || name === 'MultiEdit' || name === 'Write' || name === 'NotebookEdit';
+    const path = fileTool ? filePathOf(raw, input) : undefined;
+    if (path === undefined)
+        return undefined;
+    let line;
+    if (name === 'Read') {
+        for (const value of [objectOf(raw?.file)?.startLine, raw?.startLine, raw?.start_line, raw?.line]) {
+            if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+                line = Math.trunc(value);
+                break;
+            }
+        }
+    }
+    return [{ path: clipped(path, 500), ...line === undefined ? {} : { line } }];
+}
+/** Engine tool name to a card category; only terminal-style tools fall back to execute. */
+function toolKindOf(name) {
+    if (name.startsWith('mcp__'))
+        return 'mcp';
+    switch (name) {
+        case 'Read': return 'read';
+        case 'Edit':
+        case 'Write':
+        case 'MultiEdit':
+        case 'NotebookEdit': return 'edit';
+        case 'Grep':
+        case 'Glob': return 'search';
+        case 'WebFetch':
+        case 'WebSearch': return 'web';
+        case 'Agent':
+        case 'Task': return 'tool';
+        default: return 'execute';
+    }
+}
+function toolStart(name, rawInput) {
+    const agent = PRIVATE_AGENT_TOOLS.has(name);
+    const input = agent ? safeAgentInput(rawInput) : rawInput === undefined ? {} : rawInput;
+    const description = agent ? undefined : textOf(objectOf(input)?.description);
+    const clippedDescription = description === undefined ? undefined : clipped(description, DESCRIPTION_CLIP);
+    const toolKind = toolKindOf(name);
+    const tool = {
+        title: name, toolKind, name, input,
+        ...clippedDescription === undefined ? {} : { description: clippedDescription },
+    };
+    const detail = {
+        name, input,
+        ...clippedDescription === undefined ? {} : { description: clippedDescription },
+    };
+    return { tool, detail };
+}
+/** Combine the accumulated tool_use snapshot with one tool_result; name and input are always repeated. */
+function toolResultDetail(tool, block, raw) {
+    const failed = block.is_error === true;
+    const detail = { name: tool.name, input: tool.input };
+    if (tool.description !== undefined)
+        detail.description = tool.description;
+    if (PRIVATE_AGENT_TOOLS.has(tool.name)) {
+        if (failed)
+            detail.error = '子代理执行失败';
+        const agentRaw = raw === undefined ? undefined : agentRawOutput(raw);
+        if (agentRaw !== undefined)
+            detail.rawOutput = agentRaw;
+        return detail;
+    }
+    const content = toolResultText(block.content);
+    const rawOutput = rawOutputOf(tool.name, raw);
+    if (rawOutput !== undefined)
+        detail.rawOutput = rawOutput;
+    const output = content.text.length > 0 ? content.text : fallbackOutput(raw);
+    if (output !== undefined && output.length > 0)
+        detail.output = output;
+    const exitCode = exitCodeOf(raw);
+    if (exitCode !== undefined)
+        detail.exitCode = exitCode;
+    const signal = textOf(raw?.signal) ?? textOf(raw?.signalName);
+    if (signal !== undefined)
+        detail.signal = clipped(signal, 80);
+    const input = objectOf(tool.input);
+    // A failed file tool never applied its request or patch, so no diff or line-change stats are shown.
+    if (!failed) {
+        const diffs = diffOf(tool.name, input, raw);
+        if (diffs !== undefined && diffs.length > 0)
+            detail.diffs = diffs;
+    }
+    const locations = locationsOf(tool.name, input, raw);
+    if (locations !== undefined && locations.length > 0)
+        detail.locations = locations;
+    if (failed) {
+        const structuredError = textOf(raw?.error) ?? textOf(raw?.message) ?? textOf(raw?.stderr);
+        detail.error = firstLine(content.text, ERROR_CLIP) ?? firstLine(structuredError, ERROR_CLIP) ?? '工具执行失败';
+    }
+    return detail;
+}
+function sameJson(left, right) {
+    try {
+        return JSON.stringify(left) === JSON.stringify(right);
+    }
+    catch {
+        return false;
+    }
+}
+function activityLabel(value) {
+    const text = textOf(value)?.trim();
+    return text && /^[\p{L}\p{N}_.:/-]{1,64}$/u.test(text) ? text : undefined;
+}
+function modelName(value) {
+    const text = textOf(value)?.trim();
+    return text && /^[\p{L}\p{N}_.:/@[\]-]{1,120}$/u.test(text) ? text : undefined;
+}
 const RECENT_LIMIT = 8;
 function agentName(value) {
     const name = textOf(value)?.trim();
@@ -179,21 +653,46 @@ function agentName(value) {
 function finished(status) {
     return status === 'completed' || status === 'failed' || status === 'stopped';
 }
-/** Claude reports a tool use before assigning a task id. Only the id, display
- * name and status leave this tracker, never the tool input or task summary. */
+/** Claude reports a tool use before assigning a task id. Only safe routing metadata,
+ * display name, status, and timing leave this tracker; prompts, descriptions, summaries,
+ * and results are never read into it. */
 class ClaudeSubagents {
     tasks = new Map();
     snapshot() {
         const active = [];
         const recent = [];
-        for (const [id, { name, status }] of this.tasks) {
-            const entries = finished(status) ? recent : active;
-            entries.push({ id, ...name && { name }, status });
+        for (const [id, task] of this.tasks) {
+            const settled = finished(task.status);
+            let durationMs;
+            if (settled) {
+                const derived = task.finishedAt === undefined ? undefined : task.finishedAt - task.startedAt;
+                const value = task.reportedDurationMs ?? derived;
+                if (value !== undefined && Number.isFinite(value) && value >= 0)
+                    durationMs = value;
+            }
+            const entry = {
+                id,
+                ...task.name === undefined ? {} : { name: task.name },
+                status: task.status,
+                ...task.role === undefined ? {} : { role: task.role },
+                ...task.model === undefined ? {} : { model: task.model },
+                startedAt: task.startedAt,
+                ...task.finishedAt === undefined ? {} : { finishedAt: task.finishedAt },
+                ...durationMs === undefined ? {} : { durationMs },
+                ...task.tokens === undefined ? {} : { tokens: task.tokens },
+                ...task.parentId === undefined ? {} : { parentId: task.parentId },
+                ...task.status === 'running' && task.lastActivity !== undefined ? { lastActivity: task.lastActivity } : {},
+                ...task.reportedBackground === undefined ? {} : { background: task.reportedBackground },
+            };
+            const entries = settled ? recent : active;
+            entries.push(entry);
         }
         return [...active, ...recent];
     }
     finish(id, task, status) {
         task.status = status;
+        task.finishedAt = Date.now();
+        delete task.lastActivity;
         this.tasks.delete(id);
         this.tasks.set(id, task);
         if (this.tasks.size > RECENT_LIMIT) {
@@ -217,25 +716,72 @@ class ClaudeSubagents {
                 return entry;
         return undefined;
     }
+    /** Read only safe metadata fields (role, model, usage, activity label) from a lifecycle message. */
+    meta(task, message) {
+        const role = agentName(message.subagent_type) ?? agentName(message.agentType) ?? agentName(message.agent_type);
+        if (role !== undefined)
+            task.role = role;
+        const model = modelName(message.model);
+        if (model !== undefined)
+            task.model = model;
+        const parent = textOf(message.parent_agent_id) ?? textOf(message.parent_task_id) ?? textOf(message.parentId) ?? textOf(message.parent_id);
+        if (parent !== undefined && parent !== task.call)
+            task.parentId = clipped(parent, 120);
+        const activity = activityLabel(message.last_tool_name) ?? activityLabel(message.lastToolName)
+            ?? activityLabel(message.last_activity) ?? activityLabel(message.lastActivity);
+        if (activity !== undefined)
+            task.lastActivity = activity;
+    }
+    usage(task, source) {
+        if (source === undefined)
+            return;
+        const usage = objectOf(source.usage);
+        const tokens = countField(usage, ['total_tokens', 'totalTokens', 'tokens', 'total'])
+            ?? countField(source, ['total_tokens', 'totalTokens', 'tokens']);
+        if (tokens !== undefined)
+            task.tokens = tokens;
+        const duration = numericField(usage, ['duration_ms', 'durationMs', 'duration'])
+            ?? numericField(source, ['duration_ms', 'durationMs', 'totalDurationMs']);
+        if (duration !== undefined && duration >= 0)
+            task.reportedDurationMs = duration;
+    }
     start(call, input) {
         const name = agentName(input?.name) ?? agentName(input?.subagent_type);
+        const role = agentName(input?.subagent_type) ?? agentName(input?.agent_type);
+        const model = modelName(input?.model);
+        const reported = typeof input?.run_in_background === 'boolean' ? input.run_in_background : undefined;
         const existing = this.byCall(call);
         if (existing) {
             if (name)
                 existing[1].name = name;
+            if (existing[1].role === undefined && role !== undefined)
+                existing[1].role = role;
+            if (existing[1].model === undefined && model !== undefined)
+                existing[1].model = model;
+            if (reported !== undefined) {
+                existing[1].background = reported;
+                existing[1].reportedBackground = reported;
+            }
             return;
         }
-        this.tasks.set(call, { call, name, background: input?.run_in_background === true, status: 'starting' });
+        this.tasks.set(call, {
+            call, name, background: reported === true, status: 'starting', startedAt: Date.now(),
+            ...role === undefined ? {} : { role },
+            ...model === undefined ? {} : { model },
+            ...reported === undefined ? {} : { reportedBackground: reported },
+        });
     }
     result(call, failed, result) {
         const entry = this.byCall(call);
         if (!entry || finished(entry[1].status))
             return;
         const [id, task] = entry;
+        this.usage(task, result);
         if (failed)
             this.finish(id, task, 'failed');
         else if (result?.status === 'async_launched') {
             task.background = true;
+            task.reportedBackground = true;
             task.status = 'running';
             const agentId = textOf(result.agentId);
             if (id === call && agentId) {
@@ -266,21 +812,38 @@ class ClaudeSubagents {
                 return;
             if (message.subtype === 'task_progress' && (!task || finished(task.status)))
                 return;
+            const entry = task ?? {
+                call: undefined, name: undefined, background: true, status: 'running', startedAt: Date.now(),
+            };
+            if (call !== undefined)
+                entry.call = call;
+            if (entry.name === undefined && name !== undefined)
+                entry.name = name;
+            if (typeof message.is_backgrounded === 'boolean') {
+                entry.background = message.is_backgrounded;
+                entry.reportedBackground = message.is_backgrounded;
+            }
+            entry.status = 'running';
+            this.meta(entry, message);
+            this.usage(entry, message);
             if (prior && prior[0] !== id)
                 this.tasks.delete(prior[0]);
-            this.tasks.set(id, {
-                call: call ?? task?.call,
-                name: task?.name ?? name,
-                background: typeof message.is_backgrounded === 'boolean' ? message.is_backgrounded : task?.background ?? true,
-                status: 'running',
-            });
+            this.tasks.set(id, entry);
             return;
         }
         if (!task || finished(task.status))
             return;
         const patch = message.subtype === 'task_updated' ? objectOf(message.patch) : undefined;
-        if (typeof patch?.is_backgrounded === 'boolean')
-            task.background = patch.is_backgrounded;
+        const flag = typeof patch?.is_backgrounded === 'boolean' ? patch.is_backgrounded
+            : typeof message.is_backgrounded === 'boolean' ? message.is_backgrounded : undefined;
+        if (flag !== undefined) {
+            task.background = flag;
+            task.reportedBackground = flag;
+        }
+        this.meta(task, patch ?? {});
+        this.meta(task, message);
+        this.usage(task, patch);
+        this.usage(task, message);
         const status = message.subtype === 'task_notification' ? message.status : patch?.status;
         if (prior && prior[0] !== id) {
             this.tasks.delete(prior[0]);
@@ -517,7 +1080,7 @@ class ClaudeSession {
         };
         try {
             // Every step that can throw runs inside the block that clears the active turn.
-            this.active = { request, done, meter: undefined, closedMeterId: undefined, sawText: false, streamed: new Map(), streamBlocks: new Set(), tools: new Map() };
+            this.active = { request, done, meter: undefined, closedMeterId: undefined, sawText: false, streamed: new Map(), streamBlocks: new Set(), tools: new Map(), streamTools: new Map() };
             const content = (request.content ?? [...request.text, ...request.images]).map(part => typeof part === 'string' ? { type: 'text', text: part } : {
                 type: 'image',
                 source: { type: 'base64', media_type: part.mediaType, data: Buffer.from(part.data).toString('base64') },
@@ -748,17 +1311,25 @@ class ClaudeSession {
         if (type === 'user') {
             const content = objectOf(message.message)?.content;
             if (Array.isArray(content)) {
-                for (const block of content) {
-                    const item = objectOf(block);
-                    if (item?.type !== 'tool_result' || typeof item.tool_use_id !== 'string')
-                        continue;
-                    const tool = turn.tools.get(item.tool_use_id);
+                const results = content
+                    .map(block => objectOf(block))
+                    .filter((item) => item?.type === 'tool_result' && typeof item.tool_use_id === 'string');
+                // One structured result belongs to the single tool_result of its user message.
+                const structured = results.length === 1 ? objectOf(message.tool_use_result) : undefined;
+                for (const item of results) {
+                    const callId = item.tool_use_id;
+                    const failed = item.is_error === true;
+                    const tool = turn.tools.get(callId);
                     if (tool) {
-                        turn.request.emit({ kind: 'tool', ...tool, callId: item.tool_use_id, status: item.is_error === true ? 'failed' : 'completed' });
-                        turn.tools.delete(item.tool_use_id);
+                        turn.request.emit({
+                            kind: 'tool', title: tool.title, toolKind: tool.toolKind, callId,
+                            status: failed ? 'failed' : 'completed',
+                            detail: toolResultDetail(tool, item, structured),
+                        });
+                        turn.tools.delete(callId);
                     }
-                    this.shellCalls.delete(item.tool_use_id);
-                    this.subagents.result(item.tool_use_id, item.is_error === true, objectOf(message.tool_use_result));
+                    this.shellCalls.delete(callId);
+                    this.subagents.result(callId, failed, structured);
                 }
             }
             return;
@@ -771,11 +1342,47 @@ class ClaudeSession {
         if (record?.type === 'message_start') {
             turn.streamed.clear();
             turn.streamBlocks.clear();
+            turn.streamTools.clear();
+        }
+        const streamIndex = typeof record?.index === 'number' ? record.index : undefined;
+        if (record?.type === 'content_block_start' && streamIndex !== undefined) {
+            const block = objectOf(record.content_block);
+            if (block?.type === 'tool_use') {
+                turn.streamTools.set(streamIndex, {
+                    id: textOf(block.id), name: textOf(block.name) ?? 'tool', initial: block.input, json: '',
+                });
+            }
+            return;
         }
         const delta = objectOf(record?.delta);
+        if (record?.type === 'content_block_delta' && streamIndex !== undefined && delta?.type === 'input_json_delta') {
+            const pending = turn.streamTools.get(streamIndex);
+            const partial = delta.partial_json;
+            if (pending !== undefined && typeof partial === 'string')
+                pending.json += partial;
+            return;
+        }
+        if (record?.type === 'content_block_stop' && streamIndex !== undefined) {
+            const pending = turn.streamTools.get(streamIndex);
+            if (pending === undefined)
+                return;
+            turn.streamTools.delete(streamIndex);
+            // Without a streamed id the completed assistant snapshot records the call.
+            if (pending.id === undefined || turn.tools.has(pending.id))
+                return;
+            let input = pending.initial;
+            if (pending.json.trim().length > 0) {
+                try {
+                    input = JSON.parse(pending.json);
+                }
+                catch { /* the assistant snapshot carries the canonical input */ }
+            }
+            this.recordToolUse(turn, pending.id, pending.name, input);
+            return;
+        }
         if (record?.type !== 'content_block_delta' || delta === undefined)
             return;
-        const index = typeof record.index === 'number' ? record.index : '*';
+        const index = typeof record?.index === 'number' ? record.index : '*';
         if (delta.type === 'text_delta') {
             const text = textOf(delta.text);
             if (text === undefined)
@@ -857,12 +1464,18 @@ class ClaudeSession {
                         return [status + ' · ' + entry.content];
                     });
                 }
-                const toolKind = name.startsWith('mcp__') ? 'mcp' : name === 'Read' ? 'read' : ['Edit', 'Write'].includes(name) ? 'edit' : 'execute';
-                const tool = { title: name, toolKind };
-                turn.tools.set(callId, tool);
-                turn.request.emit({ kind: 'tool', ...tool, callId, status: 'in_progress' });
+                this.recordToolUse(turn, callId, name, item.input);
             }
         }
+    }
+    /** Record one tool_use input and emit its in-progress snapshot; a repeated snapshot with the same input is not re-emitted. */
+    recordToolUse(turn, callId, name, rawInput) {
+        const { tool, detail } = toolStart(name, rawInput);
+        const previous = turn.tools.get(callId);
+        if (previous !== undefined && sameJson(previous.input, tool.input))
+            return;
+        turn.tools.set(callId, tool);
+        turn.request.emit({ kind: 'tool', title: tool.title, toolKind: tool.toolKind, callId, status: 'in_progress', detail });
     }
     /** Each assistant request replaces the preceding sample, including after a tool call. */
     sampleUsage(turn, sample, model) {

@@ -169,6 +169,40 @@ async function lastTurnEnd(agent: Agent): Promise<unknown> {
   return (await agent.session.readEvents()).filter(event => event.type === 'turn/end').at(-1)?.data
 }
 
+interface ExternalToolCall {
+  readonly name: string
+  readonly args: Record<string, unknown>
+}
+
+interface ExternalToolResult {
+  readonly isError: boolean
+  readonly text: string
+  readonly detail: Record<string, unknown> | undefined
+}
+
+/** Synthetic harness_external calls, their result messages, and the final structured detail. */
+async function externalTools(agent: Agent): Promise<{ calls: ExternalToolCall[]; results: ExternalToolResult[] }> {
+  const calls: ExternalToolCall[] = []
+  const results: ExternalToolResult[] = []
+  for (const event of await agent.session.readEvents()) {
+    if (event.type === 'tool/call') {
+      const data = event.data as unknown as { name: string; arguments: string }
+      calls.push({ name: data.name, args: JSON.parse(data.arguments) as Record<string, unknown> })
+    } else if (event.type === 'tool/result') {
+      const data = event.data as unknown as {
+        message: { isError?: boolean; content?: Array<{ type?: string; text?: string }> }
+        meta?: { harnessExternal?: { detail?: Record<string, unknown> } }
+      }
+      results.push({
+        isError: data.message.isError === true,
+        text: (data.message.content ?? []).filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text ?? '').join(''),
+        detail: data.meta?.harnessExternal?.detail,
+      })
+    }
+  }
+  return { calls, results }
+}
+
 describe('harness Claude Code engine', () => {
   it('appends the Session prompt from a private file and removes it with the process', { timeout: TIMEOUT }, async () => {
     const { create, starts } = await rig()
@@ -275,23 +309,318 @@ describe('harness Claude Code engine', () => {
     expect(status()?.subagents ?? []).toEqual([])
   })
 
-  it('pairs agent tools with Claude task updates and limits the snapshot to status and display names', async () => {
+  it('pairs agent tools with Claude task updates and exports only safe enriched metadata', async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('claude-subagents')
     const status = () => ctx.harness.processStatus(agent.id)
+    const secrets = ['private']
+    const assertNoPrivateText = async (): Promise<void> => {
+      const serialized = JSON.stringify({ subagents: status()?.subagents, events: await agent.session.readEvents() })
+      for (const secret of secrets) expect(serialized).not.toContain(secret)
+    }
     await send(agent, 'agents')
     expect(status()?.children).toBe(0)
     expect(status()?.subagents).toEqual([
-      { id: 'bg-review', name: 'review', status: 'running' },
-      { id: 'call-2', name: 'Explore', status: 'completed' },
-      { id: 'call-3', status: 'failed' },
+      { id: 'bg-review', name: 'review', status: 'running', role: 'general-purpose', startedAt: expect.any(Number), background: true },
+      { id: 'call-2', name: 'Explore', status: 'completed', role: 'Explore', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number) },
+      { id: 'call-3', status: 'failed', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number) },
     ])
+    const { calls, results } = await externalTools(agent)
+    // Subagent tool events keep routing metadata only; prompts, descriptions, summaries, and results never leave.
+    expect(calls.map(call => call.args.input)).toEqual([
+      { name: 'review', run_in_background: true },
+      { subagent_type: 'Explore' },
+      {},
+    ])
+    expect(calls.map(call => call.args.kind)).toEqual(['tool', 'tool', 'tool'])
+    expect(results.map(result => result.detail)).toMatchObject([
+      { name: 'Agent', input: { name: 'review', run_in_background: true }, rawOutput: { status: 'async_launched', agentId: 'bg-review' } },
+      { name: 'Task', input: { subagent_type: 'Explore' } },
+      { name: 'Agent', input: {}, error: '子代理执行失败' },
+    ])
+    await assertNoPrivateText()
     await send(agent, 'pause')
-    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'waiting' })
+    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'waiting', role: 'general-purpose', startedAt: expect.any(Number), background: true })
     await send(agent, 'finish-agent')
     expect(status()?.subagents).toHaveLength(3)
-    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'completed' })
+    expect(status()?.subagents).toContainEqual({
+      id: 'bg-review', name: 'review', status: 'completed', role: 'general-purpose',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number), background: true,
+    })
+    expect(status()?.subagents?.find(entry => entry.id === 'bg-review')).not.toHaveProperty('lastActivity')
+    await assertNoPrivateText()
   })
+
+  it('fills subagent role, model, timing, tokens, parent, activity, and background from real lifecycle fields', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-subagents-rich')
+    const status = () => ctx.harness.processStatus(agent.id)
+    const secrets = ['secret-prompt', 'secret-desc', 'secret-summary', 'secret-result']
+    const assertNoPrivateText = async (): Promise<void> => {
+      const serialized = JSON.stringify({ subagents: status()?.subagents, events: await agent.session.readEvents() })
+      for (const secret of secrets) expect(serialized).not.toContain(secret)
+    }
+    await send(agent, 'agents-rich')
+    expect(status()?.subagents).toEqual([{
+      id: 'task-r', name: 'worker', status: 'running', role: 'researcher', model: 'claude-haiku-x',
+      startedAt: expect.any(Number), tokens: 1234, parentId: 'parent-9', lastActivity: 'Grep', background: true,
+    }])
+    const { calls, results } = await externalTools(agent)
+    expect(calls[0]?.args).toMatchObject({
+      action: 'Agent', engine: 'claude-code', kind: 'tool', tool: 'Agent',
+      input: { name: 'worker', subagent_type: 'researcher', model: 'sonnet', run_in_background: true },
+    })
+    expect(results[0]?.detail).toEqual({
+      name: 'Agent',
+      input: { name: 'worker', subagent_type: 'researcher', model: 'sonnet', run_in_background: true },
+      rawOutput: { status: 'async_launched', agentId: 'task-r' },
+    })
+    await assertNoPrivateText()
+    await send(agent, 'finish-agent-rich')
+    expect(status()?.subagents).toEqual([{
+      id: 'task-r', name: 'worker', status: 'completed', role: 'researcher', model: 'claude-haiku-x',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: 3400,
+      tokens: 2345, parentId: 'parent-9', background: true,
+    }])
+    expect(status()?.subagents?.[0]).not.toHaveProperty('lastActivity')
+    await assertNoPrivateText()
+  })
+
+  it('passes Edit tool_use input and structuredPatch diffs through the external tool card', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-tools-edit')
+    await send(agent, 'tools-edit')
+    const { calls, results } = await externalTools(agent)
+    expect(calls).toHaveLength(2)
+    expect(calls[0]).toMatchObject({
+      name: 'harness_external',
+      args: {
+        action: 'Edit', engine: 'claude-code', kind: 'edit', tool: 'Edit',
+        input: { file_path: 'src/a.ts', old_string: 'const a = 1', new_string: 'const a = 2', replace_all: false },
+      },
+    })
+    expect(results[0]).toMatchObject({ isError: false, text: 'The file src/a.ts has been updated.' })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Edit',
+      input: { file_path: 'src/a.ts', old_string: 'const a = 1', new_string: 'const a = 2', replace_all: false },
+      output: 'The file src/a.ts has been updated.',
+      diffs: [{ path: 'src/a.ts', oldText: 'const a = 1\n', newText: 'const a = 2\n' }],
+      locations: [{ path: 'src/a.ts' }],
+      rawOutput: { filePath: 'src/a.ts', userModified: false, replaceAll: false },
+    })
+    expect(results[0]?.detail?.exitCode).toBeUndefined()
+    // Without a structuredPatch the input's old_string/new_string still form the diff.
+    expect(results[1]?.detail).toMatchObject({
+      name: 'Edit',
+      input: { file_path: 'src/b.ts', old_string: 'foo', new_string: 'bar', replace_all: true },
+      diffs: [{ path: 'src/b.ts', oldText: 'foo', newText: 'bar' }],
+    })
+  })
+
+  it('shows a new Write as a diff from null to the written content', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-tools-write')
+    await send(agent, 'tools-write')
+    const { calls, results } = await externalTools(agent)
+    expect(calls[0]?.args).toMatchObject({
+      action: 'Write', kind: 'edit', tool: 'Write',
+      input: { file_path: 'src/new.ts', content: 'export const n = 1\n' },
+    })
+    expect(results[0]).toMatchObject({ isError: false, text: 'File created successfully at: src/new.ts' })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Write',
+      input: { file_path: 'src/new.ts', content: 'export const n = 1\n' },
+      output: 'File created successfully at: src/new.ts',
+      diffs: [{ path: 'src/new.ts', oldText: null, newText: 'export const n = 1\n' }],
+      locations: [{ path: 'src/new.ts' }],
+      rawOutput: { type: 'create', filePath: 'src/new.ts' },
+    })
+  })
+
+  it('captures Bash output, description, structured streams, real exit codes, and is_error failures', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-tools-bash')
+    await send(agent, 'tools-bash')
+    const { calls, results } = await externalTools(agent)
+    expect(calls[0]?.args).toMatchObject({
+      action: 'Bash', kind: 'execute', tool: 'Bash', description: 'List files',
+      input: { command: 'ls -la', description: 'List files' },
+    })
+    expect(results[0]).toMatchObject({ isError: false, text: 'a.txt\nb.txt\n' })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Bash',
+      input: { command: 'ls -la', description: 'List files' },
+      description: 'List files',
+      output: 'a.txt\nb.txt\n',
+      exitCode: 0,
+      rawOutput: { stdout: 'a.txt\nb.txt\n', stderr: 'warning: something\n', interrupted: false, exitCode: 0 },
+    })
+    expect(results[0]?.detail?.diffs).toBeUndefined()
+    expect(results[0]?.detail?.locations).toBeUndefined()
+    // is_error maps to failed; no numeric exitCode is invented from the error text.
+    expect(results[1]).toMatchObject({ isError: true })
+    expect(results[1]?.text).toContain('Exit code 1')
+    expect(results[1]?.detail).toMatchObject({
+      name: 'Bash',
+      input: { command: 'npm run missing', description: 'Run missing script' },
+      rawOutput: { stdout: '', stderr: 'boom\n', interrupted: false },
+      error: expect.stringContaining('Exit code 1'),
+    })
+    expect(results[1]?.detail?.exitCode).toBeUndefined()
+  })
+
+  it('captures Read locations and MCP inputs with readable text and image placeholders', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-tools-read-mcp')
+    await send(agent, 'tools-read-mcp')
+    const { calls, results } = await externalTools(agent)
+    expect(calls[0]?.args).toMatchObject({
+      action: 'Read', kind: 'read', tool: 'Read',
+      input: { file_path: 'src/a.ts', offset: 1, limit: 20 },
+    })
+    expect(results[0]).toMatchObject({ isError: false, text: '     1\tconst a = 2' })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Read',
+      input: { file_path: 'src/a.ts', offset: 1, limit: 20 },
+      output: '     1\tconst a = 2',
+      locations: [{ path: 'src/a.ts', line: 1 }],
+      rawOutput: { type: 'text', file: { filePath: 'src/a.ts', numLines: 1, startLine: 1, totalLines: 20 } },
+    })
+    expect(calls[1]?.args).toMatchObject({
+      action: 'mcp__github__search_issues', kind: 'mcp', tool: 'mcp__github__search_issues',
+      input: { query: 'bug', per_page: 5 },
+    })
+    expect(results[1]?.detail).toMatchObject({
+      name: 'mcp__github__search_issues',
+      input: { query: 'bug', per_page: 5 },
+      output: 'issue #1\n[图片: image/png]',
+    })
+    // Inline image bytes stay out of the structured snapshot and never replace readable output.
+    expect(JSON.stringify(results[1]?.detail)).not.toContain('QUFBQUFB')
+    const mcpRaw = results[1]?.detail?.rawOutput as { content?: Array<{ type?: string; source?: { media_type?: string; data?: string } }> } | undefined
+    expect(mcpRaw?.content?.[0]).toEqual({ type: 'text', text: 'issue #1' })
+    expect(mcpRaw?.content?.[1]?.source?.media_type).toBe('image/png')
+    expect(mcpRaw?.content?.[1]?.source?.data).toBeUndefined()
+    const tools = ctx.harness.processStatus(agent.id)?.tools ?? []
+    expect(tools).toHaveLength(2)
+    expect(tools.every(tool => tool.status === 'completed')).toBe(true)
+  })
+
+  it('associates parallel tool calls by tool_use id when results arrive out of order and settles cleanly', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-tools-parallel')
+    await send(agent, 'tools-parallel')
+    const { calls, results } = await externalTools(agent)
+    expect(calls.map(call => call.args.action)).toEqual(['Read', 'Bash'])
+    expect(calls[0]?.args).toMatchObject({ kind: 'read', tool: 'Read', input: { file_path: 'src/one.ts' } })
+    expect(calls[1]?.args).toMatchObject({ kind: 'execute', tool: 'Bash', input: { command: 'echo two' } })
+    expect(results).toHaveLength(2)
+    expect(results[0]).toMatchObject({ isError: false, text: 'two\n' })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Bash', input: { command: 'echo two' }, output: 'two\n',
+      rawOutput: { stdout: 'two\n', stderr: '' },
+    })
+    expect(results[0]?.detail?.locations).toBeUndefined()
+    expect(results[1]).toMatchObject({ isError: false, text: 'one' })
+    expect(results[1]?.detail).toMatchObject({
+      name: 'Read', input: { file_path: 'src/one.ts' }, output: 'one',
+      locations: [{ path: 'src/one.ts', line: 1 }],
+    })
+    const tools = ctx.harness.processStatus(agent.id)?.tools ?? []
+    expect(tools).toHaveLength(2)
+    expect(tools.every(tool => tool.status === 'completed')).toBe(true)
+    expect(tools.map(tool => tool.name)).toEqual(expect.arrayContaining(['Read', 'Bash']))
+    // The next turn starts with a fresh tool map; nothing from the previous turn leaks into it.
+    await send(agent, 'hello')
+    expect(ctx.harness.processStatus(agent.id)?.tools ?? []).toEqual([])
+  })
+
+  it('records a streamed tool_use at content_block_stop once and keeps its finalized detail', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-tools-stream')
+    await send(agent, 'tools-stream')
+    const { calls, results } = await externalTools(agent)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.args).toMatchObject({
+      action: 'Bash', engine: 'claude-code', kind: 'execute', tool: 'Bash', description: 'Say hi',
+      input: { command: 'echo hi', description: 'Say hi' },
+    })
+    expect(results).toHaveLength(1)
+    expect(results[0]).toMatchObject({ isError: false, text: 'hi\n' })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Bash', input: { command: 'echo hi', description: 'Say hi' },
+      output: 'hi\n', rawOutput: { stdout: 'hi\n', stderr: '' },
+    })
+    expect((await agent.session.readEvents()).filter(event => event.type === 'tool/call')).toHaveLength(1)
+    expect((ctx.harness.processStatus(agent.id)?.tools ?? []).map(tool => [tool.name, tool.status])).toEqual([['Bash', 'completed']])
+  })
+
+  it('omits diffs for failed Edit, Write, and MultiEdit results while keeping input, locations, error, and safe raw data', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-tools-failed-edit')
+    await send(agent, 'tools-failed-edit')
+    const { calls, results } = await externalTools(agent)
+    expect(calls.map(call => [call.args.action, call.args.kind])).toEqual([['Edit', 'edit'], ['Write', 'edit'], ['MultiEdit', 'edit']])
+    expect(results).toHaveLength(3)
+    expect(results.map(result => result.isError)).toEqual([true, true, true])
+    expect(results[0]?.text).toBe('String to replace not found in file.')
+    // Failed Edit: no fallback to the requested old_string/new_string.
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Edit',
+      input: { file_path: 'src/missing.ts', old_string: 'nope', new_string: 'yes' },
+      error: 'String to replace not found in file.',
+      locations: [{ path: 'src/missing.ts' }],
+      rawOutput: { filePath: 'src/missing.ts' },
+    })
+    expect(results[0]?.detail).not.toHaveProperty('diffs')
+    // Failed Write: not even a structuredPatch or the requested content becomes a diff.
+    expect(results[1]?.detail).toMatchObject({
+      name: 'Write',
+      input: { file_path: 'src/locked.ts', content: 'blocked\n' },
+      error: 'Permission denied',
+      locations: [{ path: 'src/locked.ts' }],
+      rawOutput: { type: 'update', filePath: 'src/locked.ts' },
+    })
+    expect(results[1]?.detail).not.toHaveProperty('diffs')
+    // Failed MultiEdit: no diff list is synthesized from input.edits.
+    expect(results[2]?.detail).toMatchObject({
+      name: 'MultiEdit',
+      input: { file_path: 'src/multi.ts', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd' }] },
+      error: 'Edit failed',
+      locations: [{ path: 'src/multi.ts' }],
+    })
+    expect(results[2]?.detail).not.toHaveProperty('diffs')
+  })
+
+  it('maps search, web, generic agent, and execute tools to distinct toolKind categories', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-tools-kinds')
+    await send(agent, 'tools-kinds')
+    const { calls, results } = await externalTools(agent)
+    expect(calls.map(call => [call.args.action, call.args.tool, call.args.kind])).toEqual([
+      ['Grep', 'Grep', 'search'],
+      ['Glob', 'Glob', 'search'],
+      ['WebFetch', 'WebFetch', 'web'],
+      ['WebSearch', 'WebSearch', 'web'],
+      ['PowerShell', 'PowerShell', 'execute'],
+    ])
+    expect(calls[0]?.args).toMatchObject({ input: { pattern: 'foo', path: 'src' } })
+    expect(calls[2]?.args).toMatchObject({ input: { url: 'https://example.com', prompt: 'summarize' } })
+    expect(results[0]?.detail).toMatchObject({
+      name: 'Grep', input: { pattern: 'foo', path: 'src' }, output: 'src/a.ts:1:foo',
+      locations: [{ path: 'src/a.ts' }], rawOutput: { filenames: ['src/a.ts'], numFiles: 1, durationMs: 3 },
+    })
+    expect(results[1]?.detail).toMatchObject({ name: 'Glob', output: 'src/a.ts', locations: [{ path: 'src/a.ts' }] })
+    expect(results[2]?.detail).toMatchObject({
+      name: 'WebFetch', output: 'Example Domain',
+      rawOutput: { bytes: 14, code: 200, codeText: 'OK', durationMs: 5, url: 'https://example.com' },
+    })
+    expect(results[3]?.detail).toMatchObject({ name: 'WebSearch', output: 'results', rawOutput: { query: 'foo', results: [] } })
+    expect(results[4]?.detail).toMatchObject({ name: 'PowerShell', output: 'a.txt\n', rawOutput: { stdout: 'a.txt\n' } })
+    expect(results[2]?.detail).not.toHaveProperty('diffs')
+    expect(results[3]?.detail).not.toHaveProperty('diffs')
+  })
+
 
   it('releases a process that ignores interruption and resumes on the next turn', { timeout: TIMEOUT }, async () => {
     const { create, starts, state } = await rig()

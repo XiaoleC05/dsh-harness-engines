@@ -155,6 +155,153 @@ async function serve(): Promise<void> {
       send({ type: 'system', subtype: 'task_notification', task_id: 'bg-review', status: 'completed', summary: 'private' })
       send({ type: 'system', subtype: 'task_progress', task_id: 'bg-review', subagent_type: 'general-purpose' })
     }
+    if (text === 'agents-rich') {
+      send({ type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'call-r', name: 'Agent',
+        input: { name: 'worker', subagent_type: 'researcher', model: 'sonnet', run_in_background: true, prompt: 'secret-prompt', description: 'secret-desc' },
+      }] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-r', tool_use_id: 'call-r',
+        subagent_type: 'researcher', is_backgrounded: true, model: 'claude-haiku-x', parent_agent_id: 'parent-9',
+        description: 'secret-desc', prompt: 'secret-prompt' })
+      send({ type: 'system', subtype: 'task_progress', task_type: 'local_agent', task_id: 'task-r', tool_use_id: 'call-r',
+        subagent_type: 'researcher', last_tool_name: 'Grep', usage: { total_tokens: 1234, tool_uses: 2, duration_ms: 2500 },
+        summary: 'secret-summary', description: 'secret-desc' })
+      send({ type: 'user', tool_use_result: { status: 'async_launched', agentId: 'task-r', description: 'secret-desc' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'call-r', content: 'secret-result' }] } })
+      finish('agents-rich')
+      continue
+    }
+    if (text === 'finish-agent-rich') {
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-r', tool_use_id: 'call-r', status: 'completed',
+        summary: 'secret-summary', result: 'secret-result', usage: { total_tokens: 2345, tool_uses: 4, duration_ms: 3400 } })
+      finish('agents-rich-done')
+      continue
+    }
+    if (text === 'tools-edit') {
+      send({ type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'edit-1', name: 'Edit',
+        input: { file_path: 'src/a.ts', old_string: 'const a = 1', new_string: 'const a = 2', replace_all: false },
+      }] } })
+      send({ type: 'user', tool_use_result: {
+        filePath: 'src/a.ts', oldString: 'const a = 1', newString: 'const a = 2', originalFile: 'const a = 1\n',
+        structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-const a = 1', '+const a = 2'] }],
+        userModified: false, replaceAll: false,
+      }, message: { content: [{ type: 'tool_result', tool_use_id: 'edit-1', content: 'The file src/a.ts has been updated.' }] } })
+      send({ type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'edit-2', name: 'Edit',
+        input: { file_path: 'src/b.ts', old_string: 'foo', new_string: 'bar', replace_all: true },
+      }] } })
+      send({ type: 'user', tool_use_result: { filePath: 'src/b.ts', userModified: false, replaceAll: true },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'edit-2', content: 'The file src/b.ts has been updated.' }] } })
+      finish('edited')
+      continue
+    }
+    if (text === 'tools-write') {
+      send({ type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'write-1', name: 'Write', input: { file_path: 'src/new.ts', content: 'export const n = 1\n' },
+      }] } })
+      send({ type: 'user', tool_use_result: {
+        type: 'create', filePath: 'src/new.ts', content: 'export const n = 1\n', structuredPatch: [], originalFile: null,
+      }, message: { content: [{ type: 'tool_result', tool_use_id: 'write-1', content: 'File created successfully at: src/new.ts' }] } })
+      finish('written')
+      continue
+    }
+    if (text === 'tools-bash') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'ls -la', description: 'List files' } },
+        { type: 'tool_use', id: 'bash-2', name: 'Bash', input: { command: 'npm run missing', description: 'Run missing script' } },
+      ] } })
+      send({ type: 'user', tool_use_result: { stdout: 'a.txt\nb.txt\n', stderr: 'warning: something\n', interrupted: false, exitCode: 0 },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: 'a.txt\nb.txt\n' }] } })
+      send({ type: 'user', tool_use_result: { stdout: '', stderr: 'boom\n', interrupted: false },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'bash-2', content: '<tool_use_error>Exit code 1\nboom</tool_use_error>', is_error: true }] } })
+      finish('bash-done')
+      continue
+    }
+    if (text === 'tools-read-mcp') {
+      send({ type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: 'src/a.ts', offset: 1, limit: 20 },
+      }] } })
+      send({ type: 'user', tool_use_result: { type: 'text', file: { filePath: 'src/a.ts', content: 'const a = 2', numLines: 1, startLine: 1, totalLines: 20 } },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'read-1', content: '     1\tconst a = 2' }] } })
+      send({ type: 'assistant', message: { content: [{
+        type: 'tool_use', id: 'mcp-1', name: 'mcp__github__search_issues', input: { query: 'bug', per_page: 5 },
+      }] } })
+      send({ type: 'user', tool_use_result: { content: [
+        { type: 'text', text: 'issue #1' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUFBQUFB' } },
+      ] },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'mcp-1', content: [
+          { type: 'text', text: 'issue #1' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'QUFBQUFB' } },
+        ] }] } })
+      finish('read-mcp-done')
+      continue
+    }
+    if (text === 'tools-parallel') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'par-read', name: 'Read', input: { file_path: 'src/one.ts' } },
+        { type: 'tool_use', id: 'par-bash', name: 'Bash', input: { command: 'echo two' } },
+      ] } })
+      // Results arrive out of call order; each user message carries only its own structured result.
+      send({ type: 'user', tool_use_result: { stdout: 'two\n', stderr: '' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'par-bash', content: 'two\n' }] } })
+      send({ type: 'user', tool_use_result: { type: 'text', file: { filePath: 'src/one.ts', content: 'one', numLines: 1, startLine: 1, totalLines: 1 } },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'par-read', content: 'one' }] } })
+      finish('parallel-done')
+      continue
+    }
+    if (text === 'tools-stream') {
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-tools', model: 'm1', usage: { input_tokens: 10, output_tokens: 1 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'stream-1', name: 'Bash', input: {} } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"echo hi","descrip' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: 'tion":"Say hi"}' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+      send({ type: 'assistant', message: { id: 'msg-tools', model: 'm1', content: [{ type: 'tool_use', id: 'stream-1', name: 'Bash', input: { command: 'echo hi', description: 'Say hi' } }], usage: { input_tokens: 10, output_tokens: 5 } } })
+      send({ type: 'user', tool_use_result: { stdout: 'hi\n', stderr: '' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'stream-1', content: 'hi\n' }] } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, is_error: false, result: 'done', usage: { input_tokens: 10, output_tokens: 5 } })
+      continue
+    }
+    if (text === 'tools-failed-edit') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'edit-bad', name: 'Edit', input: { file_path: 'src/missing.ts', old_string: 'nope', new_string: 'yes' } },
+        { type: 'tool_use', id: 'write-bad', name: 'Write', input: { file_path: 'src/locked.ts', content: 'blocked\n' } },
+        { type: 'tool_use', id: 'multi-bad', name: 'MultiEdit', input: { file_path: 'src/multi.ts', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd' }] } },
+      ] } })
+      send({ type: 'user', tool_use_result: { filePath: 'src/missing.ts', oldString: 'nope', newString: 'yes' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'edit-bad', content: 'String to replace not found in file.', is_error: true }] } })
+      // Even a patch echoed by a failed Write must not become an applied diff.
+      send({ type: 'user', tool_use_result: {
+        type: 'update', filePath: 'src/locked.ts', content: 'blocked\n', originalFile: 'old\n',
+        structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-old', '+blocked'] }],
+      }, message: { content: [{ type: 'tool_result', tool_use_id: 'write-bad', content: 'Permission denied', is_error: true }] } })
+      send({ type: 'user', tool_use_result: { filePath: 'src/multi.ts' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'multi-bad', content: 'Edit failed', is_error: true }] } })
+      finish('failed-edit-done')
+      continue
+    }
+    if (text === 'tools-kinds') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'kind-grep', name: 'Grep', input: { pattern: 'foo', path: 'src' } },
+        { type: 'tool_use', id: 'kind-glob', name: 'Glob', input: { pattern: '**/*.ts', path: 'src' } },
+        { type: 'tool_use', id: 'kind-webfetch', name: 'WebFetch', input: { url: 'https://example.com', prompt: 'summarize' } },
+        { type: 'tool_use', id: 'kind-websearch', name: 'WebSearch', input: { query: 'foo' } },
+        { type: 'tool_use', id: 'kind-powershell', name: 'PowerShell', input: { command: 'Get-ChildItem' } },
+      ] } })
+      send({ type: 'user', tool_use_result: { numFiles: 1, filenames: ['src/a.ts'], durationMs: 3 },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'kind-grep', content: 'src/a.ts:1:foo' }] } })
+      send({ type: 'user', tool_use_result: { numFiles: 1, filenames: ['src/a.ts'] },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'kind-glob', content: 'src/a.ts' }] } })
+      send({ type: 'user', tool_use_result: { bytes: 14, code: 200, codeText: 'OK', durationMs: 5, url: 'https://example.com', result: 'Example Domain' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'kind-webfetch', content: 'Example Domain' }] } })
+      send({ type: 'user', tool_use_result: { query: 'foo', results: [] },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'kind-websearch', content: 'results' }] } })
+      send({ type: 'user', tool_use_result: { stdout: 'a.txt\n' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'kind-powershell', content: 'a.txt\n' }] } })
+      finish('kinds-done')
+      continue
+    }
     if (text === 'hang') {
       if (state !== undefined) appendFileSync(join(state, 'busy'), text)
       continue
