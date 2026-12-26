@@ -33,10 +33,13 @@ export declare class EngineRoute {
     readonly adapter: LlmAdapter;
     private readonly entries;
     private readonly pending;
+    /** Engine turns waiting for or consuming their host-driven native steps. */
+    private readonly runs;
     private readonly active;
     private readonly turnInfo;
     private closing;
     private untrackedCalls;
+    private readonly subagentSessions;
     /**
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
      * @param engine - validated engine registration.
@@ -66,6 +69,9 @@ export declare class EngineRoute {
      * @returns the turn's chunks.
      */
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    /** Attach the next native step of one engine turn and relay its chunks to the host loop. */
+    private drainRun;
+    private releaseRun;
     private runTurn;
     /**
      * Close the conversation of one Session, when this engine holds one.
@@ -79,6 +85,8 @@ export declare class EngineRoute {
      */
     close(): Promise<void>;
     private drop;
+    /** Give an adapter's own closed callbacks one bounded turn to emit terminal child events. */
+    private waitForConversationClosed;
     private scheduleIdle;
     /**
      * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the

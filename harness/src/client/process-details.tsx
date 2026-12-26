@@ -8,7 +8,7 @@ import type { EngineProcessStatus, EngineTool, HarnessSubagent } from '../prefer
 import type { ProcessSnapshot, ProcessSource } from './processes.ts'
 import type { ProcessTranslate } from './process-locales.ts'
 import {
-  agentDotState, agentDurationMs, agentStatusText, agentTitle, agentTokens, clean, extractToolDiffs, formatContext,
+  agentDotState, agentDurationMs, agentStatusText, agentTitle, agentTokens, childSessionIdOf, clean, extractToolDiffs, formatContext,
   formatDuration, formatTokensCompact, isActiveTool, isProcessActive, planSteps, processDotState, processElapsedMs,
   processEngineLabel, processModelLabel, processStatusText, PROCESS_ITEM_ID, realNumber, selectProcessTools,
   toolCategory, toolCommand, toolDotState, toolDurationMs, toolStatusLabel, toolTitle,
@@ -115,29 +115,18 @@ function HoverToolRow({ tool, t, now }: HoverToolRowProps): ReactNode {
   )
 }
 
-/** Compact hover body for the process row: key mode/context/plan facts plus current/recent tool calls. */
+/**
+ * Compact hover body for the process row: only the current/recent tool calls,
+ * which the native hover template does not carry. Mode, context and plan ride
+ * in the template's own description lines, so the body repeats none of them.
+ */
 export function ProcessHoverBody({ engine, t, now = Date.now() }: { readonly engine: EngineProcessStatus; readonly t: ProcessTranslate; readonly now?: number }): ReactNode {
   const tools = selectProcessTools(engine.tools, 4)
   const current = tools.filter(isActiveTool)
   const recent = tools.filter(tool => !isActiveTool(tool))
-  const mode = clean(engine.mode)
-  const context = formatContext(engine)
-  const plan = planSteps(engine)
-  if (current.length === 0 && recent.length === 0 && mode === undefined && context === undefined && plan.length === 0) return null
+  if (current.length === 0 && recent.length === 0) return null
   return (
     <div className={css.hover} data-process-hover="process">
-      {mode !== undefined || context !== undefined ? (
-        <div className={css.hoverMeta}>
-          {mode !== undefined && <span className={css.chip}>{t('process.field.mode', { value: mode })}</span>}
-          {context !== undefined && <span className={css.chip} data-process-hover-context="">{t('process.field.context', { value: context })}</span>}
-        </div>
-      ) : null}
-      {plan.length > 0 && (
-        <div className={css.hoverSection} data-process-hover-plan="">
-          <div className={css.sectionLabel}>{t('process.section.plan')}</div>
-          <ul className={css.planList}>{plan.map((step, index) => <li key={index}>{step}</li>)}</ul>
-        </div>
-      )}
       {current.length > 0 && (
         <div className={css.hoverSection} data-process-hover-group="current">
           <div className={css.sectionLabel}>{t('process.tools.current')}</div>
@@ -154,31 +143,34 @@ export function ProcessHoverBody({ engine, t, now = Date.now() }: { readonly eng
   )
 }
 
-/** Compact hover body for a subagent: localized state, role/model/activity/source and real usage facts. */
-export function SubagentHoverBody({ agent, t }: { readonly agent: HarnessSubagent; readonly t: ProcessTranslate }): ReactNode {
+/**
+ * Additive hover body under a native Subagents catalog row: the engine facts
+ * the catalog entry does not carry (engine, role, model, background, activity).
+ * Rows the engine does not report render nothing and keep the native card.
+ */
+export function SubagentCatalogEnrichment({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode {
+  const snapshot = useProcessSnapshot(observe, sessionId)
+  const engine = snapshot.engine
+  if (engine === null) return null
+  const agent = engine.subagents?.find(entry => childSessionIdOf(entry) === itemId)
+  if (agent === undefined) return null
   const role = clean(agent.role)
   const model = clean(agent.model)
   const activity = clean(agent.lastActivity)
-  const source = clean(agent.parentId)
-  const tokens = agentTokens(agent)
-  const duration = agentDurationMs(agent)
   const background = agent.background === true
-  if (role === undefined && model === undefined && activity === undefined && source === undefined && !background && tokens === undefined && duration === undefined) return null
+  if (role === undefined && model === undefined && activity === undefined && !background) {
+    // Only the engine identity is new here; keep the native card untouched.
+    return null
+  }
   return (
-    <div className={css.hover} data-process-hover="agents" data-agent-id={agent.id}>
-      <div className={css.hoverStatus} data-agent-hover-status="">
-        <StateDot state={agentDotState(agent.status)} size={10} />
-        <span>{agentStatusText(agent, t)}</span>
-      </div>
+    <div className={css.hover} data-process-hover="catalog" data-agent-id={agent.id}>
       <div className={css.hoverMeta}>
+        <span className={css.chip}>{t('process.field.engine', { value: processEngineLabel(engine) })}</span>
         {role !== undefined && <span className={css.chip}>{t('process.field.role', { value: role })}</span>}
         {model !== undefined && <span className={css.chip}>{t('process.field.model', { value: model })}</span>}
         {background && <span className={css.chip}>{t('process.background')}</span>}
-        {duration !== undefined && <span className={css.chip}>{t('process.metric.duration', { value: formatDuration(duration) })}</span>}
-        {tokens !== undefined && <span className={css.chip}>{t('process.metric.tokens', { value: formatTokensCompact(tokens) })}</span>}
       </div>
       {activity !== undefined && <div className={css.hoverLine}>{t('process.field.activity', { value: activity })}</div>}
-      {source !== undefined && <div className={css.hoverLine}>{t('process.field.source', { value: source })}</div>}
     </div>
   )
 }
@@ -385,14 +377,6 @@ export function SubagentPanelBody({ agent, t }: { readonly agent: HarnessSubagen
       )}
     </div>
   )
-}
-
-/** Hover slot entry keyed by `harness-agents`. */
-export function SubagentHoverDetails({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode {
-  const snapshot = useProcessSnapshot(observe, sessionId)
-  const agent = snapshot.engine?.subagents?.find(entry => entry.id === itemId)
-  if (agent === undefined) return null
-  return <SubagentHoverBody agent={agent} t={t} />
 }
 
 /** Hover slot entry keyed by `harness-process`. */

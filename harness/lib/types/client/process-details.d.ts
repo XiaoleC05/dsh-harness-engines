@@ -16,17 +16,22 @@ interface ProcessLocaleProps {
 export type ProcessHoverDetailsProps = PropsRuntime<'conversation.session.panel.activity.item.details'> & InjectFace<ProcessDetailsInjected> & ProcessLocaleProps;
 /** Props received by the expanded drawer slot components. */
 export type ProcessDetailsPanelProps = PropsRuntime<'conversation.session.panel.activity.item.content'> & InjectFace<ProcessDetailsInjected> & ProcessLocaleProps;
-/** Compact hover body for the process row: key mode/context/plan facts plus current/recent tool calls. */
+/**
+ * Compact hover body for the process row: only the current/recent tool calls,
+ * which the native hover template does not carry. Mode, context and plan ride
+ * in the template's own description lines, so the body repeats none of them.
+ */
 export declare function ProcessHoverBody({ engine, t, now }: {
     readonly engine: EngineProcessStatus;
     readonly t: ProcessTranslate;
     readonly now?: number;
 }): ReactNode;
-/** Compact hover body for a subagent: localized state, role/model/activity/source and real usage facts. */
-export declare function SubagentHoverBody({ agent, t }: {
-    readonly agent: HarnessSubagent;
-    readonly t: ProcessTranslate;
-}): ReactNode;
+/**
+ * Additive hover body under a native Subagents catalog row: the engine facts
+ * the catalog entry does not carry (engine, role, model, background, activity).
+ * Rows the engine does not report render nothing and keep the native card.
+ */
+export declare function SubagentCatalogEnrichment({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode;
 /** Expanded drawer body for the process row: header facts, context, plan and up to eight tool calls. */
 export declare function ProcessPanelBody({ engine, t, now }: {
     readonly engine: EngineProcessStatus;
@@ -38,8 +43,6 @@ export declare function SubagentPanelBody({ agent, t }: {
     readonly agent: HarnessSubagent;
     readonly t: ProcessTranslate;
 }): ReactNode;
-/** Hover slot entry keyed by `harness-agents`. */
-export declare function SubagentHoverDetails({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode;
 /** Hover slot entry keyed by `harness-process`. */
 export declare function ProcessHoverDetails({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode;
 /** Expanded slot entry keyed by `harness-agents`. */

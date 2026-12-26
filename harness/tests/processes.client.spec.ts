@@ -5,11 +5,11 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SessionPanelActivity } from '@deepseek-ai/dsh-client-ui-session-panel/client'
-import { observeProcesses, processActivity, registerActivities, subagentActivities, type ProcessSnapshot } from '../src/client/processes.ts'
+import { observeProcesses, processActivity, registerActivities, subagentActivities, type ProcessSnapshot, type SubagentBridge } from '../src/client/processes.ts'
 import { contextReadings } from '../src/client/context.ts'
 import { processLocales, translateProcess, type ProcessTranslate } from '../src/client/process-locales.ts'
 import type { EngineProcessStatus, HarnessSubagent } from '../src/preferences.ts'
-import { ProcessDetailsPanel, ProcessHoverDetails, SubagentDetailsPanel, SubagentHoverDetails } from '../src/client/process-details.tsx'
+import { ProcessDetailsPanel, ProcessHoverDetails, SubagentCatalogEnrichment, SubagentDetailsPanel } from '../src/client/process-details.tsx'
 
 const idle: ProcessSnapshot = { engine: null, status: 'idle', error: null, updatedAt: null, retrying: false }
 
@@ -450,6 +450,116 @@ it('maps every subagent status to the native activity status', () => {
   ])
 })
 
+it('skips catalog-listed subagents, dedupes repeats and navigates known child sessions', () => {
+  const engine: EngineProcessStatus = {
+    engine: 'codex', engineName: 'Codex', busy: true, children: 0,
+    subagents: [
+      { id: 'sess-native', name: '原生', status: 'running' },
+      { id: 'engine-internal', name: '桥接', status: 'running', sessionId: 'child-b' } as HarnessSubagent,
+      { id: 'engine-only', name: '本地', status: 'completed' },
+      { id: 'plain', name: '普通', status: 'failed' },
+      { id: 'engine-internal-2', name: '重复', status: 'running', sessionId: 'child-b' } as HarnessSubagent,
+    ],
+  }
+  const opened: string[] = []
+  const bridge: SubagentBridge = {
+    catalogIds: new Set<string>(['sess-native']),
+    sessionIds: new Set<string>(['child-b', 'engine-only']),
+    open: child => { opened.push(child) },
+  }
+  const items = subagentActivities(engine, { t: zhT, bridge, now: 5000, observedAt: () => 1 })
+  expect(items.map(item => [item.id, item.action?.kind])).toEqual([
+    ['engine-internal', 'goto'], ['engine-only', 'goto'], ['plain', 'expand'],
+  ])
+  const goto = items[0]!.action as { readonly kind: 'goto'; readonly onClick: () => void }
+  goto.onClick()
+  expect(opened).toEqual(['child-b'])
+  // Rows keep their full honest details whether or not they navigate.
+  expect(items[2]).toMatchObject({
+    text: '普通', status: 'failed', action: { kind: 'expand' },
+    details: { statusText: '失败', description: ['引擎 · Codex'] },
+  })
+  // Without workspace navigation the same rows stay honest expand-only rows.
+  const honest = subagentActivities(engine, { t: zhT, bridge: { catalogIds: bridge.catalogIds, sessionIds: bridge.sessionIds, open: undefined } })
+  expect(honest.map(item => item.action)).toEqual([{ kind: 'expand' }, { kind: 'expand' }, { kind: 'expand' }])
+  // Without a bridge (older host, tests) every engine agent keeps its own row.
+  expect(subagentActivities(engine, { t: zhT }).map(item => item.id)).toEqual(['sess-native', 'engine-internal', 'engine-only', 'plain'])
+})
+
+it('mirrors the native catalog: covered agents yield, bridged children navigate and list changes re-render', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const id = brandString<SessionId>('bridge')
+  const lock = createSnapshotStore<{ selection: { provider: string } } | null>({ selection: { provider: 'custom' } })
+  const session = {
+    ...createSnapshotStore({ running: false }),
+    projections: { faceOf: () => lock },
+  }
+  const engine = {
+    engine: 'Codex', engineName: 'Codex', busy: false, children: 0,
+    subagents: [{ id: 'child-a', name: '子代理', status: 'running' }],
+  }
+  const call = vi.fn(async () => ({ ok: true, value: structuredClone(engine) }))
+  const opened: string[] = []
+  const catalogRow = { id: 'child-a', mode: 'continuable', label: '子代理' }
+  const listStore = createSnapshotStore({
+    ids: [],
+    byId: { 'child-a': { title: '子代理' } },
+    phase: 'ready', state: 'idle', error: null,
+    projectionsBySession: {
+      [String(id)]: { values: { subagentCatalog: [catalogRow] }, state: 'ready', error: null },
+    },
+  })
+  const workspace = { openSession: (target: unknown) => { opened.push(String(target)) } }
+  const retention = createSnapshotStore(false)
+  const items: SessionPanelActivity[] = []
+  const ctx = {
+    get: (service: string) => service === 'connection' ? { rpc: { call } } : service === 'uiWorkspace' ? workspace : undefined,
+    on: () => () => {},
+    slots: { inject: () => {} },
+    inject: (_keys: string[], apply: (context: unknown) => void) => apply({
+      effect: (run: () => void) => run(),
+      sessionPanelActivities: { register: (entry: SessionPanelActivity) => items.push(entry) },
+    }),
+    sessions: {
+      binding: () => retention.getSnapshot() ? { session } : undefined,
+      retainInfo: () => retention,
+      list: listStore,
+    },
+  } as unknown as Context
+  registerActivities(ctx)
+  const agents = items.find(entry => entry.id === 'harness-agents')!.observe(id)
+  const listener = vi.fn()
+  const stop = agents.subscribe(listener)
+  try {
+    retention.set(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(call).toHaveBeenCalledOnce()
+    // The native Subagents section already lists the catalog entry; ours stays silent.
+    expect(agents.getSnapshot()).toEqual([])
+    // The catalog projection drops the entry: our single honest goto row appears and navigates.
+    listStore.set(current => ({
+      ...current,
+      projectionsBySession: {
+        [String(id)]: { values: { subagentCatalog: [] }, state: 'ready', error: null },
+      },
+    }))
+    expect(listener).toHaveBeenCalled()
+    const row = agents.getSnapshot()[0]!
+    expect(row).toMatchObject({ id: 'child-a', text: '子代理', status: 'running', details: { title: '子代理' } })
+    expect(row.action).toEqual({ kind: 'goto', onClick: expect.any(Function) })
+    ;(row.action as { readonly onClick: () => void }).onClick()
+    expect(opened).toEqual(['child-a'])
+    // The host list losing the session returns the row to an honest expand.
+    listStore.set(current => ({ ...current, byId: {} }))
+    expect(agents.getSnapshot()[0]!.action).toEqual({ kind: 'expand' })
+    expect(opened).toEqual(['child-a'])
+  } finally {
+    stop()
+  }
+  expect(vi.getTimerCount()).toBe(0)
+})
+
 it('projects the engine process with current-tool text, active-only stop and real usage', () => {
   const stop = vi.fn(async () => true)
   const running: EngineProcessStatus = {
@@ -559,13 +669,13 @@ it('registers hover/details and expanded/content slots for both activity ids wit
   expect(slots.map(slot => [slot.name, slot.options.key, slot.options.locale ?? null])).toEqual([
     ['conversation.session.panel.activity.icon', 'harness-agents', null],
     ['conversation.session.panel.activity.icon', 'harness-process', null],
-    ['conversation.session.panel.activity.item.details', 'harness-agents', 'harness'],
     ['conversation.session.panel.activity.item.details', 'harness-process', 'harness'],
+    ['conversation.session.panel.activity.item.details', 'subagents', 'harness'],
     ['conversation.session.panel.activity.item.content', 'harness-agents', 'harness'],
     ['conversation.session.panel.activity.item.content', 'harness-process', 'harness'],
   ])
   const detailComponents = slots.filter(slot => slot.name === 'conversation.session.panel.activity.item.details')
-  expect(detailComponents.map(slot => slot.component)).toEqual([SubagentHoverDetails, ProcessHoverDetails])
+  expect(detailComponents.map(slot => slot.component)).toEqual([ProcessHoverDetails, SubagentCatalogEnrichment])
   const contentComponents = slots.filter(slot => slot.name === 'conversation.session.panel.activity.item.content')
   expect(contentComponents.map(slot => slot.component)).toEqual([SubagentDetailsPanel, ProcessDetailsPanel])
   for (const slot of [...detailComponents, ...contentComponents]) {
@@ -576,4 +686,19 @@ it('registers hover/details and expanded/content slots for both activity ids wit
     expect(typeof source.subscribe).toBe('function')
     expect(typeof source.refresh).toBe('function')
   }
+})
+
+it('leaves the Environment section to the native panel and registers no environment rows of its own', () => {
+  const injectedNames: string[] = []
+  const ctx = {
+    slots: { inject: (name: string) => { injectedNames.push(name) }, register: () => () => {} },
+    get: () => undefined,
+    inject: (_keys: string[], apply: (context: unknown) => void) => apply({
+      effect: (run: () => void) => run(),
+      sessionPanelActivities: { register: () => () => {} },
+    }),
+  } as unknown as Context
+  registerActivities(ctx)
+  expect(injectedNames).not.toContain('conversation.session.panel.environment.row')
+  expect(injectedNames).not.toContain('conversation.session.panel.section')
 })

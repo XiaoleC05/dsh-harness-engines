@@ -57,6 +57,12 @@ export declare function processStatusText(engine: EngineProcessStatus, t: Proces
 export declare function processDescription(engine: EngineProcessStatus, t: ProcessTranslate): string[];
 /** Short display name of a subagent, preferring its real name and role. */
 export declare function agentTitle(agent: HarnessSubagent): string;
+/**
+ * Child session id a subagent resolves to: the bridged `sessionId` field when
+ * the host reports one, else the agent id itself. Only ids that also appear in
+ * the host session list are navigable; engine-internal ids stay expand-only.
+ */
+export declare function childSessionIdOf(agent: HarnessSubagent): string;
 /** Localized subagent status label. */
 export declare function agentStatusLabel(agent: HarnessSubagent, t: ProcessTranslate): string;
 /** Whether a subagent reached a settled status. */

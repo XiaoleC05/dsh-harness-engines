@@ -38,6 +38,21 @@ export interface ActivityProjectionOptions {
     readonly observedAt?: (id: string) => number | undefined;
     /** Stop callback attached only while the process is active. */
     readonly stop?: () => Promise<boolean>;
+    /** Host sub-session facts; absent when the host bridge is unavailable, keeping every row expand-only. */
+    readonly bridge?: SubagentBridge | undefined;
+}
+/**
+ * Host sub-session facts used to align engine subagents with the native
+ * Subagents section: rows the native catalog already lists are not repeated,
+ * and engine subagents resolving to a known child session navigate there.
+ */
+export interface SubagentBridge {
+    /** Child session ids the native catalog projection lists for this session. */
+    readonly catalogIds: ReadonlySet<string>;
+    /** Session ids the host session list currently knows. */
+    readonly sessionIds: ReadonlySet<string>;
+    /** Open a child session in the main conversation; absent when navigation is unavailable. */
+    readonly open: ((childSessionId: string) => void) | undefined;
 }
 /** Project the engine's subagents into native session-panel activity items. */
 export declare function subagentActivities(engine: EngineProcessStatus, options?: ActivityProjectionOptions): SessionPanelActivityItem[];

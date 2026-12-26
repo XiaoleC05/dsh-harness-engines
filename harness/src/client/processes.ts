@@ -2,6 +2,7 @@
 import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
+import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
 import { IconAgentsOutlineRegular, IconTerminalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionPanelActivity, SessionPanelActivityItem, SessionPanelActivityItemDetails, SessionPanelActivityItemUsage } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { SETTINGS_CHANNEL, type EngineProcessStatus, type HarnessSubagent } from '../preferences.ts'
@@ -10,9 +11,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from './route.ts'
 import type {} from './projections.ts'
 import { NS } from './locales.ts'
-import { ProcessDetailsPanel, ProcessHoverDetails, SubagentDetailsPanel, SubagentHoverDetails, type ProcessDetailsInjected } from './process-details.tsx'
+import { ProcessDetailsPanel, ProcessHoverDetails, SubagentCatalogEnrichment, SubagentDetailsPanel, type ProcessDetailsInjected } from './process-details.tsx'
 import {
-  agentDescription, agentStatusText, agentTitle, agentUsage, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel,
+  agentDescription, agentStatusText, agentTitle, agentUsage, childSessionIdOf, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel,
   processStatusText, realNumber, toolTitle, validTime,
 } from './process-details-model.ts'
 import { translateProcessZh, type ProcessTranslate } from './process-locales.ts'
@@ -269,13 +270,37 @@ export interface ActivityProjectionOptions {
   readonly observedAt?: (id: string) => number | undefined
   /** Stop callback attached only while the process is active. */
   readonly stop?: () => Promise<boolean>
+  /** Host sub-session facts; absent when the host bridge is unavailable, keeping every row expand-only. */
+  readonly bridge?: SubagentBridge | undefined
+}
+
+/**
+ * Host sub-session facts used to align engine subagents with the native
+ * Subagents section: rows the native catalog already lists are not repeated,
+ * and engine subagents resolving to a known child session navigate there.
+ */
+export interface SubagentBridge {
+  /** Child session ids the native catalog projection lists for this session. */
+  readonly catalogIds: ReadonlySet<string>
+  /** Session ids the host session list currently knows. */
+  readonly sessionIds: ReadonlySet<string>
+  /** Open a child session in the main conversation; absent when navigation is unavailable. */
+  readonly open: ((childSessionId: string) => void) | undefined
 }
 
 /** Project the engine's subagents into native session-panel activity items. */
 export function subagentActivities(engine: EngineProcessStatus, options: ActivityProjectionOptions = {}): SessionPanelActivityItem[] {
   const t = options.t ?? translateProcessZh
   const now = options.now ?? Date.now()
-  return (engine.subagents ?? []).map((agent): SessionPanelActivityItem => {
+  const bridge = options.bridge
+  const items: SessionPanelActivityItem[] = []
+  const seen = new Set<string>()
+  for (const agent of engine.subagents ?? []) {
+    const child = childSessionIdOf(agent)
+    // The native Subagents section renders catalog entries itself; a second row would repeat it.
+    if (bridge !== undefined && bridge.catalogIds.has(child)) continue
+    if (seen.has(child)) continue
+    seen.add(child)
     const text = agentTitle(agent)
     const time = validTime(agent.startedAt) ?? validTime(agent.finishedAt) ?? options.observedAt?.(agent.id) ?? now
     const usage = agentUsage(agent)
@@ -285,15 +310,19 @@ export function subagentActivities(engine: EngineProcessStatus, options: Activit
       description: agentDescription(engine, agent, t),
       ...(usage === undefined ? {} : { usage }),
     }
-    return {
+    // A real child session the host knows navigates there; without one the row stays an honest expand.
+    const open = bridge?.open
+    const navigable = open !== undefined && bridge !== undefined && bridge.sessionIds.has(child)
+    items.push({
       id: agent.id,
       text,
       status: agentStatus[agent.status],
       time,
-      action: { kind: 'expand' },
+      ...(navigable ? { action: { kind: 'goto', onClick: () => { open(child) } } } : { action: { kind: 'expand' } }),
       details,
-    }
-  })
+    })
+  }
+  return items
 }
 
 /** Project the engine process into its single native session-panel activity item. */
@@ -335,11 +364,17 @@ type ActivityRows = (
   stop: () => Promise<boolean>,
   t: ProcessTranslate,
   observedAt: (id: string) => number,
+  bridge: SubagentBridge | undefined,
 ) => readonly SessionPanelActivityItem[]
 
 interface ActivityLocale {
   bind?(namespace: string): (key: string, params?: Record<string, unknown>) => string
   getSnapshot?(): { readonly revision?: number } | undefined
+}
+
+/** Structural face of the workspace navigation service, kept optional for tests and older hosts. */
+interface WorkspaceNavigationFace {
+  readonly openSession?: (target: unknown) => void
 }
 
 function readLocale(ctx: Context): ActivityLocale | undefined {
@@ -350,6 +385,38 @@ function readLocale(ctx: Context): ActivityLocale | undefined {
   }
 }
 
+function readHostList(ctx: Context): ObservableSnapshot<SessionListState> | undefined {
+  try {
+    const list = (ctx.sessions as { list?: ObservableSnapshot<SessionListState> } | undefined)?.list
+    return list !== undefined && typeof list.getSnapshot === 'function' && typeof list.subscribe === 'function' ? list : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function readWorkspace(ctx: Context): WorkspaceNavigationFace | undefined {
+  try {
+    const workspace = ctx.get('uiWorkspace') as WorkspaceNavigationFace | undefined
+    return workspace !== undefined && typeof workspace.openSession === 'function' ? workspace : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Build the bridge from one host-list snapshot; without navigation the rows stay expand-only. */
+function bridgeOf(sessionId: SessionId, list: SessionListState | undefined, workspace: WorkspaceNavigationFace | undefined): SubagentBridge | undefined {
+  if (list === undefined) return undefined
+  const catalogIds = new Set<string>()
+  for (const entry of list.projectionsBySession[sessionId]?.values.subagentCatalog ?? []) {
+    if (typeof entry?.id === 'string') catalogIds.add(entry.id)
+  }
+  return {
+    catalogIds,
+    sessionIds: new Set(Object.keys(list.byId ?? {})),
+    open: workspace === undefined ? undefined : childSessionId => { workspace.openSession?.(childSessionId) },
+  }
+}
+
 function observeActivity(ctx: Context, rows: ActivityRows): SessionPanelActivity['observe'] {
   return sessionId => {
     const source = observeProcesses(ctx, sessionId)
@@ -357,9 +424,11 @@ function observeActivity(ctx: Context, rows: ActivityRows): SessionPanelActivity
       const connection = ctx.get('connection') as ConnectionHandle
       return (await connection.rpc.call(SETTINGS_CHANNEL, 'stop', sessionId)).ok
     }
+    const hostList = readHostList(ctx)
     let previous: EngineProcessStatus | null = null
     let previousRevision: number | undefined
     let revisionInitialized = false
+    let previousListSnapshot: SessionListState | undefined
     let items: readonly SessionPanelActivityItem[] = []
     const firstSeen = new Map<string, number>()
     const observedAt = (id: string): number => {
@@ -383,15 +452,26 @@ function observeActivity(ctx: Context, rows: ActivityRows): SessionPanelActivity
       }
     }
     return {
-      subscribe: source.subscribe,
+      subscribe: listener => {
+        const offSource = source.subscribe(listener)
+        const offList = hostList?.subscribe(listener)
+        return () => {
+          offSource()
+          offList?.()
+        }
+      },
       getSnapshot() {
         const { engine } = source.getSnapshot()
+        const listSnapshot = hostList?.getSnapshot()
         const nextRevision = revision()
-        if (engine !== previous || !revisionInitialized || nextRevision !== previousRevision) {
+        if (engine !== previous || !revisionInitialized || nextRevision !== previousRevision || listSnapshot !== previousListSnapshot) {
           previous = engine
           previousRevision = nextRevision
           revisionInitialized = true
-          items = engine ? rows(engine, stop, translator(), observedAt) : []
+          previousListSnapshot = listSnapshot
+          items = engine
+            ? rows(engine, stop, translator(), observedAt, bridgeOf(sessionId, listSnapshot, readWorkspace(ctx)))
+            : []
         }
         return items
       },
@@ -404,7 +484,7 @@ export function registerActivities(ctx: Context): void {
     {
       // Mirror the native 子智能体 and 后台任务 sections; raw tool calls stay in the transcript.
       id: 'harness-agents', title: () => '子智能体', order: 205,
-      observe: observeActivity(ctx, (engine, _stop, t, observedAt) => subagentActivities(engine, { t, observedAt })),
+      observe: observeActivity(ctx, (engine, _stop, t, observedAt, bridge) => subagentActivities(engine, { t, observedAt, bridge })),
     },
     {
       id: 'harness-process', title: () => '后台任务', order: 305, uncounted: true,
@@ -425,11 +505,12 @@ export function registerActivities(ctx: Context): void {
   }
   const injectDetails = (): ProcessDetailsInjected => ({ observe: sessionId => observeProcesses(ctx, sessionId) })
   ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
-    name: 'conversation.session.panel.activity.item.details', key: 'harness-agents', locale: NS, inject: injectDetails,
-  }, SubagentHoverDetails))
-  ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
     name: 'conversation.session.panel.activity.item.details', key: 'harness-process', locale: NS, inject: injectDetails,
   }, ProcessHoverDetails))
+  // The native Subagents section renders the catalog rows; this adds only the engine facts it lacks.
+  ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
+    name: 'conversation.session.panel.activity.item.details', key: 'subagents', locale: NS, inject: injectDetails,
+  }, SubagentCatalogEnrichment))
   ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
     name: 'conversation.session.panel.activity.item.content', key: 'harness-agents', locale: NS, inject: injectDetails,
   }, SubagentDetailsPanel))

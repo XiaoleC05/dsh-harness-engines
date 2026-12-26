@@ -6,10 +6,12 @@
 import { createHash } from 'node:crypto';
 import { brandString } from '@deepseek-ai/dsh-brand';
 import { appendHostRecord, resolveCredentialValue } from "./host.js";
-import { beginExternalTool, currentStep, summarizeToolDetail, waitForSnapshot } from "./native-tools.js";
+import { currentStep, summarizeToolDetail, waitForSnapshot } from "./native-tools.js";
+import { EngineTurnStream } from "./engine-stream.js";
+import { SubagentSessionBridge } from "./subagent-sessions.js";
 import { applyStepRecord, applyTurnUsage, emptyTurnStats, harnessStepRecord, HARNESS_STEP_RECORD, HARNESS_TURN_RECORD, } from "./stats.js";
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
-import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
+import { isAgentLoopRequest, LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { HarnessEngineError, stepFailure } from "./error.js";
 import { renderCapabilitySkills } from "./capability-policy.js";
 import { formatContextWindow } from "./context-window.js";
@@ -113,135 +115,9 @@ function engineNotice(displayName, mcpMounted) {
         tools,
     ].join('\n');
 }
-/** Chunks produced by engine callbacks, drained by the adapter stream in order. */
-class ChunkQueue {
-    items = [];
-    wake;
-    ended = false;
-    failure;
-    push(chunk) {
-        if (this.ended)
-            return;
-        this.items.push(chunk);
-        this.notify();
-    }
-    close() {
-        this.ended = true;
-        this.notify();
-    }
-    fail(error) {
-        if (this.ended)
-            return;
-        this.failure = { error };
-        this.ended = true;
-        this.notify();
-    }
-    async *drain() {
-        while (true) {
-            const next = this.items.shift();
-            if (next !== undefined) {
-                yield next;
-                continue;
-            }
-            if (this.ended) {
-                if (this.failure !== undefined)
-                    throw this.failure.error;
-                return;
-            }
-            this.wake = Promise.withResolvers();
-            await this.wake.promise;
-        }
-    }
-    notify() {
-        const wake = this.wake;
-        this.wake = undefined;
-        wake?.resolve();
-    }
-}
-/**
- * Assemble engine events into native assistant blocks: consecutive text or reasoning fragments share one block.
- * Tool calls are recorded separately as observation events, never as model tool-call chunks.
- */
-class TurnWriter {
-    push;
-    index = -1;
-    open;
-    blocks = 0;
-    usage;
-    toolOutput = false;
-    constructor(push) {
-        this.push = push;
-    }
-    write(event) {
-        switch (event.kind) {
-            case 'text':
-                this.append('text', event.text);
-                return;
-            case 'reasoning':
-                this.append('reasoning', event.text);
-                return;
-            case 'tool':
-                this.toolOutput = true;
-                return;
-            case 'step':
-                return;
-            case 'usage':
-                if (event.usage !== undefined)
-                    this.usage = event.usage;
-                return;
-            default: {
-                const unknown = event;
-                throw new Error(`harness: unknown engine event ${JSON.stringify(unknown)}`);
-            }
-        }
-    }
-    finish(outcome, engineName) {
-        this.closeBlock();
-        if (this.usage !== undefined)
-            this.push({ type: 'usage', usage: this.usage });
-        switch (outcome.kind) {
-            case 'completed':
-                this.push(this.blocks === 0 && !this.toolOutput
-                    ? { type: 'finish', reason: { kind: 'error', failure: { message: `${engineName} ended the turn without output`, code: 'EMPTY_RESPONSE' } } }
-                    : { type: 'finish', reason: { kind: 'stop' } });
-                return;
-            case 'max-tokens':
-                this.push({ type: 'finish', reason: { kind: 'max-tokens' } });
-                return;
-            case 'cancelled':
-                this.push({ type: 'finish', reason: { kind: 'aborted', failure: { message: `${engineName} turn cancelled`, code: 'ABORTED' } } });
-                return;
-            case 'failed':
-                this.push({ type: 'finish', reason: { kind: 'error', failure: { message: outcome.message, code: outcome.code } } });
-                return;
-            default: {
-                const unknown = outcome;
-                throw new Error(`harness: unknown engine turn outcome ${JSON.stringify(unknown)}`);
-            }
-        }
-    }
-    append(type, text) {
-        if (text.length === 0)
-            return;
-        if (this.open?.type !== type) {
-            this.closeBlock();
-            this.index += 1;
-            this.open = { type, text: '' };
-            this.push({ type: 'block-start', index: this.index, blockType: type });
-        }
-        this.open.text += text;
-        this.push(type === 'text'
-            ? { type: 'text-delta', index: this.index, text }
-            : { type: 'reasoning-delta', index: this.index, text });
-    }
-    closeBlock() {
-        const open = this.open;
-        if (open === undefined)
-            return;
-        this.open = undefined;
-        this.blocks += 1;
-        this.push({ type: 'block-end', index: this.index, block: { type: open.type, text: open.text } });
-    }
+/** Latest real user input id, ignoring the empty runtime-context continuation that only opens a native step. */
+function lastUserId(messages) {
+    return messages.findLast(message => message.role === 'user' && message.source?.kind !== 'runtime-context')?.id;
 }
 function safeTitle(value) {
     return value.replace(/(bearer\s+|(?:api[_-]?key|token|secret|password)[\s"']*[:=][\s"']*)[^\s&"',}]+/giu, '$1***')
@@ -274,10 +150,13 @@ export class EngineRoute {
     adapter;
     entries = new Map();
     pending = new Map();
+    /** Engine turns waiting for or consuming their host-driven native steps. */
+    runs = new Map();
     active = new Map();
     turnInfo = new Map();
     closing = false;
     untrackedCalls = 0;
+    subagentSessions;
     /**
      * @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
      * @param engine - validated engine registration.
@@ -294,6 +173,8 @@ export class EngineRoute {
         this.auxiliaryFallback = auxiliaryFallback;
         this.policy = policy;
         this.adapter = new EngineRouteAdapter(this);
+        this.subagentSessions = new SubagentSessionBridge(ctx, engine.id);
+        ctx.effect(() => () => this.subagentSessions.dispose(), `harness.subagents(${engine.id})`);
     }
     answerMode(agent) {
         return answerModePolicy(this.ctx, agent);
@@ -304,6 +185,8 @@ export class EngineRoute {
         if (entry === undefined)
             return null;
         const { childCount, subagents, contextWindow: reportedWindow, contextUsed, mode, modes, plan } = entry.conversation;
+        // Durable read-only children are created lazily for reported engine subagents; status never waits on I/O.
+        this.subagentSessions.observe(entry.agent, subagents);
         const binding = this.records.bindingOf(entry.agent.session);
         const contextWindow = reportedWindow ?? this.engine.routes[binding?.provider ?? '']?.models.find(model => model.id === binding?.model)?.contextWindow;
         const capabilities = ['steer', 'compact', 'setMode'].filter(key => typeof entry.conversation[key] === 'function');
@@ -328,7 +211,12 @@ export class EngineRoute {
             ...plan?.length ? { plan } : {},
             ...mode ? { mode } : {},
             ...modes?.length ? { modes } : {},
-            ...subagents === undefined ? {} : { subagents: subagents.map(pickSubagent) },
+            ...subagents === undefined ? {} : {
+                subagents: subagents.map(agent => ({
+                    ...pickSubagent(agent),
+                    sessionId: this.subagentSessions.childIdOf(entry.agent.id, agent.id),
+                })),
+            },
             ...contextUsed === undefined ? {} : { contextUsed },
             ...contextWindow === undefined ? {} : { contextWindow },
         };
@@ -386,50 +274,113 @@ export class EngineRoute {
             yield* this.auxiliary(options);
             return;
         }
-        const queue = new ChunkQueue();
+        const loopRequest = isAgentLoopRequest(options);
+        const existing = loopRequest ? this.runs.get(agent.id) : undefined;
+        if (existing !== undefined && existing.agent === agent && existing.stream.awaitingStep) {
+            // The host loop asks the same route for the next native step after the continuation was queued.
+            if (options.signal !== undefined) {
+                if (options.signal.aborted)
+                    existing.controller.abort(options.signal.reason);
+                else
+                    options.signal.addEventListener('abort', () => existing.controller.abort(options.signal?.reason), { once: true });
+            }
+            // The host loop's next request may repeat its catalog capacity; keep the engine-reported window.
+            const entry = this.entries.get(agent.id);
+            if (entry !== undefined && entry.agent === agent)
+                this.reflectContext(agent.session, options, entry.conversation.contextWindow);
+            // A real steer claimed into this continuation step must still reach a fresh engine turn afterwards.
+            if (lastUserId(options.messages) !== existing.lastUserId)
+                existing.stream.requestAnotherStep();
+            yield* this.drainRun(agent, existing);
+            return;
+        }
         const controller = new AbortController();
         const signal = options.signal === undefined
             ? controller.signal
             : AbortSignal.any([options.signal, controller.signal]);
-        // One process can serve only one turn at a time. Read its delivery cursor after the preceding turn settles.
+        const native = new Set();
+        const hostStep = currentStep(agent.session);
+        // A new engine turn opened by native steering inside an existing host turn keeps the legacy
+        // one-step shape so the steer stays a separate host step; ordinary turns map every round.
+        const steered = loopRequest && hostStep !== undefined && hostStep.step > 1;
+        const stream = new EngineTurnStream({
+            agent, session: agent.session, engineId: this.engine.id, engineName: name, signal,
+            ...options.signal === undefined ? {} : { hostSignal: options.signal },
+            subscribeSessionEvent: listener => this.ctx.on('session/event', (session, event) => {
+                if (session === agent.session)
+                    listener(event);
+            }),
+            isNative: callId => native.has(callId),
+            mode: loopRequest && !steered ? 'steps' : 'aggregate',
+            hasPendingUserInput: () => agent.inbox.nextStep.some(message => message.source.kind !== 'runtime-context'),
+        });
+        const active = { agent, stream, controller, native, signal, lastUserId: lastUserId(options.messages) };
+        if (loopRequest && !steered)
+            this.runs.set(agent.id, active);
+        // One process can serve only one engine turn at a time; its steps are separate adapter streams of this run.
         const prior = this.pending.get(agent.id) ?? Promise.resolve();
         const work = prior.then(async () => {
-            signal.throwIfAborted();
+            if (signal.aborted) {
+                // A queued turn cancelled before its engine accepted the input settles only its own stream.
+                stream.finish({ kind: 'cancelled' });
+                return;
+            }
             if (this.closing || this.ctx.agents.get(agent.id) !== agent) {
                 throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${name} is no longer available for this session.`);
             }
             this.active.set(agent, controller);
             try {
-                await this.runTurn(agent, options, queue, signal);
+                await this.runTurn(agent, options, signal, active);
             }
             finally {
                 this.active.delete(agent);
             }
-        }).then(() => queue.close(), (error) => queue.fail(error));
-        this.pending.set(agent.id, work);
-        void work.then(() => {
-            if (this.pending.get(agent.id) === work)
-                this.pending.delete(agent.id);
+        }).then(() => undefined, (error) => {
+            stream.fail(error);
         });
-        // A queued request can be cancelled without interrupting the preceding turn.
+        this.pending.set(agent.id, work);
+        // A queued request can be cancelled without interrupting the preceding engine turn.
         const onAbort = () => {
             if (this.active.get(agent) !== controller)
-                queue.fail(signal.reason);
+                stream.finish({ kind: 'cancelled' });
         };
         signal.addEventListener('abort', onAbort, { once: true });
         if (signal.aborted)
             onAbort();
+        void work.then(() => {
+            signal.removeEventListener('abort', onAbort);
+            if (this.pending.get(agent.id) === work)
+                this.pending.delete(agent.id);
+            if (stream.done && (stream.currentAttached || signal.aborted))
+                this.releaseRun(agent, active);
+        });
+        yield* this.drainRun(agent, active);
+    }
+    /** Attach the next native step of one engine turn and relay its chunks to the host loop. */
+    async *drainRun(agent, active) {
+        const chunks = active.stream.take();
+        if (chunks === undefined) {
+            throw stepFailure('HARNESS_ENGINE_UNAVAILABLE', `${this.engine.displayName} produced no further model step for this session.`);
+        }
+        let completed = false;
         try {
-            yield* queue.drain();
+            yield* chunks;
+            completed = true;
         }
         finally {
-            signal.removeEventListener('abort', onAbort);
-            queue.close();
-            if (this.active.get(agent) === controller || this.pending.get(agent.id) === work)
-                controller.abort();
+            // Closing the generator before its round finished means the consumer abandoned the turn.
+            if (!completed)
+                active.controller.abort();
+            const stream = active.stream;
+            if (stream.done && (stream.currentAttached || active.signal.aborted))
+                this.releaseRun(agent, active);
         }
     }
-    async runTurn(agent, options, queue, signal) {
+    releaseRun(agent, active) {
+        if (this.runs.get(agent.id) === active)
+            this.runs.delete(agent.id);
+    }
+    async runTurn(agent, options, signal, active) {
         const name = this.engine.displayName;
         const policy = this.answerMode(agent);
         if (policy.restricted) {
@@ -467,8 +418,7 @@ export class EngineRoute {
         let totals;
         let costUsd;
         let status = 'failed';
-        const native = new Set();
-        const toolRecords = new Map();
+        const native = active.native;
         let opened;
         const host = currentStep(agent.session) ?? { turn: 0, step: ++this.untrackedCalls };
         const turnNumber = host.turn;
@@ -499,7 +449,7 @@ export class EngineRoute {
             signal.throwIfAborted();
             const conversation = entry.conversation;
             this.reflectContext(agent.session, options, conversation.contextWindow);
-            const writer = new TurnWriter((chunk) => { queue.push(chunk); });
+            const run = active.stream;
             const outcome = await conversation.turn({
                 content: input.content,
                 text: input.content.filter(part => typeof part === 'string'),
@@ -533,7 +483,6 @@ export class EngineRoute {
                                 this.ctx.logger.warn('harness: 记录步骤统计失败 %o', error);
                             }
                         }
-                        return;
                     }
                     if ((event.kind === 'text' || event.kind === 'reasoning') && event.text)
                         firstMs ??= Date.now() - started;
@@ -552,6 +501,7 @@ export class EngineRoute {
                         if (event.turnUsage !== undefined)
                             finalTurnUsage = event.turnUsage;
                     }
+                    let emittedTitle;
                     if (event.kind === 'tool') {
                         const id = event.callId;
                         const previous = entry.tools.get(id);
@@ -560,6 +510,7 @@ export class EngineRoute {
                         if ((previous?.status === 'completed' || previous?.status === 'failed') && !terminal)
                             return;
                         const title = safeTitle(event.title || previous?.title || event.toolKind || '工具');
+                        emittedTitle = title;
                         if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title))
                             native.add(id);
                         const detail = event.detail;
@@ -586,32 +537,20 @@ export class EngineRoute {
                         });
                         if (entry.tools.size > 64)
                             entry.tools.delete(entry.tools.keys().next().value);
-                        if (!native.has(id)) {
-                            let record = toolRecords.get(id);
-                            if (record === undefined) {
-                                record = beginExternalTool(agent.session, this.engine.id, {
-                                    callId: id, title, status: event.status,
-                                    engineName: this.engine.displayName,
-                                    ...event.toolKind === undefined ? {} : { toolKind: event.toolKind },
-                                    ...detail === undefined ? {} : { detail },
-                                });
-                                if (record !== undefined)
-                                    toolRecords.set(id, record);
-                            }
-                            if (terminal)
-                                record?.finish(event.status, detail);
-                            else if (detail !== undefined)
-                                record?.update(detail);
-                        }
                     }
-                    writer.write(event);
+                    run.emit(event.kind === 'tool' ? { ...event, title: emittedTitle ?? event.title } : event);
                 },
                 ask: questions => this.ask(agent, questions, signal),
                 decide: request => this.decide(agent, request, signal),
             });
-            status = outcome.kind;
+            const effective = signal.aborted && outcome.kind !== 'completed' ? { kind: 'cancelled' } : outcome;
+            status = effective.kind;
             this.reflectContext(agent.session, options, conversation.contextWindow);
-            writer.finish(outcome, name);
+            run.finish(effective);
+        }
+        catch (error) {
+            active.stream.fail(error);
+            throw error;
         }
         finally {
             const finalStats = stepNumber === 0
@@ -627,8 +566,6 @@ export class EngineRoute {
             this.records.report?.(row);
             if (opened) {
                 // Close interrupted cards so no tool stays running after its turn settles.
-                for (const record of toolRecords.values())
-                    record.finish(status === 'completed' ? 'completed' : 'failed');
                 for (const [id, tool] of opened.tools) {
                     if (tool.status === 'pending' || tool.status === 'in_progress') {
                         opened.tools.set(id, { ...tool, status: status === 'completed' ? 'completed' : 'failed', finishedAt: Date.now() });
@@ -678,7 +615,50 @@ export class EngineRoute {
             this.entries.delete(entry.agent.id);
         if (entry.idle !== undefined)
             clearTimeout(entry.idle);
-        await entry.conversation.close();
+        let failure;
+        let failed = false;
+        try {
+            // Keep the child transcript listener attached while the adapter closes: it may settle live
+            // child flights during close(), and those terminal events must reach the bridge first.
+            await entry.conversation.close();
+        }
+        catch (error) {
+            failed = true;
+            failure = error;
+        }
+        try {
+            await this.waitForConversationClosed(entry.conversation.closed);
+        }
+        catch { /* conversation.closed is a settlement signal, not a cleanup failure */ }
+        try {
+            entry.unsubscribe?.();
+        }
+        catch { /* adapter teardown is best effort */ }
+        entry.unsubscribe = undefined;
+        try {
+            await this.subagentSessions.finalizeParent(entry.agent);
+        }
+        catch (error) {
+            this.ctx.logger.warn(`harness ${this.engine.id}: finalizing child transcripts failed: %o`, error);
+        }
+        if (failed)
+            throw failure;
+    }
+    /** Give an adapter's own closed callbacks one bounded turn to emit terminal child events. */
+    waitForConversationClosed(closed) {
+        return new Promise(resolve => {
+            let settled = false;
+            const finish = () => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+            };
+            const timer = setTimeout(finish, 500);
+            timer.unref();
+            void Promise.resolve(closed).then(finish, finish);
+        });
     }
     scheduleIdle(agent) {
         const entry = this.entries.get(agent.id);
@@ -771,7 +751,18 @@ export class EngineRoute {
             await endpoint?.close();
             throw error;
         }
-        const entry = { agent, conversation, cwd, idle: undefined, tools: new Map() };
+        let unsubscribe;
+        if (typeof conversation.observeSubagentSessions === 'function') {
+            try {
+                unsubscribe = conversation.observeSubagentSessions(event => {
+                    this.subagentSessions.ingest(agent, event);
+                });
+            }
+            catch (error) {
+                this.ctx.logger.warn(`harness ${this.engine.id}: read-only subagent transcript channel unavailable: ${error instanceof Error ? error.message : String(error)}`);
+            }
+        }
+        const entry = { agent, conversation, cwd, idle: undefined, tools: new Map(), unsubscribe };
         this.entries.set(agent.id, entry);
         void conversation.closed.then(() => {
             if (this.entries.get(agent.id) !== entry)
@@ -779,6 +770,20 @@ export class EngineRoute {
             this.entries.delete(agent.id);
             if (entry.idle !== undefined)
                 clearTimeout(entry.idle);
+            // An externally closed conversation may still be finishing its own settlement callbacks;
+            // detach only after those synchronous/microtask events have had a chance to reach the bridge.
+            queueMicrotask(() => {
+                if (entry.unsubscribe === undefined)
+                    return;
+                try {
+                    entry.unsubscribe();
+                }
+                catch { /* adapter teardown is best effort */ }
+                entry.unsubscribe = undefined;
+                void this.subagentSessions.finalizeParent(agent).catch((error) => {
+                    this.ctx.logger.warn(`harness ${this.engine.id}: finalizing child transcripts failed: %o`, error);
+                });
+            });
         });
         return entry;
     }

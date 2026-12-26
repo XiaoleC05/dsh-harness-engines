@@ -8,7 +8,7 @@ import type { EngineProcessStatus, EngineTool } from '../src/preferences.ts'
 import type { ProcessSnapshot, ProcessSource } from '../src/client/processes.ts'
 import { translateProcess, type ProcessTranslate } from '../src/client/process-locales.ts'
 import {
-  ProcessDetailsPanel, ProcessHoverDetails, SubagentDetailsPanel, SubagentHoverDetails,
+  ProcessDetailsPanel, ProcessHoverDetails, SubagentCatalogEnrichment, SubagentDetailsPanel,
 } from '../src/client/process-details.tsx'
 
 const t: ProcessTranslate = (key, params) => translateProcess('zh', key, params)
@@ -55,7 +55,7 @@ const richTools: EngineTool[] = [
   { id: 'old', title: '很旧的工具', kind: 'read', summary: 'old.txt', status: 'completed', startedAt: 10_000, finishedAt: 11_000, outputPreview: 'old' },
 ]
 
-it('renders process hover details with current/recent tools, plan, context and mode, and hides empty blocks', () => {
+it('renders process hover details with additive tool lists only, leaving mode/context/plan to the native template', () => {
   vi.useFakeTimers()
   vi.setSystemTime(100_000)
   const engine: EngineProcessStatus = {
@@ -67,11 +67,12 @@ it('renders process hover details with current/recent tools, plan, context and m
   expect(observe).toHaveBeenCalledWith(sessionId)
   const root = container.querySelector('[data-process-hover="process"]')!
   expect(root).not.toBeNull()
-  expect(root.textContent).toContain('模式 · work')
-  expect(root.textContent).toContain('上下文 · 32K / 200K')
-  expect(root.querySelector('[data-process-hover-plan]')?.textContent).toContain('计划')
-  expect(root.querySelector('[data-process-hover-plan]')?.textContent).toContain('检查代码')
-  expect(root.querySelector('[data-process-hover-plan]')?.textContent).toContain('运行测试')
+  // The native hover template already renders mode/context/plan from the item details.
+  expect(root.textContent).not.toContain('模式 · work')
+  expect(root.textContent).not.toContain('上下文 · 32K / 200K')
+  expect(root.textContent).not.toContain('检查代码')
+  expect(root.querySelector('[data-process-hover-plan]')).toBeNull()
+  expect(root.querySelector('[data-process-hover-context]')).toBeNull()
   const current = root.querySelector('[data-process-hover-group="current"]')!
   expect(current.textContent).toContain('当前工具')
   const run = current.querySelector('[data-process-hover-tool="run"]')!
@@ -108,45 +109,44 @@ it('renders process hover details with current/recent tools, plan, context and m
   expect(render(<ProcessHoverDetails {...hoverProps('other', observe)} />).container.innerHTML).toBe('')
 })
 
-it('renders subagent hover metadata, state and usage only when reported', () => {
+it('adds only engine facts the native subagent catalog row lacks, and renders nothing without them', () => {
   const engine: EngineProcessStatus = {
-    engine: 'codex', busy: true, children: 3, subagents: [
+    engine: 'codex', engineName: 'Codex CLI', busy: true, children: 3, subagents: [
       {
         id: 'review', name: '审阅', role: 'reviewer', model: 'gpt-5', status: 'completed', startedAt: 1000, finishedAt: 4500,
         tokens: 800, background: true, parentId: 'root-agent', lastActivity: '检查 diff',
       },
       { id: 'bare', name: '裸代理', status: 'running' },
-      { id: 'wait', role: 'explorer', status: 'waiting', startedAt: 1000 },
+      { id: 'plain', status: 'running' },
     ],
   }
   const { observe } = observeFor(engine)
-  const view = render(<SubagentHoverDetails {...hoverProps('review', observe)} />)
-  const root = view.container.querySelector('[data-process-hover="agents"]')!
+  const view = render(<SubagentCatalogEnrichment {...hoverProps('review', observe)} />)
+  const root = view.container.querySelector('[data-process-hover="catalog"]')!
   expect(root).not.toBeNull()
   expect(root.getAttribute('data-agent-id')).toBe('review')
-  expect(root.textContent).toContain('已完成 · reviewer · 后台')
+  expect(root.textContent).toContain('引擎 · Codex CLI')
   expect(root.textContent).toContain('角色 · reviewer')
   expect(root.textContent).toContain('模型 · gpt-5')
-  expect(root.textContent).toContain('耗时 3.5s')
-  expect(root.textContent).toContain('800 tok')
+  expect(root.textContent).toContain('后台')
   expect(root.textContent).toContain('最近活动 · 检查 diff')
-  expect(root.textContent).toContain('来源 · root-agent')
-  expect(root.querySelector('[data-agent-hover-status] [data-state="done"]')).not.toBeNull()
+  // Facts the native template already carries (status, tokens, duration) are not repeated.
+  expect(root.textContent).not.toContain('已完成')
+  expect(root.textContent).not.toContain('800 tok')
+  expect(root.textContent).not.toContain('耗时')
+  expect(root.textContent).not.toContain('来源')
   view.unmount()
-  const bare = render(<SubagentHoverDetails {...hoverProps('bare', observe)} />)
+  // A named agent with only the engine identity adds nothing the row already shows.
+  const bare = render(<SubagentCatalogEnrichment {...hoverProps('bare', observe)} />)
   expect(bare.container.innerHTML).toBe('')
   bare.unmount()
-  const wait = render(<SubagentHoverDetails {...hoverProps('wait', observe)} />)
-  const waiting = wait.container.querySelector('[data-process-hover="agents"]')!
-  expect(waiting.textContent).toContain('等待中 · explorer')
-  expect(waiting.querySelector('[data-state="warning"]')).not.toBeNull()
-  expect(waiting.textContent).not.toContain('耗时')
-  expect(waiting.textContent).not.toContain(' tok')
-  wait.unmount()
-  expect(render(<SubagentHoverDetails {...hoverProps('missing', observe)} />).container.innerHTML).toBe('')
+  const plain = render(<SubagentCatalogEnrichment {...hoverProps('plain', observe)} />)
+  expect(plain.container.innerHTML).toBe('')
+  plain.unmount()
+  expect(render(<SubagentCatalogEnrichment {...hoverProps('missing', observe)} />).container.innerHTML).toBe('')
   cleanup()
   const unbound = observeFor(null)
-  expect(render(<SubagentHoverDetails {...hoverProps('review', unbound.observe)} />).container.innerHTML).toBe('')
+  expect(render(<SubagentCatalogEnrichment {...hoverProps('review', unbound.observe)} />).container.innerHTML).toBe('')
 })
 
 it('renders the expanded process drawer with header facts, context, plan and native tool details', () => {

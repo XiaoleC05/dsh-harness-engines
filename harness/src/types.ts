@@ -224,9 +224,17 @@ export interface HarnessEngineToolDetail {
 /** Streamed output of one engine turn. */
 export type HarnessEngineEvent =
   | {
-    /** Visible answer text. */
+    /** Visible text. */
     readonly kind: 'text'
     readonly text: string
+    /**
+     * Optional adapter classification: `commentary` is intermediate progress narration that ends its
+     * native step before tool observations (unless a tool of the current step is still in flight, in
+     * which case the narration stays in that step), `answer` is the trailing final-answer text. It
+     * stays a native `text` block in either case; never re-emit commentary as reasoning. The host also
+     * infers the boundary from tool observations and turn completion, so omission stays valid.
+     */
+    readonly phase?: 'commentary' | 'answer'
   }
   | {
     /** Engine reasoning text. */
@@ -267,6 +275,72 @@ export type HarnessEngineEvent =
     readonly completedAt: number
     /** Usage for this one request, never the cumulative turn total. */
     readonly usage?: TokenUsage
+    /**
+     * True only when every text, reasoning, and tool observation of this internal request has already
+     * been emitted: the boundary is proven. The host keeps the round open until the next substantive
+     * event (text, reasoning, or a new tool call) actually arrives; a final request may finish
+     * completed directly without re-emitting a trailing closed marker. Omitted for a plain statistics
+     * record, which the host treats only as a weak boundary hint.
+     */
+    readonly closed?: boolean
+  }
+
+/**
+ * Incremental transcript event for one engine subagent, delivered over the optional
+ * {@link HarnessEngineConversation.observeSubagentSessions} channel. The host persists these only in
+ * the child Session's own read-only native log; never echo them into parent tool results or status.
+ * A `start` event should precede the child's other events and carries only coarse metadata.
+ */
+export type HarnessSubagentSessionEvent =
+  | {
+    readonly kind: 'start'
+    /** Engine-stable subagent identity, unique within its parent conversation. */
+    readonly subagentId: string
+    /** Short agent name or title; never a prompt. */
+    readonly name?: string
+    /** Engine-reported role, such as `explorer` or `general-purpose`. */
+    readonly role?: string
+    readonly model?: string
+    readonly startedAt?: number
+  }
+  | {
+    /** The child's own prompt, shown as a user message only in the child conversation. */
+    readonly kind: 'prompt'
+    readonly subagentId: string
+    readonly text: string
+  }
+  | {
+    /** Natural-language reasoning of the child; kept distinct from visible text. */
+    readonly kind: 'reasoning'
+    readonly subagentId: string
+    readonly text: string
+  }
+  | {
+    /** Visible child text, as streamed deltas or complete chunks in order. */
+    readonly kind: 'text'
+    readonly subagentId: string
+    readonly text: string
+    /** `commentary` for progress narration, `answer` for the final reply; optional for read-only logs. */
+    readonly phase?: 'commentary' | 'answer'
+  }
+  | {
+    /** Child tool activity; repeated updates for one `callId` settle the same native card. */
+    readonly kind: 'tool'
+    readonly subagentId: string
+    readonly callId: string
+    readonly title?: string
+    readonly toolKind?: string
+    readonly status: HarnessEngineToolStatus
+    readonly detail?: HarnessEngineToolDetail
+  }
+  | {
+    /** Child run settled; closes any open step/turn and unfinished cards in its own log. */
+    readonly kind: 'end'
+    readonly subagentId: string
+    readonly status: 'completed' | 'failed' | 'stopped'
+    readonly finishedAt?: number
+    readonly durationMs?: number
+    readonly tokens?: number
   }
 
 /** One operation an engine asks permission for. */
@@ -363,6 +437,14 @@ export interface HarnessEngineConversation {
   readonly childCount?: number
   /** Agent activity reported by the engine, separate from child commands. */
   readonly subagents?: readonly HarnessSubagent[]
+  /**
+   * Subscribe to read-only transcript events for engine subagents. The host writes them only to each
+   * child Session's own native durable log (prompt, reasoning, text, paired tool cards, turn end).
+   * The adapter should deliver `start` first for each `subagentId`, then incremental events in order.
+   * @param listener - synchronous sink; must not throw for normal delivery.
+   * @returns unsubscribe, called when the host releases the conversation.
+   */
+  observeSubagentSessions?(listener: (event: HarnessSubagentSessionEvent) => void): () => void
   /** Latest context occupancy in tokens, excluding usage from earlier requests. */
   readonly contextUsed?: number | undefined
   /** Effective context limit reported by this conversation's live engine. */

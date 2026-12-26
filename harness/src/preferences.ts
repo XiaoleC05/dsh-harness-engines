@@ -24,6 +24,11 @@ export interface HarnessSubagent {
   readonly lastActivity?: string
   /** Whether the child runs in the background after its launching call settles. */
   readonly background?: boolean
+  /**
+   * Host-issued id of the real read-only child Session bridged for this engine subagent, when the
+   * host could persist one. It is stable across restarts; absent means the row stays expand-only.
+   */
+  readonly sessionId?: string
 }
 
 /** Session-scoped readings returned by the live engine observer. */

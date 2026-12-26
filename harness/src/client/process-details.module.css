@@ -1,18 +1,14 @@
-/* Process/subagent hover details and expanded drawer, aligned with the native
-   session-panel drawer inset (6px), 13px row type, and code-card density. */
+/* Process/subagent hover details and expanded drawer. The expanded drawer keeps
+   the native session-panel drawer shape: chrome-less like the native background
+   job output panel (margin 0 6px 6px, no border/background of its own), with the
+   same terminal variable overrides and code-card density. */
 
 .panel {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   margin: 0 6px 6px;
-  padding: 10px 10px 12px;
-  border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-xs-13);
   --dsl-terminal-command-whitespace: pre-wrap;
   --dsl-terminal-line-whitespace: pre-wrap;
   --dsl-terminal-output-max-height: 288px;
@@ -72,19 +68,6 @@
   overflow-wrap: anywhere;
 }
 
-.hoverStatus {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  color: var(--dsw-alias-label-primary);
-  overflow-wrap: anywhere;
-}
-
-.hoverStatus > span {
-  min-width: 0;
-}
-
 .header {
   display: flex;
   flex-direction: column;
@@ -126,9 +109,9 @@
 
 .headerStatus {
   min-width: 0;
-  color: var(--dsw-alias-label-secondary);
+  color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
-  line-height: 18px;
+  line-height: 20px;
   overflow-wrap: anywhere;
 }
 

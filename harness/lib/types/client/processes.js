@@ -5,8 +5,8 @@ import { SETTINGS_CHANNEL } from "../preferences.js";
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from "./route.js";
 import { NS } from "./locales.js";
-import { ProcessDetailsPanel, ProcessHoverDetails, SubagentDetailsPanel, SubagentHoverDetails } from "./process-details.js";
-import { agentDescription, agentStatusText, agentTitle, agentUsage, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel, processStatusText, realNumber, toolTitle, validTime, } from "./process-details-model.js";
+import { ProcessDetailsPanel, ProcessHoverDetails, SubagentCatalogEnrichment, SubagentDetailsPanel } from "./process-details.js";
+import { agentDescription, agentStatusText, agentTitle, agentUsage, childSessionIdOf, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel, processStatusText, realNumber, toolTitle, validTime, } from "./process-details-model.js";
 import { translateProcessZh } from "./process-locales.js";
 /** Delays after consecutive failed reads; no further automatic attempt follows the last one. */
 export const PROCESS_RETRY_DELAYS = [1000, 2000, 4000];
@@ -244,7 +244,17 @@ const agentStatus = {
 export function subagentActivities(engine, options = {}) {
     const t = options.t ?? translateProcessZh;
     const now = options.now ?? Date.now();
-    return (engine.subagents ?? []).map((agent) => {
+    const bridge = options.bridge;
+    const items = [];
+    const seen = new Set();
+    for (const agent of engine.subagents ?? []) {
+        const child = childSessionIdOf(agent);
+        // The native Subagents section renders catalog entries itself; a second row would repeat it.
+        if (bridge !== undefined && bridge.catalogIds.has(child))
+            continue;
+        if (seen.has(child))
+            continue;
+        seen.add(child);
         const text = agentTitle(agent);
         const time = validTime(agent.startedAt) ?? validTime(agent.finishedAt) ?? options.observedAt?.(agent.id) ?? now;
         const usage = agentUsage(agent);
@@ -254,15 +264,19 @@ export function subagentActivities(engine, options = {}) {
             description: agentDescription(engine, agent, t),
             ...(usage === undefined ? {} : { usage }),
         };
-        return {
+        // A real child session the host knows navigates there; without one the row stays an honest expand.
+        const open = bridge?.open;
+        const navigable = open !== undefined && bridge !== undefined && bridge.sessionIds.has(child);
+        items.push({
             id: agent.id,
             text,
             status: agentStatus[agent.status],
             time,
-            action: { kind: 'expand' },
+            ...(navigable ? { action: { kind: 'goto', onClick: () => { open(child); } } } : { action: { kind: 'expand' } }),
             details,
-        };
-    });
+        });
+    }
+    return items;
 }
 /** Project the engine process into its single native session-panel activity item. */
 export function processActivity(engine, options = {}) {
@@ -305,6 +319,39 @@ function readLocale(ctx) {
         return undefined;
     }
 }
+function readHostList(ctx) {
+    try {
+        const list = ctx.sessions?.list;
+        return list !== undefined && typeof list.getSnapshot === 'function' && typeof list.subscribe === 'function' ? list : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function readWorkspace(ctx) {
+    try {
+        const workspace = ctx.get('uiWorkspace');
+        return workspace !== undefined && typeof workspace.openSession === 'function' ? workspace : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Build the bridge from one host-list snapshot; without navigation the rows stay expand-only. */
+function bridgeOf(sessionId, list, workspace) {
+    if (list === undefined)
+        return undefined;
+    const catalogIds = new Set();
+    for (const entry of list.projectionsBySession[sessionId]?.values.subagentCatalog ?? []) {
+        if (typeof entry?.id === 'string')
+            catalogIds.add(entry.id);
+    }
+    return {
+        catalogIds,
+        sessionIds: new Set(Object.keys(list.byId ?? {})),
+        open: workspace === undefined ? undefined : childSessionId => { workspace.openSession?.(childSessionId); },
+    };
+}
 function observeActivity(ctx, rows) {
     return sessionId => {
         const source = observeProcesses(ctx, sessionId);
@@ -312,9 +359,11 @@ function observeActivity(ctx, rows) {
             const connection = ctx.get('connection');
             return (await connection.rpc.call(SETTINGS_CHANNEL, 'stop', sessionId)).ok;
         };
+        const hostList = readHostList(ctx);
         let previous = null;
         let previousRevision;
         let revisionInitialized = false;
+        let previousListSnapshot;
         let items = [];
         const firstSeen = new Map();
         const observedAt = (id) => {
@@ -339,15 +388,26 @@ function observeActivity(ctx, rows) {
             }
         };
         return {
-            subscribe: source.subscribe,
+            subscribe: listener => {
+                const offSource = source.subscribe(listener);
+                const offList = hostList?.subscribe(listener);
+                return () => {
+                    offSource();
+                    offList?.();
+                };
+            },
             getSnapshot() {
                 const { engine } = source.getSnapshot();
+                const listSnapshot = hostList?.getSnapshot();
                 const nextRevision = revision();
-                if (engine !== previous || !revisionInitialized || nextRevision !== previousRevision) {
+                if (engine !== previous || !revisionInitialized || nextRevision !== previousRevision || listSnapshot !== previousListSnapshot) {
                     previous = engine;
                     previousRevision = nextRevision;
                     revisionInitialized = true;
-                    items = engine ? rows(engine, stop, translator(), observedAt) : [];
+                    previousListSnapshot = listSnapshot;
+                    items = engine
+                        ? rows(engine, stop, translator(), observedAt, bridgeOf(sessionId, listSnapshot, readWorkspace(ctx)))
+                        : [];
                 }
                 return items;
             },
@@ -359,7 +419,7 @@ export function registerActivities(ctx) {
         {
             // Mirror the native 子智能体 and 后台任务 sections; raw tool calls stay in the transcript.
             id: 'harness-agents', title: () => '子智能体', order: 205,
-            observe: observeActivity(ctx, (engine, _stop, t, observedAt) => subagentActivities(engine, { t, observedAt })),
+            observe: observeActivity(ctx, (engine, _stop, t, observedAt, bridge) => subagentActivities(engine, { t, observedAt, bridge })),
         },
         {
             id: 'harness-process', title: () => '后台任务', order: 305, uncounted: true,
@@ -380,11 +440,12 @@ export function registerActivities(ctx) {
     }
     const injectDetails = () => ({ observe: sessionId => observeProcesses(ctx, sessionId) });
     ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
-        name: 'conversation.session.panel.activity.item.details', key: 'harness-agents', locale: NS, inject: injectDetails,
-    }, SubagentHoverDetails));
-    ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
         name: 'conversation.session.panel.activity.item.details', key: 'harness-process', locale: NS, inject: injectDetails,
     }, ProcessHoverDetails));
+    // The native Subagents section renders the catalog rows; this adds only the engine facts it lacks.
+    ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
+        name: 'conversation.session.panel.activity.item.details', key: 'subagents', locale: NS, inject: injectDetails,
+    }, SubagentCatalogEnrichment));
     ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
         name: 'conversation.session.panel.activity.item.content', key: 'harness-agents', locale: NS, inject: injectDetails,
     }, SubagentDetailsPanel));

@@ -5,7 +5,7 @@ import { execFile, spawn } from "node:child_process";
 import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { promisify } from "node:util";
-import { LlmAdapter, LlmError, assistantStreamFirstTokenTime, createAssistantMessage, createToolResultMessage, lastAssistantStreamChunk, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
+import { LlmAdapter, LlmError, assistantStreamFirstTokenTime, createAssistantMessage, createToolResultMessage, createUserMessage, isAgentLoopRequest, lastAssistantStreamChunk, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
 import { ToolExecutionPipeline, executeToolBatch } from "@deepseek-ai/dsh-tools/pipeline";
@@ -726,7 +726,7 @@ function jsonSafe(value, depth, budget, ancestors = /* @__PURE__ */ new WeakSet(
 		ancestors.delete(value);
 	}
 }
-function mergeDetail(previous, next) {
+function mergeDetail$1(previous, next) {
 	const defined = Object.fromEntries(Object.entries(next).filter(([, value]) => value !== void 0));
 	return {
 		...previous,
@@ -828,14 +828,14 @@ function beginExternalTool(session, engine, tool) {
 		update(detail) {
 			if (closed) return;
 			const clean = sanitizeToolDetail(detail);
-			if (clean) pending = mergeDetail(pending, clean);
+			if (clean) pending = mergeDetail$1(pending, clean);
 		},
 		finish(status, detail) {
 			if (closed) return;
 			closed = true;
 			if (detail) {
 				const clean = sanitizeToolDetail(detail);
-				if (clean) pending = mergeDetail(pending, clean);
+				if (clean) pending = mergeDetail$1(pending, clean);
 			}
 			const output = pending?.output || pending?.error;
 			const message = createToolResultMessage({
@@ -1062,6 +1062,1265 @@ function entryNear(start, needle) {
 		dir = parent;
 	}
 }
+//#endregion
+//#region lib/types/engine-stream.js
+/**
+* Host-driven multi-step stream for one external engine turn.
+*
+* Every engine-internal model round is surfaced as its own native adapter stream, so the host agent loop
+* writes the step boundaries and settles each round's assistant message exactly once. Between rounds the
+* stream queues a public next-step runtime-context continuation through `Agent.inject`; the host loop then
+* opens the next native step and asks this same route for its next round. Tool observations stay native
+* synthetic calls recorded in the round's currently open step.
+* @module
+*/
+/** Chunks produced by engine callbacks, drained by the adapter stream in order. */
+var ChunkQueue = class {
+	items = [];
+	wake;
+	ended = false;
+	failure;
+	push(chunk) {
+		if (this.ended) return;
+		this.items.push(chunk);
+		this.notify();
+	}
+	close() {
+		this.ended = true;
+		this.notify();
+	}
+	fail(error) {
+		if (this.ended) return;
+		this.failure = { error };
+		this.ended = true;
+		this.notify();
+	}
+	async *drain() {
+		while (true) {
+			const next = this.items.shift();
+			if (next !== void 0) {
+				yield next;
+				continue;
+			}
+			if (this.ended) {
+				if (this.failure !== void 0) throw this.failure.error;
+				return;
+			}
+			this.wake = Promise.withResolvers();
+			await this.wake.promise;
+		}
+	}
+	notify() {
+		const wake = this.wake;
+		this.wake = void 0;
+		wake?.resolve();
+	}
+};
+/** Ordered assistant blocks of one engine round; block indices restart at zero for every native step. */
+var RoundWriter = class {
+	push;
+	index = -1;
+	open;
+	blocks = [];
+	constructor(push) {
+		this.push = push;
+	}
+	/** Append one non-empty fragment, opening a block when the previous block has another type. */
+	append(type, text) {
+		if (text.length === 0) return;
+		if (this.open?.type !== type) {
+			this.closeBlock();
+			this.index += 1;
+			this.open = {
+				type,
+				text: ""
+			};
+			this.push({
+				type: "block-start",
+				index: this.index,
+				blockType: type
+			});
+		}
+		this.open.text += text;
+		this.push(type === "text" ? {
+			type: "text-delta",
+			index: this.index,
+			text
+		} : {
+			type: "reasoning-delta",
+			index: this.index,
+			text
+		});
+	}
+	/** Close the open block, if any. Idempotent. */
+	close() {
+		this.closeBlock();
+	}
+	/** Settled blocks, available after {@link close}. */
+	content() {
+		return this.blocks;
+	}
+	/** All text received so far, including the still-open block. Used to recover an aborted tail. */
+	snapshot() {
+		const open = this.open;
+		return open === void 0 ? this.blocks : [...this.blocks, {
+			type: open.type,
+			text: open.text
+		}];
+	}
+	closeBlock() {
+		const open = this.open;
+		if (open === void 0) return;
+		this.open = void 0;
+		this.blocks.push(open);
+		this.push({
+			type: "block-end",
+			index: this.index,
+			block: {
+				type: open.type,
+				text: open.text
+			}
+		});
+	}
+};
+/** Keep only visible text/reasoning blocks, matching the host's interruptedBlocks() filtering. */
+function visibleBlocks(blocks) {
+	const visible = [];
+	for (const raw of blocks) {
+		if (typeof raw !== "object" || raw === null) continue;
+		const block = raw;
+		if ((block.type === "text" || block.type === "reasoning") && typeof block.text === "string" && block.text.trim() !== "") visible.push({
+			type: block.type,
+			text: block.text
+		});
+	}
+	return visible;
+}
+/**
+* Return the portion of the complete engine content that the host did not persist in its interrupted
+* prefix, or undefined when the observed prefix is not a faithful prefix of this round.
+*/
+function abortedSuffix(full, persisted) {
+	if (persisted.length > full.length) return void 0;
+	for (let index = 0; index < persisted.length - 1; index += 1) if (full[index]?.type !== persisted[index]?.type || full[index]?.text !== persisted[index]?.text) return void 0;
+	if (persisted.length === 0) return [...full];
+	const last = persisted[persisted.length - 1];
+	const base = full[persisted.length - 1];
+	if (last === void 0 || base === void 0 || base.type !== last.type || !base.text.startsWith(last.text)) return void 0;
+	const remaining = base.text.slice(last.text.length);
+	return [...remaining.length > 0 ? [{
+		type: base.type,
+		text: remaining
+	}] : [], ...full.slice(persisted.length)];
+}
+/** One native step's engine round: its chunks, buffered observations, and delivery state. */
+var Round = class {
+	queue = new ChunkQueue();
+	writer = new RoundWriter((chunk) => this.queue.push(chunk));
+	pendingTools = [];
+	toolRecords = /* @__PURE__ */ new Map();
+	seenToolIds = /* @__PURE__ */ new Set();
+	activeTools = /* @__PURE__ */ new Set();
+	attached = false;
+	sealed = false;
+	delivered = false;
+	hasBlocks = false;
+	hasTool = false;
+	/** A weak (plain step record) or strong (closed:true) round boundary waiting for the next real event. */
+	pendingBoundary = false;
+	/** closed:true proved the boundary; even a first tool after it belongs to the next round. */
+	strongBoundary = false;
+	usage;
+	failure;
+	finalOutcome;
+	hasContent() {
+		return this.hasBlocks || this.hasTool;
+	}
+};
+/**
+* Drives native step boundaries for one engine turn. The host loop owns step/start, step/end, the settled
+* assistant message, and turn/end; this object only decides which events belong to which round and asks
+* for the next step through the public Agent.inject hook.
+*/
+var EngineTurnStream = class {
+	rounds = [];
+	current;
+	cursor = 0;
+	terminal = false;
+	awaiting = false;
+	forceAnotherStep = false;
+	options;
+	/** Native turn id whose host cancellation settlement this stream observes. */
+	hostTurn;
+	detachSession;
+	/** The host has already settled the cancellation prefix (or recorded an empty attempt) for this turn. */
+	hostAbortedHandled = false;
+	constructor(options) {
+		this.options = options;
+		this.current = this.newRound();
+		this.hostTurn = currentStep(options.session)?.turn;
+		if (options.mode === "steps" && options.subscribeSessionEvent !== void 0 && this.hostTurn !== void 0) this.detachSession = options.subscribeSessionEvent((event) => this.onSessionEvent(event));
+	}
+	/** Whether the stream has received its final outcome or failure. */
+	get done() {
+		return this.terminal;
+	}
+	/** Whether the current round already has a native step attached. */
+	get currentAttached() {
+		return this.current.attached;
+	}
+	/** Whether the host loop is expected to open another native step for this engine turn. */
+	get awaitingStep() {
+		return this.awaiting;
+	}
+	/** Ask the host loop for one more step after a steered request was claimed into a continuation step. */
+	requestAnotherStep() {
+		this.forceAnotherStep = true;
+	}
+	/** Route one engine event into its native step round. */
+	emit(event) {
+		if (this.terminal) return;
+		if (this.options.mode === "aggregate") switch (event.kind) {
+			case "text":
+			case "reasoning":
+				if (event.text.length > 0) {
+					this.current.hasBlocks = true;
+					this.current.writer.append(event.kind, event.text);
+				}
+				return;
+			case "tool":
+				this.applyTool(this.current, event);
+				return;
+			case "usage":
+				this.current.usage = event.usage;
+				return;
+			case "step":
+				if (this.current.usage === void 0 && event.usage !== void 0) this.current.usage = event.usage;
+				return;
+			default: throw new Error(`harness: unknown engine event ${JSON.stringify(event)}`);
+		}
+		switch (event.kind) {
+			case "text":
+			case "reasoning": {
+				if (event.text.length === 0) return;
+				const round = this.current;
+				if (round.activeTools.size > 0 || this.aborting) {
+					round.pendingBoundary = false;
+					round.strongBoundary = false;
+				} else if (round.hasTool || round.pendingBoundary) if (this.waitForUserInput()) {
+					round.pendingBoundary = false;
+					round.strongBoundary = false;
+				} else this.advance();
+				this.current.hasBlocks = true;
+				this.current.writer.append(event.kind, event.text);
+				return;
+			}
+			case "tool": {
+				const round = this.current;
+				if (round.pendingBoundary) if (this.aborting) {
+					round.pendingBoundary = false;
+					round.strongBoundary = false;
+				} else if (round.activeTools.size > 0) {} else if (round.seenToolIds.has(event.callId)) {} else if (round.hasTool || round.strongBoundary) if (this.waitForUserInput()) {
+					round.pendingBoundary = false;
+					round.strongBoundary = false;
+				} else this.advance();
+				else round.pendingBoundary = false;
+				this.applyTool(this.current, event);
+				return;
+			}
+			case "usage":
+				this.current.usage = event.usage;
+				return;
+			case "step": {
+				const round = this.current;
+				if (round.usage === void 0 && event.usage !== void 0) round.usage = event.usage;
+				if (event.closed === true) {
+					if (round.hasContent()) {
+						round.pendingBoundary = true;
+						round.strongBoundary = true;
+					}
+					return;
+				}
+				if (round.hasContent() && round.activeTools.size === 0) round.pendingBoundary = true;
+				return;
+			}
+			default: throw new Error(`harness: unknown engine event ${JSON.stringify(event)}`);
+		}
+	}
+	/** Finish the current round as the final native step of the turn. */
+	finish(outcome) {
+		if (this.terminal) return;
+		this.terminal = true;
+		const round = this.current;
+		round.finalOutcome = outcome;
+		round.sealed = true;
+		if (round.attached) this.deliverFinal(round);
+	}
+	/** Fail the current round (or the pending next step) with a transport or engine error. */
+	fail(error) {
+		if (this.terminal) return;
+		this.terminal = true;
+		const round = this.current;
+		round.failure = { error };
+		round.sealed = true;
+		if (round.attached) this.deliverFailure(round);
+	}
+	/**
+	* Attach the next native step to the next round and return its chunk stream.
+	* Called by the route for every host `adapter.stream()` invocation of this engine turn.
+	*/
+	take() {
+		const round = this.rounds[this.cursor];
+		if (round === void 0) return void 0;
+		this.cursor += 1;
+		this.awaiting = false;
+		round.attached = true;
+		for (const tool of round.pendingTools.splice(0)) this.recordTool(round, tool);
+		if (round.sealed) if (round.failure !== void 0) this.deliverFailure(round);
+		else if (round.finalOutcome !== void 0) this.deliverFinal(round);
+		else this.deliverIntermediate(round);
+		return round.queue.drain();
+	}
+	/** A real user input waiting in the next-step inbox stays a separate engine turn; do not split ahead of it. */
+	waitForUserInput() {
+		return this.options.mode === "steps" && this.options.hasPendingUserInput();
+	}
+	newRound() {
+		const round = new Round();
+		this.rounds.push(round);
+		return round;
+	}
+	/** Seal the current round and prepare an empty next round for the event that triggered the boundary. */
+	advance() {
+		if (this.aborting) return;
+		const previous = this.current;
+		if (!previous.hasContent()) return;
+		previous.sealed = true;
+		this.current = this.newRound();
+		if (previous.attached) this.deliverIntermediate(previous);
+	}
+	applyTool(round, event) {
+		round.hasTool = true;
+		round.seenToolIds.add(event.callId);
+		if (event.status === "pending" || event.status === "in_progress") round.activeTools.add(event.callId);
+		else round.activeTools.delete(event.callId);
+		if (round.attached) this.recordTool(round, event);
+		else round.pendingTools.push(event);
+	}
+	recordTool(round, event) {
+		if (this.options.isNative(event.callId)) return;
+		let record = round.toolRecords.get(event.callId);
+		if (record === void 0) {
+			record = beginExternalTool(this.options.session, this.options.engineId, {
+				callId: event.callId,
+				title: event.title,
+				status: event.status,
+				engineName: this.options.engineName,
+				...event.toolKind === void 0 ? {} : { toolKind: event.toolKind },
+				...event.detail === void 0 ? {} : { detail: event.detail }
+			});
+			if (record !== void 0) round.toolRecords.set(event.callId, record);
+		}
+		if (event.status === "completed" || event.status === "failed") record?.finish(event.status, event.detail);
+		else if (event.detail !== void 0) record?.update(event.detail);
+	}
+	finishOpenTools(round) {
+		for (const record of round.toolRecords.values()) record.finish("failed");
+	}
+	pushUsage(round) {
+		if (round.usage !== void 0) round.queue.push({
+			type: "usage",
+			usage: round.usage
+		});
+	}
+	injectContinuation() {
+		this.options.agent.inject(createUserMessage({
+			content: [{
+				type: "text",
+				text: ""
+			}],
+			source: {
+				kind: "runtime-context",
+				form: "snapshot",
+				sections: []
+			}
+		}));
+	}
+	deliverIntermediate(round) {
+		if (round.delivered) return;
+		round.delivered = true;
+		this.finishOpenTools(round);
+		round.writer.close();
+		this.pushUsage(round);
+		this.injectContinuation();
+		this.awaiting = true;
+		round.queue.push({
+			type: "finish",
+			reason: { kind: "stop" }
+		});
+		round.queue.close();
+	}
+	deliverFinal(round) {
+		if (round.delivered) return;
+		round.delivered = true;
+		const outcome = round.finalOutcome;
+		if (outcome === void 0) return;
+		this.finishOpenTools(round);
+		round.writer.close();
+		if (outcome.kind === "completed" || outcome.kind === "max-tokens") {
+			this.pushUsage(round);
+			const empty = round.writer.content().length === 0 && !round.hasTool;
+			if (outcome.kind === "completed" && this.forceAnotherStep && this.options.mode === "steps" && !this.options.signal.aborted) {
+				this.injectContinuation();
+				this.awaiting = true;
+			}
+			round.queue.push({
+				type: "finish",
+				reason: outcome.kind === "max-tokens" ? { kind: "max-tokens" } : empty ? {
+					kind: "error",
+					failure: {
+						message: `${this.options.engineName} ended the turn without output`,
+						code: "EMPTY_RESPONSE"
+					}
+				} : { kind: "stop" }
+			});
+			round.queue.close();
+			return;
+		}
+		if (outcome.kind === "failed") {
+			if (!this.hostAborted && this.options.mode === "steps") this.settlePrefix(round, false);
+			this.pushUsage(round);
+			round.queue.push({
+				type: "finish",
+				reason: {
+					kind: "error",
+					failure: {
+						message: outcome.message,
+						code: outcome.code
+					}
+				}
+			});
+			round.queue.close();
+			return;
+		}
+		if (!this.hostAborted && this.options.mode === "steps") this.settlePrefix(round, true);
+		this.pushUsage(round);
+		round.queue.push({
+			type: "finish",
+			reason: {
+				kind: "aborted",
+				failure: {
+					message: `${this.options.engineName} turn cancelled`,
+					code: "ABORTED"
+				}
+			}
+		});
+		round.queue.close();
+	}
+	deliverFailure(round) {
+		if (round.delivered) return;
+		round.delivered = true;
+		this.finishOpenTools(round);
+		round.writer.close();
+		if (!this.hostAborted && this.options.mode === "steps") this.settlePrefix(round, false);
+		round.queue.fail(round.failure?.error);
+	}
+	get hostAborted() {
+		return this.options.hostSignal?.aborted ?? this.options.signal.aborted;
+	}
+	/** Whether this turn can no longer receive another native step: never advance into a round nobody will take. */
+	get aborting() {
+		return this.options.signal.aborted || this.hostAborted;
+	}
+	/**
+	* Complete the interrupted assistant content when the host loop aborts our chunk stream. The host has
+	* already persisted the chunks it consumed; this observer appends only the unpersisted suffix before the
+	* host appends step/end and turn/end, or fills the whole message when the host had no visible prefix.
+	* Prose already routed to a later unattached round was never consumed by the host and is rescued whole.
+	*/
+	onSessionEvent(event) {
+		const data = typeof event.data === "object" && event.data !== null ? event.data : void 0;
+		if (event.type === "turn/end" && data?.turn === this.hostTurn) {
+			this.detachObservedSession();
+			return;
+		}
+		if (data === void 0 || this.options.mode !== "steps" || !this.hostAborted || this.hostAbortedHandled) return;
+		const turn = data.turn;
+		const step = data.step;
+		if (typeof turn !== "number" || typeof step !== "number" || turn !== this.hostTurn) return;
+		if (event.type === "assistant/message") {
+			if (data.interrupted !== true) return;
+			this.hostAbortedHandled = true;
+			const content = data.message?.content;
+			this.appendAbortedRescue({
+				turn,
+				step
+			}, Array.isArray(content) ? content : []);
+			return;
+		}
+		if (event.type === "assistant/attempt") {
+			this.hostAbortedHandled = true;
+			this.appendAbortedRescue({
+				turn,
+				step
+			}, []);
+			return;
+		}
+		if (event.type === "step/end") {
+			this.hostAbortedHandled = true;
+			this.appendAbortedRescue({
+				turn,
+				step
+			}, []);
+		}
+	}
+	/** Visible blocks stranded in rounds after the cursor: the host never attached or consumed them. */
+	strandedBlocks() {
+		const blocks = [];
+		let usage;
+		for (let index = this.cursor; index < this.rounds.length; index += 1) {
+			const round = this.rounds[index];
+			if (round === void 0 || round.attached || round.delivered) continue;
+			const visible = visibleBlocks(round.writer.snapshot());
+			if (visible.length === 0) continue;
+			blocks.push(...visible);
+			usage ??= round.usage;
+		}
+		return {
+			blocks,
+			usage
+		};
+	}
+	/**
+	* Persist assistant prose the aborted host did not consume. The attached round is compared with the
+	* prefix the host settled; every later unattached round is invisible to the host because no native step
+	* was opened for it, so its visible blocks are appended whole in emission order.
+	*/
+	appendAbortedRescue(position, persistedRaw) {
+		const rescue = [];
+		let usage;
+		const current = this.current;
+		if (current.attached) {
+			const suffix = abortedSuffix(visibleBlocks(current.writer.snapshot()), visibleBlocks(persistedRaw));
+			if (suffix !== void 0 && suffix.length > 0) {
+				rescue.push(...suffix);
+				usage = current.usage;
+			}
+		}
+		const stranded = this.strandedBlocks();
+		if (stranded.blocks.length > 0) {
+			rescue.push(...stranded.blocks);
+			usage ??= stranded.usage;
+		}
+		if (rescue.length === 0) return;
+		queueMicrotask(() => {
+			this.persistInterrupted(position, rescue, usage);
+		});
+	}
+	persistInterrupted(position, blocks, usage) {
+		const route = this.options.session.requestContext();
+		if (route === null || route === void 0) return;
+		try {
+			this.options.session.append("assistant/message", {
+				...position,
+				message: createAssistantMessage({
+					content: blocks.map((block) => ({ ...block })),
+					source: {
+						provider: route.provider,
+						model: route.model
+					}
+				}),
+				interrupted: true,
+				...usage === void 0 ? {} : { usage },
+				stream: []
+			}, { surfaceOp: "append" });
+		} catch {}
+	}
+	detachObservedSession() {
+		const detach = this.detachSession;
+		this.detachSession = void 0;
+		try {
+			detach?.();
+		} catch {}
+	}
+	/** Persist the blocks already received for a failed or self-cancelled final step. */
+	settlePrefix(round, interrupted) {
+		const blocks = round.writer.content();
+		if (blocks.length === 0) return;
+		const step = currentStep(this.options.session);
+		const route = this.options.session.requestContext();
+		if (step === void 0 || route === null || route === void 0) return;
+		this.options.session.append("assistant/message", {
+			...step,
+			message: createAssistantMessage({
+				content: blocks.map((block) => ({ ...block })),
+				source: {
+					provider: route.provider,
+					model: route.model
+				}
+			}),
+			...interrupted ? { interrupted: true } : {},
+			...round.usage === void 0 ? {} : { usage: round.usage },
+			stream: []
+		}, { surfaceOp: "append" });
+	}
+};
+//#endregion
+//#region lib/types/subagent-sessions.js
+/**
+* Read-only child Sessions for external-engine subagents, plus their parent catalog metadata.
+*
+* The parent log receives only identity and coarse metadata. Private prompts, reasoning, replies,
+* and tool activity travel over the optional adapter event channel and are written exclusively to
+* the child Session's own native durable log as `turn/step/assistant/message/tool` events.
+* Children are `one-shot`: the host never resumes them or sends model input to them.
+* @module
+*/
+const CATALOG_EVENT = "subagent/catalog";
+const DESCRIPTOR_EVENT = "subagent/descriptor";
+const LABEL_LIMIT = 96;
+/** Combined prompt, reasoning, reply, and tool-text budget persisted per read-only child. */
+const SUBAGENT_TRANSCRIPT_TEXT_LIMIT = 256 * 1024;
+/** Stable UUID-shaped child identity: same parent, engine, and engine subagent id always resolve alike. */
+function subagentChildId(parentId, engineId, subagentId) {
+	const hex = createHash("sha256").update(`dsh-harness/subagent/v1\0${parentId}\0${engineId}\0${subagentId}`).digest("hex").slice(0, 32).split("");
+	hex[12] = "5";
+	hex[16] = (Number.parseInt(hex[16] ?? "0", 16) & 3 | 8).toString(16);
+	const joined = hex.join("");
+	return brandString(`${joined.slice(0, 8)}-${joined.slice(8, 12)}-${joined.slice(12, 16)}-${joined.slice(16, 20)}-${joined.slice(20, 32)}`);
+}
+/** Coarse display label: a short single line, never a control character or unbounded prompt. */
+function subagentCatalogLabel(subagent) {
+	for (const candidate of [subagent.name, subagent.role]) {
+		if (typeof candidate !== "string") continue;
+		const clean = candidate.replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/\s+/gu, " ").trim();
+		if (clean !== "") return clean.length <= LABEL_LIMIT ? clean : clean.slice(0, LABEL_LIMIT - 1) + "…";
+	}
+}
+function errorName(error) {
+	return error instanceof Error ? error.name : void 0;
+}
+/** Later sanitized tool observations refine earlier ones without erasing already known fields. */
+function mergeDetail(base, extra) {
+	const merged = { ...base };
+	for (const [key, value] of Object.entries(extra)) if (value !== void 0) merged[key] = value;
+	return merged;
+}
+/** Text and tool-output characters already persisted by a child, for budget restore on reopen. */
+function persistedTextSize(data) {
+	const record = data;
+	let size = 0;
+	if (typeof record?.arguments === "string") size += record.arguments.length;
+	for (const raw of record?.message?.content ?? record?.content ?? []) {
+		const block = raw;
+		if (typeof block?.text === "string") size += block.text.length;
+		if (typeof block?.arguments === "string") size += block.arguments.length;
+	}
+	return size;
+}
+/**
+* Writes one subagent's transcript into its own read-only child Session using native durable events.
+* Consecutive text/reasoning deltas are buffered into one assistant message per step; a tool card is
+* advertised by a synthetic assistant message before its call and settled once by its result.
+*/
+var ChildTranscriptWriter = class {
+	session;
+	engineId;
+	subagentId;
+	turn = 0;
+	step = 0;
+	turnOpen = false;
+	stepOpen = false;
+	buffer = [];
+	tools = /* @__PURE__ */ new Map();
+	closedCalls = /* @__PURE__ */ new Set();
+	stepHasTool = false;
+	stepHasAssistant = false;
+	chars = 0;
+	eventCount = 0;
+	toolCount = 0;
+	finished = false;
+	constructor(session, engineId, subagentId, existing = []) {
+		this.session = session;
+		this.engineId = engineId;
+		this.subagentId = subagentId;
+		let lastTurn = 0;
+		let lastStep = 0;
+		let lastType = "";
+		for (const event of existing) {
+			if (event.type === DESCRIPTOR_EVENT) continue;
+			this.eventCount += 1;
+			lastType = event.type;
+			if (event.type === "tool/call") this.toolCount += 1;
+			const data = event.data;
+			if (typeof data?.turn === "number") lastTurn = Math.max(lastTurn, data.turn);
+			if (typeof data?.step === "number") lastStep = Math.max(lastStep, data.step);
+			this.chars = Math.min(SUBAGENT_TRANSCRIPT_TEXT_LIMIT, this.chars + persistedTextSize(event.data));
+		}
+		this.turn = lastTurn;
+		this.step = lastStep;
+		if (this.eventCount === 0) return;
+		if (lastType !== "turn/end" && lastTurn > 0) this.push("turn/end", {
+			turn: lastTurn,
+			reason: { kind: "interrupted" }
+		});
+		this.finished = true;
+	}
+	/** Whether this writer already ended its child turn. */
+	get done() {
+		return this.finished;
+	}
+	clip(text) {
+		const remaining = SUBAGENT_TRANSCRIPT_TEXT_LIMIT - this.chars;
+		if (remaining <= 0) return "";
+		if (text.length <= remaining) {
+			this.chars += text.length;
+			return text;
+		}
+		this.chars += remaining;
+		return text.slice(0, remaining);
+	}
+	canAppend() {
+		if (this.finished) return false;
+		if (this.eventCount >= 4096) return false;
+		return true;
+	}
+	push(type, data, options) {
+		if (!this.canAppend()) return void 0;
+		const seq = this.session.append(type, data, options).seq;
+		this.eventCount += 1;
+		return seq;
+	}
+	openTurn() {
+		if (this.turnOpen) return;
+		if (!this.canAppend()) return;
+		this.turn += 1;
+		this.step = 0;
+		this.closedCalls.clear();
+		this.push("turn/start", { turn: this.turn });
+		this.turnOpen = true;
+	}
+	/** Begin a new flight after end: keep durable history, reset only transient per-flight state. */
+	reopen() {
+		this.finished = false;
+		this.turnOpen = false;
+		this.stepOpen = false;
+		this.buffer = [];
+		this.tools.clear();
+		this.closedCalls.clear();
+		this.stepHasTool = false;
+		this.stepHasAssistant = false;
+	}
+	openStep() {
+		this.openTurn();
+		if (this.stepOpen) return;
+		if (!this.canAppend()) return;
+		this.step += 1;
+		this.push("step/start", {
+			turn: this.turn,
+			step: this.step
+		});
+		this.stepOpen = true;
+		this.stepHasTool = false;
+		this.stepHasAssistant = false;
+	}
+	source() {
+		return {
+			provider: "harness-engine",
+			model: this.engineId
+		};
+	}
+	flushBuffer() {
+		if (this.buffer.length === 0) return;
+		this.openStep();
+		if (!this.stepOpen) {
+			this.buffer = [];
+			return;
+		}
+		const content = this.buffer.map((entry) => entry.kind === "reasoning" ? {
+			type: "reasoning",
+			text: entry.text
+		} : {
+			type: "text",
+			text: entry.text
+		});
+		this.buffer = [];
+		const message = createAssistantMessage({
+			content,
+			source: this.source()
+		});
+		if (this.push("assistant/message", {
+			turn: this.turn,
+			step: this.step,
+			message,
+			stream: []
+		}, { surfaceOp: "append" }) !== void 0) this.stepHasAssistant = true;
+	}
+	closeStep() {
+		if (!this.stepOpen) return;
+		this.push("step/end", {
+			turn: this.turn,
+			step: this.step
+		});
+		this.stepOpen = false;
+		this.stepHasTool = false;
+		this.stepHasAssistant = false;
+	}
+	closeTurn(status) {
+		if (!this.turnOpen) return;
+		const reason = status === "completed" ? { kind: "completed" } : status === "failed" ? {
+			kind: "error",
+			error: {
+				message: `subagent ${this.engineId} failed`,
+				code: "HARNESS_SUBAGENT_FAILED"
+			}
+		} : {
+			kind: "aborted",
+			reason: { kind: "user" }
+		};
+		this.push("turn/end", {
+			turn: this.turn,
+			reason
+		});
+		this.turnOpen = false;
+	}
+	appendText(kind, raw) {
+		if (this.finished || raw.length === 0) return;
+		this.openStep();
+		if (this.stepOpen && this.stepHasTool && this.tools.size === 0 && this.stepHasAssistant) {
+			this.flushBuffer();
+			this.closeStep();
+			this.openStep();
+		}
+		const text = this.clip(raw);
+		if (text.length === 0) return;
+		const last = this.buffer.at(-1);
+		if (last !== void 0 && last.kind === kind) this.buffer[this.buffer.length - 1] = {
+			kind,
+			text: last.text + text
+		};
+		else this.buffer.push({
+			kind,
+			text
+		});
+	}
+	appendTool(event) {
+		if (this.finished) return;
+		const terminal = event.status === "completed" || event.status === "failed";
+		const existing = this.tools.get(event.callId);
+		if (existing === void 0) {
+			if (terminal && this.closedCalls.has(event.callId)) return;
+			if (this.toolCount >= 128) return;
+			this.flushBuffer();
+			this.openStep();
+			if (!this.stepOpen) return;
+			if (this.stepHasTool && this.tools.size === 0 && this.stepHasAssistant) {
+				this.closeStep();
+				this.openStep();
+			}
+			const detail = sanitizeToolDetail(event.detail);
+			const actionArgs = {
+				action: (event.title ?? detail?.name ?? event.toolKind ?? "工具").slice(0, 256),
+				engine: this.engineId
+			};
+			if (event.toolKind !== void 0) actionArgs.kind = event.toolKind;
+			if (detail !== void 0) {
+				if (detail.name !== void 0) actionArgs.tool = detail.name;
+				if (detail.input !== void 0) actionArgs.input = detail.input;
+				if (detail.description !== void 0) actionArgs.description = detail.description;
+			}
+			const args = JSON.stringify(actionArgs);
+			this.chars += args.length;
+			const blockId = brandString("sub-" + randomUUID());
+			const advertisement = createAssistantMessage({
+				content: [{
+					type: "tool-call",
+					id: blockId,
+					name: "harness_external",
+					arguments: args
+				}],
+				source: this.source()
+			});
+			this.push("assistant/message", {
+				turn: this.turn,
+				step: this.step,
+				message: advertisement,
+				stream: []
+			}, { surfaceOp: "append" });
+			const callSeq = this.push("tool/call", {
+				turn: this.turn,
+				step: this.step,
+				callId: blockId,
+				name: "harness_external",
+				arguments: args
+			});
+			if (callSeq === void 0) return;
+			this.toolCount += 1;
+			const state = {
+				blockId,
+				step: this.step,
+				callSeq,
+				pending: detail,
+				closed: false
+			};
+			this.tools.set(event.callId, state);
+			this.stepHasTool = true;
+			if (terminal) this.finishTool(event.callId, state, event.status === "failed", event.detail);
+			return;
+		}
+		if (existing.closed) return;
+		if (existing.step !== this.step) return;
+		const extra = sanitizeToolDetail(event.detail);
+		if (extra !== void 0) existing.pending = mergeDetail(existing.pending, extra);
+		if (terminal) this.finishTool(event.callId, existing, event.status === "failed", void 0);
+	}
+	finishTool(callKey, state, failed, detail) {
+		if (state.closed) return;
+		state.closed = true;
+		this.tools.delete(callKey);
+		this.closedCalls.add(callKey);
+		const extra = sanitizeToolDetail(detail);
+		if (extra !== void 0) state.pending = mergeDetail(state.pending, extra);
+		const pending = state.pending;
+		const rawOutput = pending?.output || pending?.error || (failed ? "执行失败" : "已完成");
+		const output = this.clip(rawOutput);
+		const message = createToolResultMessage({
+			callId: state.blockId,
+			content: [{
+				type: "text",
+				text: output || (failed ? "执行失败" : "已完成")
+			}],
+			isError: failed
+		});
+		this.push("tool/result", {
+			turn: this.turn,
+			step: state.step,
+			message,
+			...pending === void 0 ? {} : { meta: { harnessExternal: { detail: pending } } }
+		}, {
+			surfaceOp: "append",
+			sourceEventSeqs: [state.callSeq]
+		});
+	}
+	settleOpenTools(status) {
+		const failed = status !== "completed";
+		for (const [key, state] of [...this.tools]) this.finishTool(key, state, failed, void 0);
+	}
+	/** Apply one adapter event to the child log, preserving order and idempotence at settlement. */
+	apply(event) {
+		if (this.finished) {
+			if (event.kind !== "start" && event.kind !== "prompt") return;
+			this.reopen();
+		}
+		switch (event.kind) {
+			case "start": return;
+			case "prompt": {
+				if (event.text.length === 0) return;
+				if (this.turnOpen) {
+					this.flushBuffer();
+					this.settleOpenTools("stopped");
+					this.closeStep();
+					this.closeTurn("completed");
+				}
+				this.openTurn();
+				const text = this.clip(event.text);
+				if (text.length === 0) return;
+				const message = createUserMessage({
+					content: [{
+						type: "text",
+						text
+					}],
+					source: { kind: "user" }
+				});
+				this.push("user/message", message, { surfaceOp: "append" });
+				return;
+			}
+			case "text":
+				this.appendText("text", event.text);
+				return;
+			case "reasoning":
+				this.appendText("reasoning", event.text);
+				return;
+			case "tool":
+				this.appendTool(event);
+				return;
+			case "end": {
+				const status = event.status;
+				this.flushBuffer();
+				this.settleOpenTools(status);
+				this.closeStep();
+				this.closeTurn(status);
+				this.finished = true;
+				return;
+			}
+			default: throw new Error(`harness: unknown subagent session event ${JSON.stringify(event)}`);
+		}
+	}
+	/** Close an unfinished child turn when its host conversation is released. */
+	dispose() {
+		if (!this.finished && this.turnOpen) this.apply({
+			kind: "end",
+			subagentId: this.subagentId,
+			status: "stopped"
+		});
+	}
+};
+/**
+* Bridges engine subagent snapshots and transcript events into durable one-shot child Sessions.
+* Parent logs receive only `{childId, childCreatedAt, mode, label}`; all transcript content lands in
+* the child's own log. Work is serialized per parent, deduplicated by deterministic child id, and
+* failure-contained so an unavailable or broken persistence layer never breaks the status poll.
+*/
+var SubagentSessionBridge = class {
+	ctx;
+	engineId;
+	chains = /* @__PURE__ */ new Map();
+	catalogs = /* @__PURE__ */ new Map();
+	live = /* @__PURE__ */ new Map();
+	metas = /* @__PURE__ */ new Map();
+	writers = /* @__PURE__ */ new Map();
+	disposed = false;
+	constructor(ctx, engineId) {
+		this.ctx = ctx;
+		this.engineId = engineId;
+	}
+	/** Deterministic child Session id reported on the engine snapshot row. */
+	childIdOf(parentId, subagentId) {
+		return subagentChildId(parentId, this.engineId, subagentId);
+	}
+	metaKey(parentId, subagentId) {
+		return `${parentId}\0${subagentId}`;
+	}
+	/** Observe a status snapshot: remember coarse metadata and ensure its read-only child exists. */
+	observe(parent, subagents) {
+		if (this.disposed || subagents === void 0 || subagents.length === 0) return;
+		for (const subagent of subagents) {
+			if (typeof subagent?.id !== "string" || subagent.id === "") continue;
+			const key = this.metaKey(parent.id, subagent.id);
+			const previous = this.metas.get(key);
+			this.metas.set(key, {
+				...previous === void 0 ? {} : previous,
+				id: subagent.id,
+				status: subagent.status,
+				...typeof subagent.name === "string" ? { name: subagent.name } : {},
+				...typeof subagent.role === "string" ? { role: subagent.role } : {},
+				...typeof subagent.model === "string" ? { model: subagent.model } : {},
+				...typeof subagent.startedAt === "number" ? { startedAt: subagent.startedAt } : {},
+				...typeof subagent.finishedAt === "number" ? { finishedAt: subagent.finishedAt } : {},
+				...typeof subagent.durationMs === "number" ? { durationMs: subagent.durationMs } : {},
+				...typeof subagent.tokens === "number" ? { tokens: subagent.tokens } : {},
+				...typeof subagent.parentId === "string" ? { parentId: subagent.parentId } : {},
+				...typeof subagent.background === "boolean" ? { background: subagent.background } : {}
+			});
+			const meta = this.metas.get(key);
+			this.enqueue(parent, () => this.ensure(parent, meta));
+		}
+	}
+	/** Receive one incremental transcript event over the adapter's read-only child-session channel. */
+	ingest(parent, event) {
+		if (this.disposed || typeof event !== "object" || event === null) return;
+		const subagentId = event.subagentId;
+		if (typeof subagentId !== "string" || subagentId === "") return;
+		const key = this.metaKey(parent.id, subagentId);
+		const previous = this.metas.get(key) ?? {
+			id: subagentId,
+			status: "running"
+		};
+		let meta = previous;
+		if (event.kind === "start") meta = {
+			...previous,
+			id: subagentId,
+			status: "running",
+			...typeof event.name === "string" ? { name: event.name } : {},
+			...typeof event.role === "string" ? { role: event.role } : {},
+			...typeof event.model === "string" ? { model: event.model } : {},
+			...typeof event.startedAt === "number" ? { startedAt: event.startedAt } : {}
+		};
+		else if (event.kind === "end") meta = {
+			...previous,
+			id: subagentId,
+			status: event.status,
+			...typeof event.finishedAt === "number" ? { finishedAt: event.finishedAt } : {},
+			...typeof event.durationMs === "number" ? { durationMs: event.durationMs } : {},
+			...typeof event.tokens === "number" ? { tokens: event.tokens } : {}
+		};
+		this.metas.set(key, meta);
+		this.enqueue(parent, async () => {
+			const live = await this.ensure(parent, meta);
+			if (live === void 0) return;
+			let writer = this.writers.get(live.session.id)?.writer;
+			if (writer === void 0) {
+				const existing = await live.session.readEvents().catch(() => []);
+				writer = new ChildTranscriptWriter(live.session, this.engineId, subagentId, existing);
+				this.writers.set(live.session.id, {
+					parentId: parent.id,
+					writer
+				});
+			}
+			writer.apply(event);
+			try {
+				await this.sessionsFace()?.flush?.(live.session);
+			} catch {}
+		});
+	}
+	sessionsFace() {
+		return this.ctx.get("sessions");
+	}
+	enqueue(parent, task) {
+		const parentId = parent.id;
+		const next = (this.chains.get(parentId) ?? Promise.resolve()).then(task).then(() => void 0).catch((error) => {
+			this.loggerWarn(`subagent session bridge skipped an update: ${error instanceof Error ? error.message : String(error)}`);
+		});
+		this.chains.set(parentId, next);
+		next.finally(() => {
+			if (this.chains.get(parentId) === next) this.chains.delete(parentId);
+		});
+	}
+	loggerWarn(message) {
+		try {
+			this.ctx.logger.warn(message);
+		} catch {}
+	}
+	services() {
+		const data = this.ctx.get("sessionData");
+		const sessions = this.sessionsFace();
+		if (data === void 0 || sessions === void 0) return void 0;
+		if (typeof data.create !== "function" || typeof data.open !== "function") return void 0;
+		if (typeof sessions.prepare !== "function" || typeof sessions.enter !== "function" || typeof sessions.announce !== "function") return void 0;
+		return {
+			data,
+			sessions
+		};
+	}
+	async knownCatalog(parent) {
+		const cached = this.catalogs.get(parent.id);
+		if (cached !== void 0) return cached;
+		const known = /* @__PURE__ */ new Set();
+		try {
+			const events = await parent.session.readEvents();
+			for (const event of events) {
+				if (event.type !== CATALOG_EVENT || typeof event.data !== "object" || event.data === null) continue;
+				const childId = event.data.childId;
+				if (typeof childId === "string") known.add(childId);
+			}
+		} catch (error) {
+			this.loggerWarn(`subagent catalog read failed for "${parent.id}": ${error instanceof Error ? error.message : String(error)}`);
+			this.catalogs.set(parent.id, known);
+			known.add("\0unreadable");
+			return known;
+		}
+		this.catalogs.set(parent.id, known);
+		return known;
+	}
+	async ensure(parent, subagent) {
+		if (this.disposed) return void 0;
+		const services = this.services();
+		if (services === void 0) return void 0;
+		const childId = this.childIdOf(parent.id, subagent.id);
+		const known = await this.knownCatalog(parent);
+		const live = await this.ensureChild(parent, subagent, childId, services);
+		if (live === void 0 || known.has(childId) || known.has("\0unreadable")) return live;
+		const label = subagentCatalogLabel(subagent);
+		try {
+			parent.session.append(CATALOG_EVENT, {
+				version: 1,
+				childId,
+				childCreatedAt: live.session.header.createdAt,
+				mode: "one-shot",
+				...label === void 0 ? {} : { label }
+			});
+			known.add(childId);
+			if (typeof services.sessions.flush === "function") await services.sessions.flush(parent.session).catch(() => false);
+		} catch (error) {
+			this.loggerWarn(`subagent catalog append failed for "${childId}": ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return live;
+	}
+	async ensureChild(parent, subagent, childId, services) {
+		const live = this.live.get(childId);
+		if (live !== void 0) return live;
+		const { data: service, sessions } = services;
+		let data;
+		let mode = "restore";
+		try {
+			data = await service.open(childId, { mode: "write" });
+		} catch (error) {
+			if (errorName(error) !== "SessionPersistenceNotFoundError") throw error;
+			const parentHeader = parent.session.header;
+			data = await service.create(childId, {
+				...parentHeader.cwd === void 0 ? {} : { cwd: parentHeader.cwd },
+				parentSession: parent.id,
+				origin: "subagent",
+				delegationDepth: 1
+			});
+			mode = "create";
+		}
+		let detach;
+		try {
+			const session = sessions.prepare(data, { mode });
+			detach = sessions.enter(session);
+			sessions.announce(session);
+			if (mode === "create") {
+				const label = subagentCatalogLabel(subagent);
+				session.append(DESCRIPTOR_EVENT, {
+					version: 3,
+					mode: "one-shot",
+					provider: `harness-engine:${this.engineId}`,
+					...label === void 0 ? {} : { label }
+				});
+			}
+			if (typeof sessions.flush === "function") await sessions.flush(session).catch(() => false);
+			const child = {
+				session,
+				data,
+				detach
+			};
+			this.live.set(childId, child);
+			return child;
+		} catch (error) {
+			detach?.();
+			await data.close().catch(() => {});
+			throw error;
+		}
+	}
+	/**
+	* Close child flights still open for one released parent conversation, after its queued events have
+	* been applied. Completed writers are untouched; a later start/prompt on the same child may reopen it.
+	*/
+	async finalizeParent(parent) {
+		if (this.disposed) return;
+		this.enqueue(parent, async () => {
+			const sessions = this.sessionsFace();
+			for (const [childId, record] of [...this.writers]) {
+				if (record.parentId !== parent.id) continue;
+				try {
+					record.writer.dispose();
+				} catch (error) {
+					this.loggerWarn(`subagent transcript finalization failed for "${childId}": ${error instanceof Error ? error.message : String(error)}`);
+				}
+				const live = this.live.get(childId);
+				if (live !== void 0) try {
+					await sessions?.flush?.(live.session);
+				} catch {}
+			}
+		});
+		const queued = this.chains.get(parent.id);
+		if (queued !== void 0) await queued;
+	}
+	/** Release bridge-owned child handles when the harness unloads. Sessions stay durable on disk. */
+	async dispose() {
+		this.disposed = true;
+		await Promise.allSettled([...this.chains.values()]);
+		for (const record of this.writers.values()) record.writer.dispose();
+		this.writers.clear();
+		const children = [...this.live.values()];
+		this.live.clear();
+		for (const child of children) try {
+			child.detach();
+		} catch {}
+		await Promise.allSettled(children.map((child) => child.data.close()));
+	}
+};
 //#endregion
 //#region lib/types/stats.js
 /**
@@ -1631,176 +2890,10 @@ function engineNotice(displayName, mcpMounted) {
 		tools
 	].join("\n");
 }
-/** Chunks produced by engine callbacks, drained by the adapter stream in order. */
-var ChunkQueue = class {
-	items = [];
-	wake;
-	ended = false;
-	failure;
-	push(chunk) {
-		if (this.ended) return;
-		this.items.push(chunk);
-		this.notify();
-	}
-	close() {
-		this.ended = true;
-		this.notify();
-	}
-	fail(error) {
-		if (this.ended) return;
-		this.failure = { error };
-		this.ended = true;
-		this.notify();
-	}
-	async *drain() {
-		while (true) {
-			const next = this.items.shift();
-			if (next !== void 0) {
-				yield next;
-				continue;
-			}
-			if (this.ended) {
-				if (this.failure !== void 0) throw this.failure.error;
-				return;
-			}
-			this.wake = Promise.withResolvers();
-			await this.wake.promise;
-		}
-	}
-	notify() {
-		const wake = this.wake;
-		this.wake = void 0;
-		wake?.resolve();
-	}
-};
-/**
-* Assemble engine events into native assistant blocks: consecutive text or reasoning fragments share one block.
-* Tool calls are recorded separately as observation events, never as model tool-call chunks.
-*/
-var TurnWriter = class {
-	push;
-	index = -1;
-	open;
-	blocks = 0;
-	usage;
-	toolOutput = false;
-	constructor(push) {
-		this.push = push;
-	}
-	write(event) {
-		switch (event.kind) {
-			case "text":
-				this.append("text", event.text);
-				return;
-			case "reasoning":
-				this.append("reasoning", event.text);
-				return;
-			case "tool":
-				this.toolOutput = true;
-				return;
-			case "step": return;
-			case "usage":
-				if (event.usage !== void 0) this.usage = event.usage;
-				return;
-			default: throw new Error(`harness: unknown engine event ${JSON.stringify(event)}`);
-		}
-	}
-	finish(outcome, engineName) {
-		this.closeBlock();
-		if (this.usage !== void 0) this.push({
-			type: "usage",
-			usage: this.usage
-		});
-		switch (outcome.kind) {
-			case "completed":
-				this.push(this.blocks === 0 && !this.toolOutput ? {
-					type: "finish",
-					reason: {
-						kind: "error",
-						failure: {
-							message: `${engineName} ended the turn without output`,
-							code: "EMPTY_RESPONSE"
-						}
-					}
-				} : {
-					type: "finish",
-					reason: { kind: "stop" }
-				});
-				return;
-			case "max-tokens":
-				this.push({
-					type: "finish",
-					reason: { kind: "max-tokens" }
-				});
-				return;
-			case "cancelled":
-				this.push({
-					type: "finish",
-					reason: {
-						kind: "aborted",
-						failure: {
-							message: `${engineName} turn cancelled`,
-							code: "ABORTED"
-						}
-					}
-				});
-				return;
-			case "failed":
-				this.push({
-					type: "finish",
-					reason: {
-						kind: "error",
-						failure: {
-							message: outcome.message,
-							code: outcome.code
-						}
-					}
-				});
-				return;
-			default: throw new Error(`harness: unknown engine turn outcome ${JSON.stringify(outcome)}`);
-		}
-	}
-	append(type, text) {
-		if (text.length === 0) return;
-		if (this.open?.type !== type) {
-			this.closeBlock();
-			this.index += 1;
-			this.open = {
-				type,
-				text: ""
-			};
-			this.push({
-				type: "block-start",
-				index: this.index,
-				blockType: type
-			});
-		}
-		this.open.text += text;
-		this.push(type === "text" ? {
-			type: "text-delta",
-			index: this.index,
-			text
-		} : {
-			type: "reasoning-delta",
-			index: this.index,
-			text
-		});
-	}
-	closeBlock() {
-		const open = this.open;
-		if (open === void 0) return;
-		this.open = void 0;
-		this.blocks += 1;
-		this.push({
-			type: "block-end",
-			index: this.index,
-			block: {
-				type: open.type,
-				text: open.text
-			}
-		});
-	}
-};
+/** Latest real user input id, ignoring the empty runtime-context continuation that only opens a native step. */
+function lastUserId(messages) {
+	return messages.findLast((message) => message.role === "user" && message.source?.kind !== "runtime-context")?.id;
+}
 function safeTitle(value) {
 	return value.replace(/(bearer\s+|(?:api[_-]?key|token|secret|password)[\s"']*[:=][\s"']*)[^\s&"',}]+/giu, "$1***").replace(/\bsk-[a-z0-9_-]{12,}/giu, "***").slice(0, 256);
 }
@@ -1828,10 +2921,13 @@ var EngineRoute = class {
 	adapter;
 	entries = /* @__PURE__ */ new Map();
 	pending = /* @__PURE__ */ new Map();
+	/** Engine turns waiting for or consuming their host-driven native steps. */
+	runs = /* @__PURE__ */ new Map();
 	active = /* @__PURE__ */ new Map();
 	turnInfo = /* @__PURE__ */ new Map();
 	closing = false;
 	untrackedCalls = 0;
+	subagentSessions;
 	/**
 	* @param ctx - harness service context providing Agents, LLM, credentials, and the optional policy services.
 	* @param engine - validated engine registration.
@@ -1848,6 +2944,8 @@ var EngineRoute = class {
 		this.auxiliaryFallback = auxiliaryFallback;
 		this.policy = policy;
 		this.adapter = new EngineRouteAdapter(this);
+		this.subagentSessions = new SubagentSessionBridge(ctx, engine.id);
+		ctx.effect(() => () => this.subagentSessions.dispose(), `harness.subagents(${engine.id})`);
 	}
 	answerMode(agent) {
 		return answerModePolicy(this.ctx, agent);
@@ -1857,6 +2955,7 @@ var EngineRoute = class {
 		const entry = this.entries.get(brandString(sessionId));
 		if (entry === void 0) return null;
 		const { childCount, subagents, contextWindow: reportedWindow, contextUsed, mode, modes, plan } = entry.conversation;
+		this.subagentSessions.observe(entry.agent, subagents);
 		const binding = this.records.bindingOf(entry.agent.session);
 		const contextWindow = reportedWindow ?? this.engine.routes[binding?.provider ?? ""]?.models.find((model) => model.id === binding?.model)?.contextWindow;
 		const capabilities = [
@@ -1885,7 +2984,10 @@ var EngineRoute = class {
 			...plan?.length ? { plan } : {},
 			...mode ? { mode } : {},
 			...modes?.length ? { modes } : {},
-			...subagents === void 0 ? {} : { subagents: subagents.map(pickSubagent) },
+			...subagents === void 0 ? {} : { subagents: subagents.map((agent) => ({
+				...pickSubagent(agent),
+				sessionId: this.subagentSessions.childIdOf(entry.agent.id, agent.id)
+			})) },
 			...contextUsed === void 0 ? {} : { contextUsed },
 			...contextWindow === void 0 ? {} : { contextWindow }
 		};
@@ -1934,37 +3036,91 @@ var EngineRoute = class {
 			yield* this.auxiliary(options);
 			return;
 		}
-		const queue = new ChunkQueue();
+		const loopRequest = isAgentLoopRequest(options);
+		const existing = loopRequest ? this.runs.get(agent.id) : void 0;
+		if (existing !== void 0 && existing.agent === agent && existing.stream.awaitingStep) {
+			if (options.signal !== void 0) if (options.signal.aborted) existing.controller.abort(options.signal.reason);
+			else options.signal.addEventListener("abort", () => existing.controller.abort(options.signal?.reason), { once: true });
+			const entry = this.entries.get(agent.id);
+			if (entry !== void 0 && entry.agent === agent) this.reflectContext(agent.session, options, entry.conversation.contextWindow);
+			if (lastUserId(options.messages) !== existing.lastUserId) existing.stream.requestAnotherStep();
+			yield* this.drainRun(agent, existing);
+			return;
+		}
 		const controller = new AbortController();
 		const signal = options.signal === void 0 ? controller.signal : AbortSignal.any([options.signal, controller.signal]);
+		const native = /* @__PURE__ */ new Set();
+		const hostStep = currentStep(agent.session);
+		const steered = loopRequest && hostStep !== void 0 && hostStep.step > 1;
+		const stream = new EngineTurnStream({
+			agent,
+			session: agent.session,
+			engineId: this.engine.id,
+			engineName: name,
+			signal,
+			...options.signal === void 0 ? {} : { hostSignal: options.signal },
+			subscribeSessionEvent: (listener) => this.ctx.on("session/event", (session, event) => {
+				if (session === agent.session) listener(event);
+			}),
+			isNative: (callId) => native.has(callId),
+			mode: loopRequest && !steered ? "steps" : "aggregate",
+			hasPendingUserInput: () => agent.inbox.nextStep.some((message) => message.source.kind !== "runtime-context")
+		});
+		const active = {
+			agent,
+			stream,
+			controller,
+			native,
+			signal,
+			lastUserId: lastUserId(options.messages)
+		};
+		if (loopRequest && !steered) this.runs.set(agent.id, active);
 		const work = (this.pending.get(agent.id) ?? Promise.resolve()).then(async () => {
-			signal.throwIfAborted();
+			if (signal.aborted) {
+				stream.finish({ kind: "cancelled" });
+				return;
+			}
 			if (this.closing || this.ctx.agents.get(agent.id) !== agent) throw stepFailure("HARNESS_ENGINE_UNAVAILABLE", `${name} is no longer available for this session.`);
 			this.active.set(agent, controller);
 			try {
-				await this.runTurn(agent, options, queue, signal);
+				await this.runTurn(agent, options, signal, active);
 			} finally {
 				this.active.delete(agent);
 			}
-		}).then(() => queue.close(), (error) => queue.fail(error));
-		this.pending.set(agent.id, work);
-		work.then(() => {
-			if (this.pending.get(agent.id) === work) this.pending.delete(agent.id);
+		}).then(() => void 0, (error) => {
+			stream.fail(error);
 		});
+		this.pending.set(agent.id, work);
 		const onAbort = () => {
-			if (this.active.get(agent) !== controller) queue.fail(signal.reason);
+			if (this.active.get(agent) !== controller) stream.finish({ kind: "cancelled" });
 		};
 		signal.addEventListener("abort", onAbort, { once: true });
 		if (signal.aborted) onAbort();
-		try {
-			yield* queue.drain();
-		} finally {
+		work.then(() => {
 			signal.removeEventListener("abort", onAbort);
-			queue.close();
-			if (this.active.get(agent) === controller || this.pending.get(agent.id) === work) controller.abort();
+			if (this.pending.get(agent.id) === work) this.pending.delete(agent.id);
+			if (stream.done && (stream.currentAttached || signal.aborted)) this.releaseRun(agent, active);
+		});
+		yield* this.drainRun(agent, active);
+	}
+	/** Attach the next native step of one engine turn and relay its chunks to the host loop. */
+	async *drainRun(agent, active) {
+		const chunks = active.stream.take();
+		if (chunks === void 0) throw stepFailure("HARNESS_ENGINE_UNAVAILABLE", `${this.engine.displayName} produced no further model step for this session.`);
+		let completed = false;
+		try {
+			yield* chunks;
+			completed = true;
+		} finally {
+			if (!completed) active.controller.abort();
+			const stream = active.stream;
+			if (stream.done && (stream.currentAttached || active.signal.aborted)) this.releaseRun(agent, active);
 		}
 	}
-	async runTurn(agent, options, queue, signal) {
+	releaseRun(agent, active) {
+		if (this.runs.get(agent.id) === active) this.runs.delete(agent.id);
+	}
+	async runTurn(agent, options, signal, active) {
 		const name = this.engine.displayName;
 		const policy = this.answerMode(agent);
 		if (policy.restricted) {
@@ -1995,8 +3151,7 @@ var EngineRoute = class {
 		let totals;
 		let costUsd;
 		let status = "failed";
-		const native = /* @__PURE__ */ new Set();
-		const toolRecords = /* @__PURE__ */ new Map();
+		const native = active.native;
 		let opened;
 		const host = currentStep(agent.session) ?? {
 			turn: 0,
@@ -2026,9 +3181,7 @@ var EngineRoute = class {
 			signal.throwIfAborted();
 			const conversation = entry.conversation;
 			this.reflectContext(agent.session, options, conversation.contextWindow);
-			const writer = new TurnWriter((chunk) => {
-				queue.push(chunk);
-			});
+			const run = active.stream;
 			const outcome = await conversation.turn({
 				content: input.content,
 				text: input.content.filter((part) => typeof part === "string"),
@@ -2059,7 +3212,6 @@ var EngineRoute = class {
 								this.ctx.logger.warn("harness: 记录步骤统计失败 %o", error);
 							}
 						}
-						return;
 					}
 					if ((event.kind === "text" || event.kind === "reasoning") && event.text) firstMs ??= Date.now() - started;
 					if (event.kind === "usage") {
@@ -2075,12 +3227,14 @@ var EngineRoute = class {
 						costUsd = event.costUsd;
 						if (event.turnUsage !== void 0) finalTurnUsage = event.turnUsage;
 					}
+					let emittedTitle;
 					if (event.kind === "tool") {
 						const id = event.callId;
 						const previous = entry.tools.get(id);
 						const terminal = event.status === "completed" || event.status === "failed";
 						if ((previous?.status === "completed" || previous?.status === "failed") && !terminal) return;
 						const title = safeTitle(event.title || previous?.title || event.toolKind || "工具");
+						emittedTitle = title;
 						if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title)) native.add(id);
 						const detail = event.detail;
 						const now = Date.now();
@@ -2105,31 +3259,22 @@ var EngineRoute = class {
 							...diffs === void 0 ? {} : { diffs }
 						});
 						if (entry.tools.size > 64) entry.tools.delete(entry.tools.keys().next().value);
-						if (!native.has(id)) {
-							let record = toolRecords.get(id);
-							if (record === void 0) {
-								record = beginExternalTool(agent.session, this.engine.id, {
-									callId: id,
-									title,
-									status: event.status,
-									engineName: this.engine.displayName,
-									...event.toolKind === void 0 ? {} : { toolKind: event.toolKind },
-									...detail === void 0 ? {} : { detail }
-								});
-								if (record !== void 0) toolRecords.set(id, record);
-							}
-							if (terminal) record?.finish(event.status, detail);
-							else if (detail !== void 0) record?.update(detail);
-						}
 					}
-					writer.write(event);
+					run.emit(event.kind === "tool" ? {
+						...event,
+						title: emittedTitle ?? event.title
+					} : event);
 				},
 				ask: (questions) => this.ask(agent, questions, signal),
 				decide: (request) => this.decide(agent, request, signal)
 			});
-			status = outcome.kind;
+			const effective = signal.aborted && outcome.kind !== "completed" ? { kind: "cancelled" } : outcome;
+			status = effective.kind;
 			this.reflectContext(agent.session, options, conversation.contextWindow);
-			writer.finish(outcome, name);
+			run.finish(effective);
+		} catch (error) {
+			active.stream.fail(error);
+			throw error;
 		} finally {
 			const finalStats = stepNumber === 0 ? applyTurnUsage({
 				...emptyTurnStats(),
@@ -2150,7 +3295,6 @@ var EngineRoute = class {
 			};
 			this.records.report?.(row);
 			if (opened) {
-				for (const record of toolRecords.values()) record.finish(status === "completed" ? "completed" : "failed");
 				for (const [id, tool] of opened.tools) if (tool.status === "pending" || tool.status === "in_progress") opened.tools.set(id, {
 					...tool,
 					status: status === "completed" ? "completed" : "failed",
@@ -2204,7 +3348,42 @@ var EngineRoute = class {
 	async drop(entry) {
 		if (this.entries.get(entry.agent.id) === entry) this.entries.delete(entry.agent.id);
 		if (entry.idle !== void 0) clearTimeout(entry.idle);
-		await entry.conversation.close();
+		let failure;
+		let failed = false;
+		try {
+			await entry.conversation.close();
+		} catch (error) {
+			failed = true;
+			failure = error;
+		}
+		try {
+			await this.waitForConversationClosed(entry.conversation.closed);
+		} catch {}
+		try {
+			entry.unsubscribe?.();
+		} catch {}
+		entry.unsubscribe = void 0;
+		try {
+			await this.subagentSessions.finalizeParent(entry.agent);
+		} catch (error) {
+			this.ctx.logger.warn(`harness ${this.engine.id}: finalizing child transcripts failed: %o`, error);
+		}
+		if (failed) throw failure;
+	}
+	/** Give an adapter's own closed callbacks one bounded turn to emit terminal child events. */
+	waitForConversationClosed(closed) {
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				resolve();
+			};
+			const timer = setTimeout(finish, 500);
+			timer.unref();
+			Promise.resolve(closed).then(finish, finish);
+		});
 	}
 	scheduleIdle(agent) {
 		const entry = this.entries.get(agent.id);
@@ -2292,18 +3471,37 @@ var EngineRoute = class {
 			await endpoint?.close();
 			throw error;
 		}
+		let unsubscribe;
+		if (typeof conversation.observeSubagentSessions === "function") try {
+			unsubscribe = conversation.observeSubagentSessions((event) => {
+				this.subagentSessions.ingest(agent, event);
+			});
+		} catch (error) {
+			this.ctx.logger.warn(`harness ${this.engine.id}: read-only subagent transcript channel unavailable: ${error instanceof Error ? error.message : String(error)}`);
+		}
 		const entry = {
 			agent,
 			conversation,
 			cwd,
 			idle: void 0,
-			tools: /* @__PURE__ */ new Map()
+			tools: /* @__PURE__ */ new Map(),
+			unsubscribe
 		};
 		this.entries.set(agent.id, entry);
 		conversation.closed.then(() => {
 			if (this.entries.get(agent.id) !== entry) return;
 			this.entries.delete(agent.id);
 			if (entry.idle !== void 0) clearTimeout(entry.idle);
+			queueMicrotask(() => {
+				if (entry.unsubscribe === void 0) return;
+				try {
+					entry.unsubscribe();
+				} catch {}
+				entry.unsubscribe = void 0;
+				this.subagentSessions.finalizeParent(agent).catch((error) => {
+					this.ctx.logger.warn(`harness ${this.engine.id}: finalizing child transcripts failed: %o`, error);
+				});
+			});
 		});
 		return entry;
 	}

@@ -185,6 +185,15 @@ export function processDescription(engine, t) {
 export function agentTitle(agent) {
     return clean(agent.name) ?? clean(agent.role) ?? agent.id;
 }
+/**
+ * Child session id a subagent resolves to: the bridged `sessionId` field when
+ * the host reports one, else the agent id itself. Only ids that also appear in
+ * the host session list are navigable; engine-internal ids stay expand-only.
+ */
+export function childSessionIdOf(agent) {
+    const bridged = agent.sessionId;
+    return typeof bridged === 'string' && bridged !== '' ? bridged : agent.id;
+}
 /** Localized subagent status label. */
 export function agentStatusLabel(agent, t) {
     return t(AGENT_STATUS_KEY[agent.status]);
