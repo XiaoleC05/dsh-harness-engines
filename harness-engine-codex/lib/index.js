@@ -971,217 +971,115 @@ function readCodexCatalog(file) {
 	return readCached(file, catalogs, (source) => catalogEntries(JSON.parse(source)));
 }
 //#endregion
-//#region lib/types/subagents.js
-const RECENT_LIMIT = 8;
-function record(value) {
-	if (typeof value === "object" && value !== null && !Array.isArray(value)) return value;
+//#region lib/types/narrative.js
+/**
+* Protocol-order process semantics of one Codex turn.
+*
+* Codex app-server 0.180 has no public per-model-request notification (its only response-usage
+* notification is the internal `rawResponse/completed`). This module closes a step only on a boundary
+* it can prove from the public item lifecycle: reasoning or agent-message content starting after the
+* current request already produced tool activity that has fully settled. A model response finishes
+* streaming prose before its tools execute, and the next request begins only after every tool of the
+* previous one reported a terminal state. A new request that opens directly with another tool call is
+* indistinguishable from a sequestered sibling tool call, so it is deliberately not guessed; the host
+* still groups it from tool observations and turn completion.
+* @module
+*/
+/**
+* Map one protocol `MessagePhase` (`commentary | partial_answer | final_answer`, or absent/null for
+* legacy and inconsistent providers) to the harness text phase. Only explicit commentary is narration,
+* and only an explicit final answer is asserted as `answer`; partial answers and unknown phases stay
+* visible text without over-claiming the trailing answer.
+* @param value - raw `item.phase` from a Codex agent-message item.
+* @returns the phase to attach to the text event, or undefined to leave the text unclassified.
+*/
+function codexTextPhase(value) {
+	if (value === "commentary") return "commentary";
+	if (value === "final_answer") return "answer";
 }
-function label(value) {
-	const name = typeof value === "string" ? value.trim() : "";
-	return /^[\p{L}\p{N}_.: -]{1,64}$/u.test(name) ? name : void 0;
+function freshRound(at) {
+	return {
+		startedAt: at,
+		tools: /* @__PURE__ */ new Set(),
+		openTools: /* @__PURE__ */ new Set(),
+		sawOutput: false
+	};
 }
-function modelName(value) {
-	const name = typeof value === "string" ? value.trim() : "";
-	return /^[\p{L}\p{N}_.:@+/-]{1,80}$/u.test(name) ? name : void 0;
-}
-function pathName(value) {
-	return typeof value === "string" ? label(value.split("/").at(-1)) : void 0;
-}
-function count$1(value) {
-	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-function collabStatus(status) {
-	switch (status) {
-		case "pendingInit": return "starting";
-		case "running": return "running";
-		case "completed": return "completed";
-		case "errored": return "failed";
-		case "interrupted":
-		case "notFound":
-		case "shutdown": return "stopped";
-		default: return;
-	}
-}
-function finished(status) {
-	return status === "completed" || status === "stopped" || status === "failed";
-}
-function threadStatus(value) {
-	const status = record(value);
-	switch (status?.type) {
-		case "active": {
-			const flags = status.activeFlags;
-			return Array.isArray(flags) && (flags.includes("waitingOnApproval") || flags.includes("waitingOnUserInput")) ? "waiting" : "running";
-		}
-		case "systemError": return "failed";
-		case "notLoaded": return "stopped";
-		case "idle": return "completed";
-		default: return;
-	}
-}
-/** A waiting activity label comes only from Codex active flags, never from messages or prompts. */
-function waitingLabel(value) {
-	const flags = record(value)?.activeFlags;
-	if (!Array.isArray(flags)) return void 0;
-	if (flags.includes("waitingOnApproval")) return "等待审批";
-	if (flags.includes("waitingOnUserInput")) return "等待用户输入";
-}
-function sameAgent(previous, next) {
-	const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
-	for (const key of keys) if (Reflect.get(previous, key) !== Reflect.get(next, key)) return false;
-	return true;
-}
-/** Multiple tool calls and thread events can report the same child. Key by its thread, never by a tool id. */
-var CodexSubagents = class {
+/** Tracks the internal model requests of one Codex turn and emits their `step` statistics. */
+var CodexTurnNarrative = class {
 	now;
-	agents = /* @__PURE__ */ new Map();
+	round;
+	finished = false;
+	/**
+	* @param now - clock used for observation timestamps.
+	*/
 	constructor(now = Date.now) {
 		this.now = now;
+		this.round = freshRound(now());
 	}
-	snapshot() {
-		const active = [];
-		const recent = [];
-		for (const agent of this.agents.values()) if (finished(agent.status)) recent.push(agent);
-		else active.push(agent);
-		return [...active, ...recent];
-	}
-	update(id, status, name, meta = {}) {
-		const previous = this.agents.get(id);
-		const timestamp = this.now();
-		const nextName = name ?? previous?.name;
-		const role = meta.role ?? previous?.role;
-		const model = meta.model ?? previous?.model;
-		const parentId = meta.parentId ?? previous?.parentId;
-		const background = meta.background ?? previous?.background;
-		const tokens = meta.tokens ?? previous?.tokens;
-		const nowFinished = finished(status);
-		const wasFinished = previous !== void 0 && finished(previous.status);
-		const lastActivity = nowFinished ? void 0 : meta.lastActivity === void 0 ? previous?.lastActivity : meta.lastActivity === null ? void 0 : meta.lastActivity;
-		let startedAt;
-		let finishedAt;
-		let durationMs;
-		if (nowFinished) if (wasFinished && previous !== void 0 && previous.finishedAt !== void 0) {
-			startedAt = previous.startedAt;
-			finishedAt = previous.finishedAt;
-			durationMs = previous.durationMs;
-		} else {
-			startedAt = previous?.startedAt;
-			finishedAt = timestamp;
-			durationMs = startedAt === void 0 ? void 0 : Math.max(0, finishedAt - startedAt);
+	/**
+	* Reasoning or agent-message content is about to be emitted. When the current request already
+	* produced tool activity that fully settled, this content can only belong to the next request: close
+	* the previous request with `closed: true` and open a fresh round. Empty or ignored item starts must
+	* not call this, so a closed round is always followed by real content.
+	* @param at - observation time of the content.
+	* @returns the step event to emit before that content, if any.
+	*/
+	output(at = this.now()) {
+		if (this.finished) return [];
+		const round = this.round;
+		let steps = [];
+		if (round.tools.size > 0 && round.openTools.size === 0) {
+			steps = [{
+				kind: "step",
+				completedAt: at,
+				startedAt: round.startedAt,
+				...round.firstTokenAt === void 0 ? {} : { firstTokenAt: round.firstTokenAt },
+				closed: true
+			}];
+			this.round = freshRound(at);
 		}
-		else startedAt = wasFinished ? timestamp : previous?.startedAt ?? timestamp;
-		const next = {
-			id,
-			status,
-			...nextName === void 0 ? {} : { name: nextName },
-			...role === void 0 ? {} : { role },
-			...model === void 0 ? {} : { model },
-			...parentId === void 0 ? {} : { parentId },
-			...startedAt === void 0 ? {} : { startedAt },
-			...finishedAt === void 0 ? {} : { finishedAt },
-			...durationMs === void 0 ? {} : { durationMs },
-			...tokens === void 0 ? {} : { tokens },
-			...lastActivity === void 0 ? {} : { lastActivity },
-			...background === void 0 ? {} : { background }
+		this.round.sawOutput = true;
+		this.round.firstTokenAt ??= at;
+		return steps;
+	}
+	/**
+	* One tool-like item of the current request started: a visible tool call or an invisible collab call.
+	* @param id - item id within the turn.
+	*/
+	toolStart(id) {
+		if (this.finished || id.length === 0) return;
+		this.round.tools.add(id);
+		this.round.openTools.add(id);
+	}
+	/**
+	* One tool-like item reached a terminal state. A completion observed without its start still counts
+	* as one settled call of this request.
+	* @param id - item id within the turn.
+	*/
+	toolSettle(id) {
+		if (this.finished || id.length === 0) return;
+		this.round.tools.add(id);
+		this.round.openTools.delete(id);
+	}
+	/**
+	* Settle the turn's last request with a plain statistics record. Never `closed: true`: the host closes
+	* its native step from the turn outcome, and a closed record here would turn the final answer into an
+	* intermediate step.
+	* @param at - turn settlement time.
+	* @returns the final statistics record, or undefined when the turn produced nothing observable.
+	*/
+	finish(at = this.now()) {
+		if (this.finished) return void 0;
+		this.finished = true;
+		const round = this.round;
+		if (!round.sawOutput && round.tools.size === 0) return void 0;
+		return {
+			kind: "step",
+			completedAt: at,
+			startedAt: round.startedAt,
+			...round.firstTokenAt === void 0 ? {} : { firstTokenAt: round.firstTokenAt }
 		};
-		if (previous !== void 0 && sameAgent(previous, next)) return;
-		if (nowFinished && (!wasFinished || previous?.status !== status || previous?.name !== nextName)) this.agents.delete(id);
-		this.agents.set(id, next);
-		if (nowFinished && this.agents.size > RECENT_LIMIT) {
-			const recent = [...this.agents.values()].filter((agent) => finished(agent.status));
-			if (recent.length > RECENT_LIMIT) this.agents.delete(recent[0].id);
-		}
-	}
-	/** The parent tool's status describes the request. Child outcomes are in agentsStates. */
-	item(parent, value, late = false) {
-		const item = record(value);
-		if (item?.type === "subAgentActivity") {
-			const id = item.agentThreadId;
-			if (typeof id !== "string" || !id || id === parent) return;
-			if (late && (!this.agents.has(id) || item.kind !== "completed" && item.kind !== "interrupted")) return;
-			const name = pathName(item.agentPath);
-			const meta = { parentId: label(parent) };
-			switch (item.kind) {
-				case "started":
-				case "interacted":
-					this.update(id, "running", name, meta);
-					break;
-				case "completed":
-					this.update(id, "completed", name, meta);
-					break;
-				case "interrupted":
-					this.update(id, "stopped", name, meta);
-					break;
-			}
-			return;
-		}
-		if (late || item?.type !== "collabAgentToolCall" || item.senderThreadId !== parent) return;
-		const meta = {
-			model: modelName(item.model),
-			parentId: label(item.senderThreadId),
-			background: typeof item.background === "boolean" ? item.background : void 0
-		};
-		const states = record(item.agentsStates) ?? {};
-		for (const [id, state] of Object.entries(states)) {
-			const status = collabStatus(record(state)?.status);
-			if (id && id !== parent && status !== void 0) this.update(id, status, void 0, meta);
-		}
-		if (item.status !== "completed" || !Array.isArray(item.receiverThreadIds)) return;
-		for (const id of item.receiverThreadIds) {
-			if (typeof id !== "string" || !id || id === parent) continue;
-			if (item.tool === "closeAgent" || item.tool === "interruptAgent") this.update(id, "stopped", void 0, meta);
-			else if (!Object.hasOwn(states, id) && (item.tool === "spawnAgent" || item.tool === "resumeAgent" || item.tool === "sendInput" || item.tool === "followupTask")) this.update(id, "running", void 0, meta);
-		}
-	}
-	/** Child notifications have their own turn ids and can arrive while the parent is idle. */
-	thread(parent, method, params) {
-		if (method === "thread/started") {
-			const thread = record(params.thread);
-			const id = thread?.id;
-			if (!thread || typeof id !== "string" || !id || id === parent) return;
-			const spawn = record(record(record(thread.source)?.subAgent)?.thread_spawn);
-			if ((thread.parentThreadId ?? spawn?.parent_thread_id) !== parent) return;
-			const previous = this.agents.get(id);
-			const name = pathName(spawn?.agent_path) ?? previous?.name ?? label(thread.agentNickname) ?? label(spawn?.agent_nickname) ?? label(thread.agentRole) ?? label(spawn?.agent_role);
-			const meta = {
-				role: label(thread.agentRole) ?? label(thread.agentType) ?? label(spawn?.agent_role) ?? label(spawn?.agent_type),
-				model: modelName(thread.model) ?? modelName(spawn?.model),
-				parentId: label(thread.parentThreadId) ?? label(spawn?.parent_thread_id),
-				background: typeof thread.background === "boolean" ? thread.background : typeof spawn?.background === "boolean" ? spawn.background : void 0
-			};
-			const initial = threadStatus(thread.status);
-			const status = initial === "completed" || !initial ? previous?.status ?? "starting" : initial;
-			this.update(id, status, name, {
-				...meta,
-				...status === "waiting" ? { lastActivity: waitingLabel(thread.status) ?? null } : {}
-			});
-			return;
-		}
-		const id = params.threadId;
-		if (typeof id !== "string") return;
-		const agent = this.agents.get(id);
-		if (!agent) return;
-		if (method === "thread/tokenUsage/updated") {
-			const total = record(record(params.tokenUsage)?.total);
-			const reported = total?.totalTokens;
-			const input = total?.inputTokens;
-			const output = total?.outputTokens;
-			const tokens = count$1(reported) ? reported : count$1(input) && count$1(output) ? input + output : void 0;
-			if (tokens !== void 0) this.update(id, agent.status, agent.name, { tokens });
-			return;
-		}
-		if (method === "turn/started") this.update(id, "running", agent.name, { lastActivity: null });
-		if (method === "turn/completed") {
-			const status = record(params.turn)?.status;
-			if (status === "completed") this.update(id, "completed", agent.name, { lastActivity: null });
-			if (status === "failed") this.update(id, "failed", agent.name, { lastActivity: null });
-			if (status === "interrupted") this.update(id, "stopped", agent.name, { lastActivity: null });
-		}
-		if (method === "thread/closed" && !finished(agent.status)) this.update(id, "stopped", agent.name, { lastActivity: null });
-		if (method !== "thread/status/changed") return;
-		const status = threadStatus(params.status);
-		if (status === void 0 || finished(agent.status) && (status === "completed" || status === "stopped")) return;
-		const lastActivity = status === "waiting" ? waitingLabel(params.status) ?? null : null;
-		this.update(id, status, agent.name, { lastActivity });
 	}
 };
 //#endregion
@@ -1648,6 +1546,616 @@ function trackCodexTool(pending, item, finished) {
 	};
 }
 //#endregion
+//#region lib/types/subagents.js
+const RECENT_LIMIT = 8;
+/** Parent collaboration tools whose `prompt` is user-visible input delivered to each receiver. */
+const PROMPT_TOOLS = new Set([
+	"spawnAgent",
+	"resumeAgent",
+	"sendInput",
+	"followupTask",
+	"sendMessage"
+]);
+const RECEIVER_RUNNING_TOOLS = new Set([
+	"spawnAgent",
+	"resumeAgent",
+	"sendInput",
+	"followupTask"
+]);
+function record(value) {
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) return value;
+}
+function label(value) {
+	const name = typeof value === "string" ? value.trim() : "";
+	return /^[\p{L}\p{N}_.: -]{1,64}$/u.test(name) ? name : void 0;
+}
+function modelName(value) {
+	const name = typeof value === "string" ? value.trim() : "";
+	return /^[\p{L}\p{N}_.:@+/-]{1,80}$/u.test(name) ? name : void 0;
+}
+function pathName(value) {
+	return typeof value === "string" ? label(value.split("/").at(-1)) : void 0;
+}
+function count$1(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function collabStatus(status) {
+	switch (status) {
+		case "pendingInit": return "starting";
+		case "running": return "running";
+		case "completed": return "completed";
+		case "errored": return "failed";
+		case "interrupted":
+		case "notFound":
+		case "shutdown": return "stopped";
+		default: return;
+	}
+}
+function finished(status) {
+	return status === "completed" || status === "stopped" || status === "failed";
+}
+function threadStatus(value) {
+	const status = record(value);
+	switch (status?.type) {
+		case "active": {
+			const flags = status.activeFlags;
+			return Array.isArray(flags) && (flags.includes("waitingOnApproval") || flags.includes("waitingOnUserInput")) ? "waiting" : "running";
+		}
+		case "systemError": return "failed";
+		case "notLoaded": return "stopped";
+		case "idle": return "completed";
+		default: return;
+	}
+}
+/** A waiting activity label comes only from Codex active flags, never from messages or prompts. */
+function waitingLabel(value) {
+	const flags = record(value)?.activeFlags;
+	if (!Array.isArray(flags)) return void 0;
+	if (flags.includes("waitingOnApproval")) return "等待审批";
+	if (flags.includes("waitingOnUserInput")) return "等待用户输入";
+}
+/**
+* A fixed coarse activity label for one child item. The parent snapshot and process status are
+* visible outside the child's read-only session, so nothing from the child's payload (command,
+* query, path, tool arguments, server name, output, error, message or reasoning) is copied into
+* a label: only the kind of visible work is reported.
+*/
+function activityLabel(item) {
+	if (item === void 0) return void 0;
+	switch (item.type) {
+		case "commandExecution": return "执行命令";
+		case "fileChange": return "修改文件";
+		case "mcpToolCall": return "调用 MCP 工具";
+		case "dynamicToolCall": return "调用工具";
+		case "webSearch": return "搜索网页";
+		case "imageView": return "查看图片";
+		case "agentMessage": return "回复中";
+		case "reasoning": return "思考中";
+		case "plan": return "更新计划";
+		default: return;
+	}
+}
+function sameAgent(previous, next) {
+	const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
+	for (const key of keys) if (Reflect.get(previous, key) !== Reflect.get(next, key)) return false;
+	return true;
+}
+/** Text of one protocol user message (text input parts only; attachments carry no inline text). */
+function userMessageText(item) {
+	const content = item.content;
+	if (!Array.isArray(content)) return "";
+	const parts = [];
+	for (const raw of content) {
+		const part = record(raw);
+		if (part?.type === "text" && typeof part.text === "string" && part.text.length > 0) parts.push(part.text);
+	}
+	return parts.join("\n");
+}
+/** User-facing summary of a settled reasoning item; raw content is only a fallback when no summary exists. */
+function reasoningText(item) {
+	const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === "string" && part.length > 0) : [];
+	return (summary.length > 0 ? summary : Array.isArray(item.content) ? item.content.filter((part) => typeof part === "string" && part.length > 0) : []).join("\n\n");
+}
+function emptyTranscript() {
+	return {
+		started: false,
+		active: false,
+		terminal: false,
+		staleTurnIds: /* @__PURE__ */ new Set(),
+		activeTurnId: void 0,
+		prompts: [],
+		itemPhases: /* @__PURE__ */ new Map(),
+		streamedText: /* @__PURE__ */ new Set(),
+		streamedReasoning: /* @__PURE__ */ new Set(),
+		toolDetails: /* @__PURE__ */ new Map()
+	};
+}
+/** Multiple tool calls and thread events can report the same child. Key by its thread, never by a tool id. */
+var CodexSubagents = class {
+	now;
+	onListenerError;
+	agents = /* @__PURE__ */ new Map();
+	transcripts = /* @__PURE__ */ new Map();
+	listeners = /* @__PURE__ */ new Set();
+	/**
+	* @param now - clock for snapshot timestamps.
+	* @param onListenerError - receives an observer failure; tracking and the parent stream continue regardless.
+	*/
+	constructor(now = Date.now, onListenerError) {
+		this.now = now;
+		this.onListenerError = onListenerError;
+	}
+	snapshot() {
+		const active = [];
+		const recent = [];
+		for (const agent of this.agents.values()) if (finished(agent.status)) recent.push(agent);
+		else active.push(agent);
+		return [...active, ...recent];
+	}
+	/**
+	* Subscribe to read-only child transcript events. Events are delivered synchronously in protocol order.
+	* @param listener - called for each child prompt, reasoning, text, tool and terminal event.
+	* @returns an unsubscribe function; a released listener receives nothing further.
+	*/
+	subscribe(listener) {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+	publish(event) {
+		for (const listener of [...this.listeners]) try {
+			listener(event);
+		} catch (error) {
+			this.onListenerError?.(error);
+		}
+	}
+	transcript(id) {
+		let state = this.transcripts.get(id);
+		if (state === void 0) {
+			state = emptyTranscript();
+			this.transcripts.set(id, state);
+		}
+		return state;
+	}
+	/** Reset everything scoped to one flight; earlier turns become stale so late notifications cannot mix in. */
+	resetFlight(state) {
+		if (state.activeTurnId !== void 0) state.staleTurnIds.add(state.activeTurnId);
+		state.activeTurnId = void 0;
+		state.prompts.length = 0;
+		state.itemPhases.clear();
+		state.streamedText.clear();
+		state.streamedReasoning.clear();
+		state.toolDetails.clear();
+	}
+	publishStart(id, agent, state) {
+		state.started = true;
+		state.active = true;
+		this.publish({
+			kind: "start",
+			subagentId: id,
+			...agent.name === void 0 ? {} : { name: agent.name },
+			...agent.role === void 0 ? {} : { role: agent.role },
+			...agent.model === void 0 ? {} : { model: agent.model },
+			...agent.startedAt === void 0 ? {} : { startedAt: agent.startedAt }
+		});
+	}
+	/** A finished child became active again: open another flight under the same subagent id. */
+	reopenFlight(id, agent) {
+		const state = this.transcript(id);
+		if (state.terminal) return;
+		this.resetFlight(state);
+		this.publishStart(id, agent, state);
+	}
+	/**
+	* Open the child's transcript channel on real activity, emitting `start` with coarse metadata only
+	* at the beginning of each flight. Permanently closed transcripts never reopen.
+	*/
+	openSession(id) {
+		const agent = this.agents.get(id);
+		if (agent === void 0) return void 0;
+		const state = this.transcript(id);
+		if (state.terminal) return void 0;
+		if (!state.active) {
+			this.resetFlight(state);
+			this.publishStart(id, agent, state);
+		}
+		return {
+			agent,
+			state
+		};
+	}
+	/** Publish the end of the open flight; completed flights stay reusable, permanent closure seals the transcript. */
+	publishEnd(id, agent, state) {
+		state.active = false;
+		if (state.activeTurnId !== void 0) state.staleTurnIds.add(state.activeTurnId);
+		state.activeTurnId = void 0;
+		this.publish({
+			kind: "end",
+			subagentId: id,
+			status: agent.status === "completed" ? "completed" : agent.status === "failed" ? "failed" : "stopped",
+			...agent.finishedAt === void 0 ? {} : { finishedAt: agent.finishedAt },
+			...agent.durationMs === void 0 ? {} : { durationMs: agent.durationMs },
+			...agent.tokens === void 0 ? {} : { tokens: agent.tokens }
+		});
+	}
+	/**
+	* End the current flight once the snapshot row is settled. `completed` is a reusable flight end;
+	* `failed`/`stopped` and `seal` (thread closed/archived/deleted, process exit) permanently retire
+	* the transcript. An already-ended flight is not ended twice; a new active flight always ends.
+	*/
+	endSession(id, seal = false) {
+		const agent = this.agents.get(id);
+		if (agent === void 0 || !finished(agent.status)) return;
+		const state = this.transcript(id);
+		if (state.terminal) return;
+		const permanent = seal || agent.status === "failed" || agent.status === "stopped";
+		if (!state.active) if (!state.started) this.openSession(id);
+		else {
+			if (permanent) state.terminal = true;
+			return;
+		}
+		this.publishEnd(id, agent, state);
+		if (permanent) state.terminal = true;
+	}
+	/**
+	* Emit one delivered user prompt. The thread preview is the initial user message; an exact or
+	* fuller copy of the same message (collab prompt, userMessage item) is not a second user turn.
+	*/
+	emitPrompt(id, text, source) {
+		if (text.trim().length === 0) return;
+		const live = this.openSession(id);
+		if (live === void 0) return;
+		for (const previous of live.state.prompts) {
+			if (previous.text === text) return;
+			if ((previous.source === "preview" || source === "preview") && (previous.text.startsWith(text) || text.startsWith(previous.text))) return;
+		}
+		live.state.prompts.push({
+			text,
+			source
+		});
+		this.publish({
+			kind: "prompt",
+			subagentId: id,
+			text
+		});
+	}
+	/** The app-server process exited: settle every still-open child transcript (active flights stop). */
+	settle() {
+		for (const [id, agent] of [...this.agents]) {
+			if (this.transcripts.get(id)?.terminal) continue;
+			if (finished(agent.status)) this.endSession(id, true);
+			else {
+				this.update(id, "stopped", agent.name, { lastActivity: null });
+				this.endSession(id, true);
+			}
+		}
+	}
+	update(id, status, name, meta = {}) {
+		const previous = this.agents.get(id);
+		if (!finished(status) && this.transcripts.get(id)?.terminal === true) return;
+		const timestamp = this.now();
+		const nextName = name ?? previous?.name;
+		const role = meta.role ?? previous?.role;
+		const model = meta.model ?? previous?.model;
+		const parentId = meta.parentId ?? previous?.parentId;
+		const background = meta.background ?? previous?.background;
+		const tokens = meta.tokens ?? previous?.tokens;
+		const nowFinished = finished(status);
+		const wasFinished = previous !== void 0 && finished(previous.status);
+		const lastActivity = nowFinished ? void 0 : meta.lastActivity === void 0 ? previous?.lastActivity : meta.lastActivity === null ? void 0 : meta.lastActivity;
+		let startedAt;
+		let finishedAt;
+		let durationMs;
+		if (nowFinished) if (wasFinished && previous !== void 0 && previous.finishedAt !== void 0) {
+			startedAt = previous.startedAt;
+			finishedAt = previous.finishedAt;
+			durationMs = previous.durationMs;
+		} else {
+			startedAt = previous?.startedAt;
+			finishedAt = timestamp;
+			durationMs = startedAt === void 0 ? void 0 : Math.max(0, finishedAt - startedAt);
+		}
+		else startedAt = wasFinished ? timestamp : previous?.startedAt ?? timestamp;
+		const next = {
+			id,
+			status,
+			...nextName === void 0 ? {} : { name: nextName },
+			...role === void 0 ? {} : { role },
+			...model === void 0 ? {} : { model },
+			...parentId === void 0 ? {} : { parentId },
+			...startedAt === void 0 ? {} : { startedAt },
+			...finishedAt === void 0 ? {} : { finishedAt },
+			...durationMs === void 0 ? {} : { durationMs },
+			...tokens === void 0 ? {} : { tokens },
+			...lastActivity === void 0 ? {} : { lastActivity },
+			...background === void 0 ? {} : { background }
+		};
+		if (previous !== void 0 && sameAgent(previous, next)) return;
+		if (nowFinished && (!wasFinished || previous?.status !== status || previous?.name !== nextName)) this.agents.delete(id);
+		this.agents.set(id, next);
+		if (previous?.status === "completed" && !nowFinished) this.reopenFlight(id, next);
+		if (nowFinished && this.agents.size > RECENT_LIMIT) {
+			const recent = [...this.agents.values()].filter((agent) => finished(agent.status));
+			if (recent.length > RECENT_LIMIT) this.agents.delete(recent[0].id);
+		}
+	}
+	/** The parent tool's status describes the request. Child outcomes are in agentsStates. */
+	item(parent, value, late = false) {
+		const item = record(value);
+		if (item?.type === "subAgentActivity") {
+			const id = item.agentThreadId;
+			if (typeof id !== "string" || !id || id === parent) return;
+			if (late && (!this.agents.has(id) || item.kind !== "completed" && item.kind !== "interrupted")) return;
+			const name = pathName(item.agentPath);
+			const meta = {
+				parentId: label(parent),
+				model: modelName(item.model)
+			};
+			switch (item.kind) {
+				case "started":
+				case "interacted":
+					this.update(id, "running", name, meta);
+					this.openSession(id);
+					break;
+				case "completed":
+					this.update(id, "completed", name, meta);
+					this.endSession(id);
+					break;
+				case "interrupted":
+					this.update(id, "stopped", name, meta);
+					this.endSession(id);
+					break;
+			}
+			return;
+		}
+		if (late || item?.type !== "collabAgentToolCall" || item.senderThreadId !== parent) return;
+		const meta = {
+			model: modelName(item.model),
+			parentId: label(item.senderThreadId),
+			background: typeof item.background === "boolean" ? item.background : void 0
+		};
+		const states = record(item.agentsStates) ?? {};
+		for (const [id, state] of Object.entries(states)) {
+			const status = collabStatus(record(state)?.status);
+			if (id && id !== parent && status !== void 0) this.update(id, status, void 0, meta);
+		}
+		const completed = item.status === "completed";
+		const receivers = Array.isArray(item.receiverThreadIds) && completed ? item.receiverThreadIds.filter((id) => typeof id === "string" && id.length > 0 && id !== parent) : [];
+		if (completed) {
+			for (const id of receivers) if (item.tool === "closeAgent" || item.tool === "interruptAgent") this.update(id, "stopped", void 0, meta);
+			else if (!Object.hasOwn(states, id) && typeof item.tool === "string" && RECEIVER_RUNNING_TOOLS.has(item.tool)) this.update(id, "running", void 0, meta);
+		}
+		if (completed && typeof item.prompt === "string" && typeof item.tool === "string" && PROMPT_TOOLS.has(item.tool)) for (const id of receivers) this.emitPrompt(id, item.prompt, "collab");
+		for (const [id, state] of Object.entries(states)) {
+			if (!id || id === parent || !this.agents.has(id) || collabStatus(record(state)?.status) === void 0) continue;
+			if (finished(this.agents.get(id).status)) this.endSession(id);
+			else this.openSession(id);
+		}
+		if (completed) for (const id of receivers) {
+			const current = this.agents.get(id);
+			if (current === void 0) continue;
+			if (finished(current.status)) this.endSession(id);
+			else if (typeof item.tool === "string" && RECEIVER_RUNNING_TOOLS.has(item.tool)) this.openSession(id);
+		}
+	}
+	/** Whether a child notification belongs to the flight's current turn rather than an earlier completed one. */
+	acceptsTurn(state, params) {
+		const turnId = typeof params.turnId === "string" && params.turnId !== "" ? params.turnId : void 0;
+		if (turnId === void 0) return true;
+		if (state.activeTurnId !== void 0) return state.activeTurnId === turnId;
+		return !state.staleTurnIds.has(turnId);
+	}
+	/** Emit one child delta (agent-message text or reasoning summary) to its own transcript. */
+	emitChildDelta(threadId, method, params) {
+		const live = this.openSession(threadId);
+		if (live === void 0) return;
+		const delta = typeof params.delta === "string" ? params.delta : "";
+		if (delta.length === 0) return;
+		const { state } = live;
+		const id = typeof params.itemId === "string" ? params.itemId : "";
+		if (method === "item/agentMessage/delta") {
+			state.streamedText.add(id);
+			const phase = state.itemPhases.get(id);
+			this.publish({
+				kind: "text",
+				subagentId: threadId,
+				text: delta,
+				...phase === void 0 ? {} : { phase }
+			});
+			return;
+		}
+		if (method === "item/reasoning/summaryTextDelta") {
+			state.streamedReasoning.add(id);
+			this.publish({
+				kind: "reasoning",
+				subagentId: threadId,
+				text: delta
+			});
+		}
+	}
+	/** Map one child item lifecycle to transcript events; deltas already streamed are never repeated. */
+	emitChildItem(threadId, item, completed) {
+		const live = this.openSession(threadId);
+		if (live === void 0) return;
+		const { state } = live;
+		const id = typeof item.id === "string" ? item.id : "";
+		if (item.type === "userMessage") {
+			const text = userMessageText(item);
+			if (text.length > 0) this.emitPrompt(threadId, text, "user");
+			return;
+		}
+		if (item.type === "agentMessage") {
+			if (!completed) {
+				if (id !== "") {
+					const phase = codexTextPhase(item.phase);
+					if (phase === void 0) state.itemPhases.delete(id);
+					else state.itemPhases.set(id, phase);
+				}
+				return;
+			}
+			const phase = codexTextPhase(item.phase);
+			state.itemPhases.delete(id);
+			if (state.streamedText.delete(id) || state.streamedText.delete("")) return;
+			if (typeof item.text === "string" && item.text.length > 0) this.publish({
+				kind: "text",
+				subagentId: threadId,
+				text: item.text,
+				...phase === void 0 ? {} : { phase }
+			});
+			return;
+		}
+		if (item.type === "reasoning") {
+			if (!completed) return;
+			if (state.streamedReasoning.delete(id) || state.streamedReasoning.delete("")) return;
+			const text = reasoningText(item);
+			if (text.length > 0) this.publish({
+				kind: "reasoning",
+				subagentId: threadId,
+				text
+			});
+			return;
+		}
+		const tracked = trackCodexTool(state.toolDetails, item, completed);
+		if (tracked === void 0) return;
+		const { callId, description } = tracked;
+		this.publish({
+			kind: "tool",
+			subagentId: threadId,
+			callId,
+			title: description.title,
+			toolKind: description.toolKind,
+			status: description.status,
+			detail: description.detail
+		});
+	}
+	/**
+	* Route one live child-thread item or delta notification. The parent snapshot only updates a fixed
+	* coarse activity category while the child is in flight; the child's own transcript receives its
+	* content. Unknown children, other conversations' threads, permanently retired children and stale
+	* notifications from an earlier turn are ignored. A completed child may open another flight.
+	*/
+	childEvent(threadId, method, params) {
+		if (typeof threadId !== "string") return;
+		const agent = this.agents.get(threadId);
+		if (agent === void 0 || finished(agent.status)) return;
+		const transcript = this.transcript(threadId);
+		if (transcript.terminal || !this.acceptsTurn(transcript, params)) return;
+		if (method === "item/started" || method === "item/completed") {
+			const item = record(params.item);
+			if (item === void 0) return;
+			const next = activityLabel(item);
+			if (next !== void 0) this.update(threadId, agent.status, agent.name, { lastActivity: next });
+			this.emitChildItem(threadId, item, method === "item/completed");
+			return;
+		}
+		if (method === "item/agentMessage/delta") {
+			this.update(threadId, agent.status, agent.name, { lastActivity: "回复中" });
+			this.emitChildDelta(threadId, method, params);
+			return;
+		}
+		if (method === "item/reasoning/summaryTextDelta") {
+			this.update(threadId, agent.status, agent.name, { lastActivity: "思考中" });
+			this.emitChildDelta(threadId, method, params);
+		}
+	}
+	/** Child notifications have their own turn ids and can arrive while the parent is idle. */
+	thread(parent, method, params) {
+		if (method === "thread/started") {
+			const thread = record(params.thread);
+			const id = thread?.id;
+			if (!thread || typeof id !== "string" || !id || id === parent) return;
+			const spawn = record(record(record(thread.source)?.subAgent)?.thread_spawn);
+			if ((thread.parentThreadId ?? spawn?.parent_thread_id) !== parent) return;
+			const previous = this.agents.get(id);
+			const name = pathName(spawn?.agent_path) ?? previous?.name ?? label(thread.agentNickname) ?? label(spawn?.agent_nickname) ?? label(thread.agentRole) ?? label(spawn?.agent_role);
+			const meta = {
+				role: label(thread.agentRole) ?? label(thread.agentType) ?? label(spawn?.agent_role) ?? label(spawn?.agent_type),
+				model: modelName(thread.model) ?? modelName(spawn?.model),
+				parentId: label(thread.parentThreadId) ?? label(spawn?.parent_thread_id),
+				background: typeof thread.background === "boolean" ? thread.background : typeof spawn?.background === "boolean" ? spawn.background : void 0
+			};
+			const initial = threadStatus(thread.status);
+			const status = initial === "completed" || !initial ? previous?.status ?? "starting" : initial;
+			this.update(id, status, name, {
+				...meta,
+				...status === "waiting" ? { lastActivity: waitingLabel(thread.status) ?? null } : {}
+			});
+			if (this.agents.get(id)?.parentId !== parent) return;
+			if (this.transcript(id).terminal) return;
+			this.openSession(id);
+			if (typeof thread.preview === "string") this.emitPrompt(id, thread.preview, "preview");
+			return;
+		}
+		const id = params.threadId;
+		if (typeof id !== "string") return;
+		const agent = this.agents.get(id);
+		if (!agent) return;
+		if (method === "thread/tokenUsage/updated") {
+			const total = record(record(params.tokenUsage)?.total);
+			const reported = total?.totalTokens;
+			const input = total?.inputTokens;
+			const output = total?.outputTokens;
+			const tokens = count$1(reported) ? reported : count$1(input) && count$1(output) ? input + output : void 0;
+			if (tokens !== void 0) this.update(id, agent.status, agent.name, { tokens });
+			return;
+		}
+		if (method === "turn/started") {
+			const state = this.transcript(id);
+			if (state.terminal) return;
+			const turn = record(params.turn);
+			const turnId = typeof turn?.id === "string" && turn.id !== "" ? turn.id : typeof params.turnId === "string" && params.turnId !== "" ? params.turnId : void 0;
+			if (turnId !== void 0 && state.staleTurnIds.has(turnId) && state.activeTurnId !== turnId) return;
+			this.update(id, "running", agent.name, { lastActivity: null });
+			if (turnId !== void 0) {
+				if (state.activeTurnId !== void 0 && state.activeTurnId !== turnId) state.staleTurnIds.add(state.activeTurnId);
+				state.staleTurnIds.delete(turnId);
+				state.activeTurnId = turnId;
+			}
+			this.openSession(id);
+			return;
+		}
+		if (method === "turn/completed") {
+			const state = this.transcript(id);
+			if (state.terminal) return;
+			const turn = record(params.turn);
+			const turnId = typeof turn?.id === "string" && turn.id !== "" ? turn.id : typeof params.turnId === "string" && params.turnId !== "" ? params.turnId : void 0;
+			if (turnId !== void 0 && state.staleTurnIds.has(turnId) && state.activeTurnId !== turnId) return;
+			const status = turn?.status;
+			if (turnId !== void 0 && (state.activeTurnId === turnId || state.activeTurnId === void 0)) {
+				state.staleTurnIds.add(turnId);
+				state.activeTurnId = void 0;
+			}
+			if (status === "completed") {
+				this.update(id, "completed", agent.name, { lastActivity: null });
+				if (!state.started) this.openSession(id);
+			}
+			if (status === "failed") {
+				this.update(id, "failed", agent.name, { lastActivity: null });
+				this.endSession(id);
+			}
+			if (status === "interrupted") {
+				this.update(id, "stopped", agent.name, { lastActivity: null });
+				this.endSession(id);
+			}
+			return;
+		}
+		if (method === "thread/closed" || method === "thread/archived" || method === "thread/deleted") {
+			const current = this.agents.get(id);
+			if (current !== void 0 && !finished(current.status)) this.update(id, "stopped", current.name, { lastActivity: null });
+			this.endSession(id, true);
+			return;
+		}
+		if (method !== "thread/status/changed") return;
+		const status = threadStatus(params.status);
+		if (status === void 0 || finished(agent.status) && (status === "completed" || status === "stopped")) return;
+		const lastActivity = status === "waiting" ? waitingLabel(params.status) ?? null : null;
+		this.update(id, status, agent.name, { lastActivity });
+		if (status === "failed" || status === "stopped") this.endSession(id);
+		else if (!finished(status)) this.openSession(id);
+	}
+};
+//#endregion
 //#region lib/types/conversation.js
 /**
 * One Session's Codex conversation: a long-lived `codex app-server --stdio` process.
@@ -1671,6 +2179,14 @@ const THREAD_POLICY = {
 	approvalsReviewer: "user",
 	sandbox: "workspace-write"
 };
+/** Child-thread notifications the adapter consumes for read-only sub-session tracking. */
+function childTracked(method) {
+	return method === "thread/started" || method === "thread/status/changed" || method === "thread/closed" || method === "thread/archived" || method === "thread/deleted" || method === "turn/started" || method === "turn/completed" || method === "thread/tokenUsage/updated" || method === "item/started" || method === "item/completed" || method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta";
+}
+/** Child item notifications carry live content; they only contribute the bounded activity label. */
+function childItemEvent(method) {
+	return method === "item/started" || method === "item/completed" || method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta";
+}
 function mcpOverrides(servers, env) {
 	const args = [];
 	for (const server of servers ?? []) {
@@ -1900,6 +2416,7 @@ async function openCodexConversation(spec, request) {
 			},
 			steer: (text) => session.steer(text),
 			compact: () => session.compact(),
+			observeSubagentSessions: (listener) => session.observeSubagentSessions(listener),
 			closed: session.closed,
 			close: () => session.close(),
 			turn: (turn) => session.turn(turn)
@@ -1952,6 +2469,7 @@ var CodexSession = class {
 			this.spec.warn(`${spec.displayName} process failed`, error);
 		});
 		this.closed = exited.then(() => {
+			this.subagents.settle();
 			this.transport.close();
 			const turn = this.active;
 			if (turn !== void 0) turn.done.resolve(this.closedOutcome(turn.request));
@@ -2001,6 +2519,14 @@ var CodexSession = class {
 			throw new CodexEngineError(`${this.spec.displayName} did not become ready: ${detailOf(error)}`, "HARNESS_ENGINE_START_FAILED", { cause: error });
 		}
 	}
+	/**
+	* Subscribe to read-only transcript events of child threads. A failing observer never breaks the stream.
+	* @param listener - receives each event synchronously in protocol order.
+	* @returns an unsubscribe function.
+	*/
+	observeSubagentSessions(listener) {
+		return this.subagents.subscribe(listener);
+	}
 	async steer(text) {
 		const turn = this.active;
 		if (!turn?.turnId || turn.request.signal.aborted || !text.trim()) throw new Error("没有可追加指令的回合");
@@ -2038,7 +2564,8 @@ var CodexSession = class {
 			started: Promise.withResolvers(),
 			turnId: void 0,
 			streamedItems: /* @__PURE__ */ new Set(),
-			commentaryItems: /* @__PURE__ */ new Set(),
+			itemPhases: /* @__PURE__ */ new Map(),
+			rounds: new CodexTurnNarrative(),
 			streamedReasoning: /* @__PURE__ */ new Set(),
 			toolDetails: /* @__PURE__ */ new Map(),
 			early: []
@@ -2124,6 +2651,8 @@ var CodexSession = class {
 				message: `${this.spec.displayName} failed the turn: ${detailOf(error)}`
 			};
 		} finally {
+			const finalStep = active.rounds.finish();
+			if (finalStep !== void 0) active.request.emit(finalStep);
 			active.started.resolve();
 			if (request.signal.aborted) this.clearTurnCommands(active);
 			this.active = void 0;
@@ -2246,10 +2775,11 @@ var CodexSession = class {
 		const turn = this.active;
 		if (this.threadId === void 0) return;
 		if (params.threadId !== this.threadId) {
-			if (method === "thread/started" || method === "thread/status/changed" || method === "thread/closed" || method === "turn/started" || method === "turn/completed" || method === "thread/tokenUsage/updated") if (turn && turn.turnId === void 0) turn.early.push({
+			if (childTracked(method)) if (turn && turn.turnId === void 0) turn.early.push({
 				method,
 				params
 			});
+			else if (childItemEvent(method)) this.subagents.childEvent(params.threadId, method, params);
 			else this.subagents.thread(this.threadId, method, params);
 			return;
 		}
@@ -2311,8 +2841,13 @@ var CodexSession = class {
 			if (typeof item === "object" && item !== null) {
 				const record = item;
 				this.onTool(turn, record, false);
+				this.trackRoundItem(turn, record, false);
 				const id = Reflect.get(record, "id");
-				if (Reflect.get(record, "type") === "agentMessage" && Reflect.get(record, "phase") === "commentary" && typeof id === "string" && id !== "") turn.commentaryItems.add(id);
+				if (Reflect.get(record, "type") === "agentMessage" && typeof id === "string" && id !== "") {
+					const phase = codexTextPhase(Reflect.get(record, "phase"));
+					if (phase === void 0) turn.itemPhases.delete(id);
+					else turn.itemPhases.set(id, phase);
+				}
 			}
 			if (typeof item === "object" && item !== null && Reflect.get(item, "type") === "commandExecution") {
 				const id = Reflect.get(item, "id");
@@ -2325,20 +2860,14 @@ var CodexSession = class {
 			if (text !== void 0 && text.length > 0) {
 				const id = typeof params.itemId === "string" ? params.itemId : "";
 				turn.streamedItems.add(id);
-				turn.request.emit({
-					kind: turn.commentaryItems.has(id) ? "reasoning" : "text",
-					text
-				});
+				this.emitText(turn, text, turn.itemPhases.get(id));
 			}
 			return;
 		}
 		if (method === "item/reasoning/summaryTextDelta") {
 			if (typeof params.delta === "string" && params.delta.length > 0) {
 				turn.streamedReasoning.add(typeof params.itemId === "string" ? params.itemId : "");
-				turn.request.emit({
-					kind: "reasoning",
-					text: params.delta
-				});
+				this.emitReasoning(turn, params.delta);
 			}
 			return;
 		}
@@ -2384,28 +2913,49 @@ var CodexSession = class {
 			if (turn.streamedReasoning.delete(id) || turn.streamedReasoning.delete("")) return;
 			const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === "string" && part.length > 0) : [];
 			const content = summary.length > 0 ? summary : Array.isArray(item.content) ? item.content.filter((part) => typeof part === "string" && part.length > 0) : [];
-			if (content.length > 0) turn.request.emit({
-				kind: "reasoning",
-				text: content.join("\n\n")
-			});
+			if (content.length > 0) this.emitReasoning(turn, content.join("\n\n"));
 			return;
 		}
 		if (item.type === "agentMessage") {
 			const id = typeof item.id === "string" ? item.id : "";
-			turn.commentaryItems.delete(id);
-			if (turn.streamedItems.delete(id) || turn.streamedItems.delete("") || item.phase === "commentary") return;
-			if (typeof item.text === "string" && item.text.length > 0) turn.request.emit({
-				kind: "text",
-				text: item.text
-			});
+			const phase = codexTextPhase(item.phase);
+			turn.itemPhases.delete(id);
+			if (!(turn.streamedItems.delete(id) || turn.streamedItems.delete("")) && typeof item.text === "string" && item.text.length > 0) this.emitText(turn, item.text, phase);
 			return;
 		}
 		this.onTool(turn, item, true);
+		this.trackRoundItem(turn, item, true);
+	}
+	/** Emit any proven model-request boundary before visible text content. */
+	emitText(turn, text, phase) {
+		for (const step of turn.rounds.output()) turn.request.emit(step);
+		turn.request.emit({
+			kind: "text",
+			text,
+			...phase === void 0 ? {} : { phase }
+		});
+	}
+	/** Emit any proven model-request boundary before reasoning content. */
+	emitReasoning(turn, text) {
+		for (const step of turn.rounds.output()) turn.request.emit(step);
+		turn.request.emit({
+			kind: "reasoning",
+			text
+		});
+	}
+	/** A collaboration tool call is a model-issued tool round even though it never becomes a tool card. */
+	trackRoundItem(turn, item, finished) {
+		if (item.type !== "collabAgentToolCall") return;
+		const id = typeof item.id === "string" && item.id !== "" ? `collab:${item.id}` : "";
+		if (finished) turn.rounds.toolSettle(id);
+		else turn.rounds.toolStart(id);
 	}
 	onTool(turn, item, finished) {
 		const tracked = trackCodexTool(turn.toolDetails, item, finished);
 		if (tracked === void 0) return;
 		const { callId, description } = tracked;
+		if (finished) turn.rounds.toolSettle(callId);
+		else turn.rounds.toolStart(callId);
 		turn.request.emit({
 			kind: "tool",
 			callId,

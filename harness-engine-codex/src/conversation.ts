@@ -19,9 +19,11 @@ import type {
   HarnessEngineToolDetail,
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
+  HarnessSubagentSessionEvent,
 } from 'dsh-harness'
 import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
+import { CodexTurnNarrative, codexTextPhase } from './narrative.ts'
 import { CodexSubagents } from './subagents.ts'
 import { trackCodexTool } from './tool-details.ts'
 
@@ -69,7 +71,10 @@ interface ActiveTurn {
   readonly done: PromiseWithResolvers<HarnessEngineTurnOutcome>
   turnId: string | undefined
   readonly streamedItems: Set<string>
-  readonly commentaryItems: Set<string>
+  /** Phase asserted by the item's own protocol evidence, for its streamed deltas. */
+  readonly itemPhases: Map<string, 'commentary' | 'answer'>
+  /** Process boundaries and step statistics of this turn's internal model requests. */
+  readonly rounds: CodexTurnNarrative
   /** Structured tool facts accumulated per call id until the call settles. */
   readonly toolDetails: Map<string, HarnessEngineToolDetail>
   readonly streamedReasoning: Set<string>
@@ -81,6 +86,21 @@ const THREAD_POLICY = {
   approvalsReviewer: 'user',
   sandbox: 'workspace-write',
 } as const
+
+/** Child-thread notifications the adapter consumes for read-only sub-session tracking. */
+function childTracked(method: string): boolean {
+  return method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
+    || method === 'thread/archived' || method === 'thread/deleted'
+    || method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated'
+    || method === 'item/started' || method === 'item/completed'
+    || method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta'
+}
+
+/** Child item notifications carry live content; they only contribute the bounded activity label. */
+function childItemEvent(method: string): boolean {
+  return method === 'item/started' || method === 'item/completed'
+    || method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta'
+}
 
 function mcpOverrides(servers: readonly HarnessEngineMcpServer[] | undefined, env: Record<string, string>): string[] {
   const args: string[] = []
@@ -313,6 +333,7 @@ export async function openCodexConversation(
       get plan() { return session.plan },
       steer: text => session.steer(text),
       compact: () => session.compact(),
+      observeSubagentSessions: listener => session.observeSubagentSessions(listener),
       closed: session.closed,
       close: () => session.close(),
       turn: turn => session.turn(turn),
@@ -367,6 +388,8 @@ class CodexSession {
       (error: unknown) => { this.spec.warn(`${spec.displayName} process failed`, error) },
     )
     this.closed = exited.then(() => {
+      // The app-server process is gone: child threads can no longer emit, so settle their sessions first.
+      this.subagents.settle()
       this.transport.close()
       const turn = this.active
       if (turn !== undefined) turn.done.resolve(this.closedOutcome(turn.request))
@@ -419,6 +442,15 @@ class CodexSession {
     }
   }
 
+  /**
+   * Subscribe to read-only transcript events of child threads. A failing observer never breaks the stream.
+   * @param listener - receives each event synchronously in protocol order.
+   * @returns an unsubscribe function.
+   */
+  observeSubagentSessions(listener: (event: HarnessSubagentSessionEvent) => void): () => void {
+    return this.subagents.subscribe(listener)
+  }
+
   async steer(text: string): Promise<void> {
     const turn = this.active
     if (!turn?.turnId || turn.request.signal.aborted || !text.trim()) throw new Error('没有可追加指令的回合')
@@ -445,7 +477,7 @@ class CodexSession {
     // An already cancelled step never reaches the engine, so its input stays undelivered for the next turn.
     if (request.signal.aborted) return { kind: 'cancelled' }
     const done = Promise.withResolvers<HarnessEngineTurnOutcome>()
-    const active: ActiveTurn = { request, done, started: Promise.withResolvers<void>(), turnId: undefined, streamedItems: new Set(), commentaryItems: new Set(), streamedReasoning: new Set(), toolDetails: new Map(), early: [] }
+    const active: ActiveTurn = { request, done, started: Promise.withResolvers<void>(), turnId: undefined, streamedItems: new Set(), itemPhases: new Map(), rounds: new CodexTurnNarrative(), streamedReasoning: new Set(), toolDetails: new Map(), early: [] }
     let timer: ReturnType<typeof setTimeout> | undefined
     const timedOut = Promise.withResolvers<void>()
     const interrupt = (): void => {
@@ -511,6 +543,10 @@ class CodexSession {
       }
       return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} failed the turn: ${detailOf(error)}` }
     } finally {
+      // A plain statistics record settles the last request without closing the host's step; the turn
+      // outcome (completed, failed or cancelled) owns that boundary.
+      const finalStep = active.rounds.finish()
+      if (finalStep !== undefined) active.request.emit(finalStep)
       active.started.resolve()
       if (request.signal.aborted) this.clearTurnCommands(active)
       this.active = undefined
@@ -628,10 +664,11 @@ class CodexSession {
     const turn = this.active
     if (this.threadId === undefined) return
     if (params.threadId !== this.threadId) {
-      // Only metadata events for children belong here. Never route their text, tools or usage to the parent.
-      if (method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
-        || method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated') {
+      // Children are read-only sub-sessions: lifecycle metadata and a bounded activity
+      // label belong here, but their text, tools and usage never reach the parent.
+      if (childTracked(method)) {
         if (turn && turn.turnId === undefined) turn.early.push({ method, params })
+        else if (childItemEvent(method)) this.subagents.childEvent(params.threadId, method, params)
         else this.subagents.thread(this.threadId, method, params)
       }
       return
@@ -690,11 +727,16 @@ class CodexSession {
       if (typeof item === 'object' && item !== null) {
         const record = item as Record<string, unknown>
         this.onTool(turn, record, false)
-        // Codex marks intermediate progress narration as commentary. Keep it in collapsed reasoning rows,
-        // never as ordinary answer text; the final_answer phase and unclassified items remain visible text.
+        this.trackRoundItem(turn, record, false)
+        // Record only the phase the protocol asserts for this item. Commentary is visible progress
+        // narration (`text` with phase `commentary`), never reasoning; partial answers and items with an
+        // absent or unknown phase stay visible text without an over-claimed phase.
         const id = Reflect.get(record, 'id')
-        if (Reflect.get(record, 'type') === 'agentMessage' && Reflect.get(record, 'phase') === 'commentary'
-          && typeof id === 'string' && id !== '') turn.commentaryItems.add(id)
+        if (Reflect.get(record, 'type') === 'agentMessage' && typeof id === 'string' && id !== '') {
+          const phase = codexTextPhase(Reflect.get(record, 'phase'))
+          if (phase === undefined) turn.itemPhases.delete(id)
+          else turn.itemPhases.set(id, phase)
+        }
       }
       if (typeof item === 'object' && item !== null && Reflect.get(item, 'type') === 'commandExecution') {
         const id: unknown = Reflect.get(item, 'id')
@@ -707,14 +749,14 @@ class CodexSession {
       if (text !== undefined && text.length > 0) {
         const id = typeof params.itemId === 'string' ? params.itemId : ''
         turn.streamedItems.add(id)
-        turn.request.emit({ kind: turn.commentaryItems.has(id) ? 'reasoning' : 'text', text })
+        this.emitText(turn, text, turn.itemPhases.get(id))
       }
       return
     }
     if (method === 'item/reasoning/summaryTextDelta') {
       if (typeof params.delta === 'string' && params.delta.length > 0) {
         turn.streamedReasoning.add(typeof params.itemId === 'string' ? params.itemId : '')
-        turn.request.emit({ kind: 'reasoning', text: params.delta })
+        this.emitReasoning(turn, params.delta)
       }
       return
     }
@@ -766,25 +808,49 @@ class CodexSession {
       const summary = Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string' && part.length > 0) : []
       const content = summary.length > 0 ? summary
         : Array.isArray(item.content) ? item.content.filter((part): part is string => typeof part === 'string' && part.length > 0) : []
-      if (content.length > 0) turn.request.emit({ kind: 'reasoning', text: content.join('\n\n') })
+      if (content.length > 0) this.emitReasoning(turn, content.join('\n\n'))
       return
     }
     if (item.type === 'agentMessage') {
       const id = typeof item.id === 'string' ? item.id : ''
-      turn.commentaryItems.delete(id)
-      if (turn.streamedItems.delete(id) || turn.streamedItems.delete('') || item.phase === 'commentary') return
-      if (typeof item.text === 'string' && item.text.length > 0) {
-        turn.request.emit({ kind: 'text', text: item.text })
-      }
+      const phase = codexTextPhase(item.phase)
+      turn.itemPhases.delete(id)
+      const streamed = turn.streamedItems.delete(id) || turn.streamedItems.delete('')
+      // A settled item whose deltas never streamed is emitted once as visible text with its own
+      // protocol phase (commentary included); streamed text is never repeated.
+      if (!streamed && typeof item.text === 'string' && item.text.length > 0) this.emitText(turn, item.text, phase)
       return
     }
     this.onTool(turn, item, true)
+    this.trackRoundItem(turn, item, true)
+  }
+
+  /** Emit any proven model-request boundary before visible text content. */
+  private emitText(turn: ActiveTurn, text: string, phase: 'commentary' | 'answer' | undefined): void {
+    for (const step of turn.rounds.output()) turn.request.emit(step)
+    turn.request.emit({ kind: 'text', text, ...phase === undefined ? {} : { phase } })
+  }
+
+  /** Emit any proven model-request boundary before reasoning content. */
+  private emitReasoning(turn: ActiveTurn, text: string): void {
+    for (const step of turn.rounds.output()) turn.request.emit(step)
+    turn.request.emit({ kind: 'reasoning', text })
+  }
+
+  /** A collaboration tool call is a model-issued tool round even though it never becomes a tool card. */
+  private trackRoundItem(turn: ActiveTurn, item: Record<string, unknown>, finished: boolean): void {
+    if (item.type !== 'collabAgentToolCall') return
+    const id = typeof item.id === 'string' && item.id !== '' ? `collab:${item.id}` : ''
+    if (finished) turn.rounds.toolSettle(id)
+    else turn.rounds.toolStart(id)
   }
 
   private onTool(turn: ActiveTurn, item: Record<string, unknown>, finished: boolean): void {
     const tracked = trackCodexTool(turn.toolDetails, item, finished)
     if (tracked === undefined) return
     const { callId, description } = tracked
+    if (finished) turn.rounds.toolSettle(callId)
+    else turn.rounds.toolStart(callId)
     turn.request.emit({
       kind: 'tool', callId, title: description.title, toolKind: description.toolKind, status: description.status, detail: description.detail,
     })

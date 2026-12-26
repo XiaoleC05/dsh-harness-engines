@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol';
+import { CodexTurnNarrative, codexTextPhase } from "./narrative.js";
 import { CodexSubagents } from "./subagents.js";
 import { trackCodexTool } from "./tool-details.js";
 /** Failure raised by the Codex app-server process. */
@@ -28,6 +29,19 @@ const THREAD_POLICY = {
     approvalsReviewer: 'user',
     sandbox: 'workspace-write',
 };
+/** Child-thread notifications the adapter consumes for read-only sub-session tracking. */
+function childTracked(method) {
+    return method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
+        || method === 'thread/archived' || method === 'thread/deleted'
+        || method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated'
+        || method === 'item/started' || method === 'item/completed'
+        || method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta';
+}
+/** Child item notifications carry live content; they only contribute the bounded activity label. */
+function childItemEvent(method) {
+    return method === 'item/started' || method === 'item/completed'
+        || method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta';
+}
 function mcpOverrides(servers, env) {
     const args = [];
     for (const server of servers ?? []) {
@@ -255,6 +269,7 @@ export async function openCodexConversation(spec, request) {
             get plan() { return session.plan; },
             steer: text => session.steer(text),
             compact: () => session.compact(),
+            observeSubagentSessions: listener => session.observeSubagentSessions(listener),
             closed: session.closed,
             close: () => session.close(),
             turn: turn => session.turn(turn),
@@ -306,6 +321,8 @@ class CodexSession {
         this.transport.start();
         const exited = child.done.then((value) => { this.outcome = value; }, (error) => { this.spec.warn(`${spec.displayName} process failed`, error); });
         this.closed = exited.then(() => {
+            // The app-server process is gone: child threads can no longer emit, so settle their sessions first.
+            this.subagents.settle();
             this.transport.close();
             const turn = this.active;
             if (turn !== undefined)
@@ -355,6 +372,14 @@ class CodexSession {
             throw new CodexEngineError(`${this.spec.displayName} did not become ready: ${detailOf(error)}`, 'HARNESS_ENGINE_START_FAILED', { cause: error });
         }
     }
+    /**
+     * Subscribe to read-only transcript events of child threads. A failing observer never breaks the stream.
+     * @param listener - receives each event synchronously in protocol order.
+     * @returns an unsubscribe function.
+     */
+    observeSubagentSessions(listener) {
+        return this.subagents.subscribe(listener);
+    }
     async steer(text) {
         const turn = this.active;
         if (!turn?.turnId || turn.request.signal.aborted || !text.trim())
@@ -382,7 +407,7 @@ class CodexSession {
         if (request.signal.aborted)
             return { kind: 'cancelled' };
         const done = Promise.withResolvers();
-        const active = { request, done, started: Promise.withResolvers(), turnId: undefined, streamedItems: new Set(), commentaryItems: new Set(), streamedReasoning: new Set(), toolDetails: new Map(), early: [] };
+        const active = { request, done, started: Promise.withResolvers(), turnId: undefined, streamedItems: new Set(), itemPhases: new Map(), rounds: new CodexTurnNarrative(), streamedReasoning: new Set(), toolDetails: new Map(), early: [] };
         let timer;
         const timedOut = Promise.withResolvers();
         const interrupt = () => {
@@ -456,6 +481,11 @@ class CodexSession {
             return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: `${this.spec.displayName} failed the turn: ${detailOf(error)}` };
         }
         finally {
+            // A plain statistics record settles the last request without closing the host's step; the turn
+            // outcome (completed, failed or cancelled) owns that boundary.
+            const finalStep = active.rounds.finish();
+            if (finalStep !== undefined)
+                active.request.emit(finalStep);
             active.started.resolve();
             if (request.signal.aborted)
                 this.clearTurnCommands(active);
@@ -583,11 +613,13 @@ class CodexSession {
         if (this.threadId === undefined)
             return;
         if (params.threadId !== this.threadId) {
-            // Only metadata events for children belong here. Never route their text, tools or usage to the parent.
-            if (method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
-                || method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated') {
+            // Children are read-only sub-sessions: lifecycle metadata and a bounded activity
+            // label belong here, but their text, tools and usage never reach the parent.
+            if (childTracked(method)) {
                 if (turn && turn.turnId === undefined)
                     turn.early.push({ method, params });
+                else if (childItemEvent(method))
+                    this.subagents.childEvent(params.threadId, method, params);
                 else
                     this.subagents.thread(this.threadId, method, params);
             }
@@ -655,12 +687,18 @@ class CodexSession {
             if (typeof item === 'object' && item !== null) {
                 const record = item;
                 this.onTool(turn, record, false);
-                // Codex marks intermediate progress narration as commentary. Keep it in collapsed reasoning rows,
-                // never as ordinary answer text; the final_answer phase and unclassified items remain visible text.
+                this.trackRoundItem(turn, record, false);
+                // Record only the phase the protocol asserts for this item. Commentary is visible progress
+                // narration (`text` with phase `commentary`), never reasoning; partial answers and items with an
+                // absent or unknown phase stay visible text without an over-claimed phase.
                 const id = Reflect.get(record, 'id');
-                if (Reflect.get(record, 'type') === 'agentMessage' && Reflect.get(record, 'phase') === 'commentary'
-                    && typeof id === 'string' && id !== '')
-                    turn.commentaryItems.add(id);
+                if (Reflect.get(record, 'type') === 'agentMessage' && typeof id === 'string' && id !== '') {
+                    const phase = codexTextPhase(Reflect.get(record, 'phase'));
+                    if (phase === undefined)
+                        turn.itemPhases.delete(id);
+                    else
+                        turn.itemPhases.set(id, phase);
+                }
             }
             if (typeof item === 'object' && item !== null && Reflect.get(item, 'type') === 'commandExecution') {
                 const id = Reflect.get(item, 'id');
@@ -674,14 +712,14 @@ class CodexSession {
             if (text !== undefined && text.length > 0) {
                 const id = typeof params.itemId === 'string' ? params.itemId : '';
                 turn.streamedItems.add(id);
-                turn.request.emit({ kind: turn.commentaryItems.has(id) ? 'reasoning' : 'text', text });
+                this.emitText(turn, text, turn.itemPhases.get(id));
             }
             return;
         }
         if (method === 'item/reasoning/summaryTextDelta') {
             if (typeof params.delta === 'string' && params.delta.length > 0) {
                 turn.streamedReasoning.add(typeof params.itemId === 'string' ? params.itemId : '');
-                turn.request.emit({ kind: 'reasoning', text: params.delta });
+                this.emitReasoning(turn, params.delta);
             }
             return;
         }
@@ -738,26 +776,54 @@ class CodexSession {
             const content = summary.length > 0 ? summary
                 : Array.isArray(item.content) ? item.content.filter((part) => typeof part === 'string' && part.length > 0) : [];
             if (content.length > 0)
-                turn.request.emit({ kind: 'reasoning', text: content.join('\n\n') });
+                this.emitReasoning(turn, content.join('\n\n'));
             return;
         }
         if (item.type === 'agentMessage') {
             const id = typeof item.id === 'string' ? item.id : '';
-            turn.commentaryItems.delete(id);
-            if (turn.streamedItems.delete(id) || turn.streamedItems.delete('') || item.phase === 'commentary')
-                return;
-            if (typeof item.text === 'string' && item.text.length > 0) {
-                turn.request.emit({ kind: 'text', text: item.text });
-            }
+            const phase = codexTextPhase(item.phase);
+            turn.itemPhases.delete(id);
+            const streamed = turn.streamedItems.delete(id) || turn.streamedItems.delete('');
+            // A settled item whose deltas never streamed is emitted once as visible text with its own
+            // protocol phase (commentary included); streamed text is never repeated.
+            if (!streamed && typeof item.text === 'string' && item.text.length > 0)
+                this.emitText(turn, item.text, phase);
             return;
         }
         this.onTool(turn, item, true);
+        this.trackRoundItem(turn, item, true);
+    }
+    /** Emit any proven model-request boundary before visible text content. */
+    emitText(turn, text, phase) {
+        for (const step of turn.rounds.output())
+            turn.request.emit(step);
+        turn.request.emit({ kind: 'text', text, ...phase === undefined ? {} : { phase } });
+    }
+    /** Emit any proven model-request boundary before reasoning content. */
+    emitReasoning(turn, text) {
+        for (const step of turn.rounds.output())
+            turn.request.emit(step);
+        turn.request.emit({ kind: 'reasoning', text });
+    }
+    /** A collaboration tool call is a model-issued tool round even though it never becomes a tool card. */
+    trackRoundItem(turn, item, finished) {
+        if (item.type !== 'collabAgentToolCall')
+            return;
+        const id = typeof item.id === 'string' && item.id !== '' ? `collab:${item.id}` : '';
+        if (finished)
+            turn.rounds.toolSettle(id);
+        else
+            turn.rounds.toolStart(id);
     }
     onTool(turn, item, finished) {
         const tracked = trackCodexTool(turn.toolDetails, item, finished);
         if (tracked === undefined)
             return;
         const { callId, description } = tracked;
+        if (finished)
+            turn.rounds.toolSettle(callId);
+        else
+            turn.rounds.toolStart(callId);
         turn.request.emit({
             kind: 'tool', callId, title: description.title, toolKind: description.toolKind, status: description.status, detail: description.detail,
         });

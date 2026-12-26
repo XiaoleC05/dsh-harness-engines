@@ -345,6 +345,12 @@ describe('harness Codex engine', () => {
     expect(spawned[1]).toMatchObject({ id: 'second', name: 'review', status: 'running', parentId: 'thread-1' })
     expect(typeof spawned[1]!.startedAt).toBe('number')
     expect(JSON.stringify(spawned)).not.toMatch(/private|instructions|output/u)
+    // Real nested child items became read-only activity labels: parallel children never
+    // cross-stream, and their bodies, tools and usage never reach the parent turn.
+    expect(child.lastActivity).toBe('等待审批')
+    expect(spawned[1]!.lastActivity).toBe('调用 MCP 工具')
+    expect(await toolEvents(agent)).toEqual({ calls: [], results: [] })
+    expect(status()?.tools ?? []).toEqual([])
     const startedAt = child.startedAt!
     await new Promise(resolve => setTimeout(resolve, 10))
     await send(agent, 'finish-agents')
@@ -361,12 +367,212 @@ describe('harness Codex engine', () => {
     expect(finished.lastActivity).toBeUndefined()
     expect(finished).toMatchObject({ role: 'general-purpose', model: 'gpt-5-codex', tokens: 150, parentId: 'thread-1', background: true })
     expect(settled[1]).toMatchObject({ status: 'completed', parentId: 'thread-1' })
+    expect(settled[1]!.lastActivity).toBeUndefined()
     expect(typeof settled[1]!.durationMs).toBe('number')
     expect(JSON.stringify(settled)).not.toMatch(/private|instructions|output/u)
     expect(texts(agent)).toEqual(['fresh:spawn-agents', 'fresh:finish-agents'])
   })
 
+  it('shows Codex commentary as its own visible progress message before the final answer', { timeout: TIMEOUT }, async () => {
+    const { create } = await rig()
+    const rounds = await create('codex-process-rounds')
+    await send(rounds.agent, 'process-rounds')
+    // The closed tool request ends the progress step; the final answer lands in the next assistant message.
+    // A reasoning-only native message contributes no visible text.
+    expect(texts(rounds.agent).filter(text => text.length > 0)).toEqual(['先检查。', '最终答复。'])
+    expect(await lastTurnEnd(rounds.agent)).toMatchObject({ reason: { kind: 'completed' } })
+    const roundTools = await toolEvents(rounds.agent)
+    expect(roundTools.calls).toHaveLength(1)
+    expect(roundTools.results).toHaveLength(1)
+    expect(JSON.stringify(roundTools.results[0])).toContain('PRIVATE_PROCESS_OUTPUT')
+    expect(texts(rounds.agent).join('')).not.toContain('PRIVATE_PROCESS_OUTPUT')
 
+    const direct = await create('codex-process-direct')
+    await send(direct.agent, 'process-direct')
+    expect(texts(direct.agent).filter(text => text.length > 0)).toEqual(['先检查。', '直接结论。'])
+
+    const chain = await create('codex-process-chain')
+    await send(chain.agent, 'process-tool-chain')
+    // Even though the second tool likely began another request, the host still shows one progress
+    // message followed by the final answer, with both tool cards grouped in that progress.
+    expect(texts(chain.agent).filter(text => text.length > 0)).toEqual(['先检查。', '直接结论。'])
+    const chainTools = await toolEvents(chain.agent)
+    expect(chainTools.calls).toHaveLength(2)
+    expect(chainTools.results).toHaveLength(2)
+  })
+
+  it('writes real Codex child transcripts into their own read-only sessions and keeps them out of the parent', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('codex-team-sessions')
+    await send(agent, 'delegate-team')
+    const first = ctx.harness.processStatus(agent.id)!
+    const rows = first.subagents ?? []
+    expect(rows.map(child => ({ id: child.id, status: child.status }))).toEqual([
+      { id: 'gamma', status: 'running' }, { id: 'alpha', status: 'completed' }, { id: 'beta', status: 'completed' },
+    ])
+    const ids = Object.fromEntries(rows.map(child => [child.id, child.sessionId]))
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    for (const id of Object.values(ids)) expect(id).toMatch(UUID)
+    expect(new Set(Object.values(ids)).size).toBe(3)
+    const sessionOf = (name: string) => ctx.sessions.get(brandString<SessionId>(ids[name]!))
+    const logOf = async (name: string) => await sessionOf(name)!.readEvents()
+    const messagesOf = (events: Awaited<ReturnType<typeof logOf>>) => events
+      .filter(event => event.type === 'user/message' || event.type === 'assistant/message')
+      .flatMap(event => {
+        const data = event.data as { message?: { role?: string, content?: Array<Record<string, unknown>> }, role?: string, content?: Array<Record<string, unknown>> }
+        // assistant/message wraps the message under `message`; user/message is the message itself.
+        const message = data.message ?? (event.type === 'user/message' ? { role: data.role, content: data.content } : undefined)
+        return message === undefined ? [] : [message]
+      })
+    const userTexts = (events: Awaited<ReturnType<typeof logOf>>) => messagesOf(events)
+      .filter(message => message.role === 'user')
+      .map(message => (message.content ?? []).filter(block => block.type === 'text').map(block => String(block.text)).join(''))
+    const assistantText = (events: Awaited<ReturnType<typeof logOf>>) => messagesOf(events)
+      .filter(message => message.role === 'assistant')
+      .map(message => (message.content ?? []).filter(block => block.type === 'text').map(block => String(block.text)).join('')).join('\n')
+    const assistantReasoning = (events: Awaited<ReturnType<typeof logOf>>) => messagesOf(events)
+      .flatMap(message => (message.content ?? []).filter(block => block.type === 'reasoning').map(block => String(block.text)))
+
+    // The bridge ingests events asynchronously; wait until both parallel children finished their tools.
+    await vi.waitFor(async () => {
+      expect((await logOf('alpha')).filter(event => event.type === 'tool/result')).toHaveLength(3)
+      expect((await logOf('beta')).filter(event => event.type === 'tool/result')).toHaveLength(3)
+      expect((await logOf('gamma')).some(event => event.type === 'user/message')).toBe(true)
+    }, { timeout: 10_000, interval: 20 })
+    const [alpha, beta, gamma] = [await logOf('alpha'), await logOf('beta'), await logOf('gamma')]
+    // Each child is a real native conversation: its own prompt, reasoning, commentary and final answer.
+    expect(userTexts(alpha)).toEqual(['PRIVATE_TEAM_PROMPT'])
+    expect(userTexts(beta)).toEqual(['PRIVATE_TEAM_PROMPT'])
+    expect(userTexts(gamma)).toEqual(['PRIVATE_TEAM_PROMPT'])
+    expect(assistantReasoning(alpha)).toEqual(['PRIVATE_ALPHA_THOUGHT STILL_THINKING'])
+    expect(assistantReasoning(beta)).toEqual(['PRIVATE_BETA_THOUGHT'])
+    expect(assistantText(alpha)).toContain('PRIVATE_ALPHA_NOTE CHECKING')
+    expect(assistantText(beta)).toContain('PRIVATE_BETA_ANSWER DONE')
+    // Child text without tool work stays buffered by the host until its turn closes.
+    expect(assistantText(gamma)).toBe('')
+    expect(assistantText(alpha).split('PRIVATE_ALPHA_NOTE ')).toHaveLength(2)
+    expect(assistantText(beta).split('PRIVATE_BETA_ANSWER ')).toHaveLength(2)
+    // Every visible child tool became paired harness_external cards with structured, redacted details.
+    const toolCalls = (events: Awaited<ReturnType<typeof logOf>>) => events.filter(event => event.type === 'tool/call')
+    expect(toolCalls(alpha)).toHaveLength(3)
+    expect(toolCalls(beta)).toHaveLength(3)
+    expect(toolCalls(gamma)).toHaveLength(0)
+    for (const call of [...toolCalls(alpha), ...toolCalls(beta)]) expect(call.data).toMatchObject({ name: 'harness_external' })
+    const resultTexts = (events: Awaited<ReturnType<typeof logOf>>) => events
+      .filter(event => event.type === 'tool/result')
+      .map(event => { const data = event.data as { message?: { content?: Array<{ text?: string }> } }; return data.message?.content?.[0]?.text ?? '' })
+    expect(resultTexts(alpha).join('\n')).toContain('PRIVATE_ALPHA_TOOL_OUTPUT')
+    expect(resultTexts(beta).join('\n')).toContain('PRIVATE_BETA_MCP_OUTPUT')
+    expect(resultTexts(beta).join('\n')).toContain('PRIVATE_BETA_DYNAMIC_OUTPUT')
+    expect(JSON.stringify(beta)).toContain('PRIVATE_BETA_IMAGE.png')
+    // Completed turns are not terminal: none of the children has ended yet.
+    for (const events of [alpha, beta, gamma]) expect(events.filter(event => event.type === 'turn/end')).toHaveLength(0)
+
+    await send(agent, 'settle-team')
+    await vi.waitFor(async () => {
+      expect((await logOf('alpha')).filter(event => event.type === 'turn/end')).toHaveLength(2)
+      expect((await logOf('beta')).filter(event => event.type === 'turn/end')).toHaveLength(1)
+      expect((await logOf('gamma')).filter(event => event.type === 'turn/end')).toHaveLength(1)
+    }, { timeout: 10_000, interval: 20 })
+    const [alphaEnd, betaEnd, gammaEnd] = [await logOf('alpha'), await logOf('beta'), await logOf('gamma')]
+    const ends = (events: Awaited<ReturnType<typeof logOf>>) => events.filter(event => event.type === 'turn/end').map(event => event.data)
+    expect(ends(alphaEnd)).toMatchObject([{ reason: { kind: 'completed' } }, { reason: { kind: 'completed' } }])
+    expect(ends(betaEnd)).toMatchObject([{ reason: { kind: 'error' } }])
+    expect(ends(gammaEnd)).toMatchObject([{ reason: { kind: 'aborted' } }])
+    expect(userTexts(alphaEnd)).toEqual(['PRIVATE_TEAM_PROMPT', 'PRIVATE_ALPHA_FOLLOWUP'])
+    expect(userTexts(betaEnd)).toEqual(['PRIVATE_TEAM_PROMPT'])
+    expect(userTexts(gammaEnd)).toEqual(['PRIVATE_TEAM_PROMPT'])
+    expect(assistantText(alphaEnd)).toContain('PRIVATE_ALPHA_SECOND_ANSWER')
+    expect(assistantReasoning(alphaEnd)).toContain('PRIVATE_ALPHA_SECOND_THOUGHT')
+    for (const fragment of ['PRIVATE_GAMMA_SILENT_COMMENTARY', 'PRIVATE_GAMMA_PARTIAL', 'PRIVATE_GAMMA_UNPHASED']) {
+      expect(assistantText(gammaEnd).split(fragment)).toHaveLength(2)
+    }
+    // Child logs are isolated from each other, from non-children, and from late events after the end.
+    const jsonAlpha = JSON.stringify(alphaEnd)
+    const jsonBeta = JSON.stringify(betaEnd)
+    const jsonGamma = JSON.stringify(gammaEnd)
+    for (const foreign of ['PRIVATE_BETA_', 'PRIVATE_GAMMA_', 'PRIVATE_OUTSIDER', 'PRIVATE_GRANDCHILD', 'PRIVATE_ALPHA_LATE', 'PRIVATE_ALPHA_RAW']) expect(jsonAlpha).not.toContain(foreign)
+    for (const foreign of ['PRIVATE_ALPHA_', 'PRIVATE_GAMMA_', 'PRIVATE_OUTSIDER', 'PRIVATE_GRANDCHILD', 'PRIVATE_BETA_LATE', 'PRIVATE_BETA_RAW_REASONING']) expect(jsonBeta).not.toContain(foreign)
+    for (const foreign of ['PRIVATE_ALPHA_', 'PRIVATE_BETA_', 'PRIVATE_OUTSIDER', 'PRIVATE_GRANDCHILD', 'PRIVATE_GAMMA_LATE']) expect(jsonGamma).not.toContain(foreign)
+    expect(jsonAlpha).toContain('PRIVATE_ALPHA_SECOND_ANSWER')
+    expect(jsonBeta).toContain('PRIVATE_BETA_MCP_OUTPUT')
+    expect(jsonGamma).toContain('PRIVATE_GAMMA_UNPHASED')
+    // The parent keeps only its own answers; its log, tools and public status never carry child bodies.
+    expect(texts(agent)).toEqual(['fresh:delegate-team', 'fresh:settle-team'])
+    expect(await toolEvents(agent)).toEqual({ calls: [], results: [] })
+    const parentJson = JSON.stringify((await agent.session.readEvents()).map(event => event.data))
+    expect(parentJson).not.toContain('PRIVATE_')
+    expect(JSON.stringify(ctx.harness.processStatus(agent.id))).not.toContain('PRIVATE_')
+    // Repeated status polls neither duplicate nor reopen a finished child transcript.
+    const counts = [alphaEnd.length, betaEnd.length, gammaEnd.length]
+    for (let attempt = 0; attempt < 5; attempt += 1) ctx.harness.processStatus(agent.id)
+    expect([(await logOf('alpha')).length, (await logOf('beta')).length, (await logOf('gamma')).length]).toEqual(counts)
+  })
+
+
+  it('reopens the same read-only child session for a follow-up after its completed flight ended', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('codex-recycle-sessions')
+    await send(agent, 'recycle-team')
+    const status = () => ctx.harness.processStatus(agent.id)!
+    let childSessionId = ''
+    await vi.waitFor(async () => {
+      const rows = status().subagents ?? []
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ id: 'rec', name: 'Rae', role: 'worker', model: 'gpt-5-codex', status: 'completed', tokens: 80, background: true })
+      childSessionId = rows[0]!.sessionId
+      const log = await ctx.sessions.get(brandString<SessionId>(childSessionId))!.readEvents()
+      expect(log.filter(event => event.type === 'turn/end')).toHaveLength(2)
+      expect(JSON.stringify(log)).toContain('PRIVATE_RECYCLE_SECOND_ANSWER')
+      expect(log.filter(event => event.type === 'tool/result')).toHaveLength(1)
+    }, { timeout: 10_000, interval: 20 })
+    const child = ctx.sessions.get(brandString<SessionId>(childSessionId))!
+    const events = await child.readEvents()
+    // Both flights live in the one deterministic native child session and each produced a completed turn.
+    expect(child.id).toBe(childSessionId)
+    expect(events.filter(event => event.type === 'turn/start')).toHaveLength(2)
+    expect(events.filter(event => event.type === 'turn/end').map(event => event.data)).toMatchObject([
+      { reason: { kind: 'completed' } }, { reason: { kind: 'completed' } },
+    ])
+    const messages = events
+      .filter(event => event.type === 'user/message' || event.type === 'assistant/message')
+      .map(event => {
+        const data = event.data as { message?: { role?: string, content?: Array<Record<string, unknown>> } }
+        return data.message ?? (data as unknown as { role?: string, content?: Array<Record<string, unknown>> })
+      })
+    const textOf = (role: string) => messages
+      .filter(message => message.role === role)
+      .map(message => (message.content ?? []).filter(block => block.type === 'text').map(block => String(block.text)).join('')).join('' + String.fromCharCode(10))
+    expect(textOf('user')).toBe(['PRIVATE_RECYCLE_PROMPT', 'PRIVATE_RECYCLE_FOLLOWUP'].join(String.fromCharCode(10)))
+    expect(textOf('assistant')).toContain('PRIVATE_RECYCLE_FIRST_ANSWER')
+    expect(textOf('assistant')).toContain('PRIVATE_RECYCLE_COMMENTARY')
+    expect(textOf('assistant')).toContain('PRIVATE_RECYCLE_SECOND_ANSWER')
+    const reasoning = messages.flatMap(message => (message.content ?? []).filter(block => block.type === 'reasoning').map(block => String(block.text))).join('' + String.fromCharCode(10))
+    expect(reasoning).toContain('PRIVATE_RECYCLE_SECOND_THOUGHT')
+    const calls = events.filter(event => event.type === 'tool/call')
+    const results = events.filter(event => event.type === 'tool/result')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.data).toMatchObject({ name: 'harness_external' })
+    expect(JSON.stringify(results[0])).toContain('PRIVATE_RECYCLE_TOOL_OUTPUT')
+    // The native tool card inside the child retains its real arguments (the parent never sees them).
+    expect(JSON.stringify(calls[0])).toContain('PRIVATE_RECYCLE_CMD')
+    expect(JSON.stringify(calls[0])).toContain('D:/repo')
+    // Stale old-turn events, raw reasoning and everything after permanent closure never enter either turn.
+    for (const forbidden of ['PRIVATE_RECYCLE_STALE_DELTA', 'PRIVATE_RECYCLE_STALE_CMD', 'PRIVATE_RECYCLE_SECOND_RAW', 'PRIVATE_RECYCLE_LATE', 'PRIVATE_RECYCLE_THIRD']) {
+      expect(JSON.stringify(events)).not.toContain(forbidden)
+    }
+    // The parent keeps only its own answer; public status stays coarse and does not reopen on repeated polls.
+    expect(texts(agent)).toEqual(['fresh:recycle-team'])
+    expect(await toolEvents(agent)).toEqual({ calls: [], results: [] })
+    expect(JSON.stringify((await agent.session.readEvents()).map(event => event.data))).not.toContain('PRIVATE_')
+    expect(JSON.stringify(status())).not.toMatch(/PRIVATE_|npm test|D:\/repo/u)
+    const count = events.length
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      expect(status().subagents).toHaveLength(1)
+      expect(status().subagents![0]!.sessionId).toBe(childSessionId)
+    }
+    expect((await child.readEvents()).length).toBe(count)
+  })
   it('attaches structured tool facts for Codex-native tools without leaking collaboration prompts', { timeout: TIMEOUT }, async () => {
     const { ctx, create } = await rig()
     const { agent } = await create('codex-tool-details')
@@ -530,19 +736,37 @@ describe('harness Codex engine', () => {
     expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
   })
 
-  it('folds streamed Codex commentary into collapsible reasoning while keeping the final answer as text', async () => {
+  it('keeps streamed Codex commentary visible as text, recovers silent commentary once and never emits it as reasoning', async () => {
     const { create } = await rig()
     const { agent } = await create('codex-commentary')
     await send(agent, 'commentary')
-    expect(texts(agent)).toEqual(['最终答复。'])
+    expect(texts(agent)).toEqual(['先检查。再修改。静默旁白。最终答复。'])
     const visible = agent.session.deriveMessages()
       .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
       .flatMap(message => message.content.flatMap(block => block.type === 'reasoning' || block.type === 'text'
         ? [{ type: block.type, text: block.text }] : []))
+    // Commentary is visible progress narration: streamed asides land once, a commentary item
+    // that settles without deltas is recovered once as text, and none of it is folded into
+    // reasoning. The final answer is ordinary answer text; the host joins adjacent text rows.
     expect(visible).toEqual([
-      { type: 'reasoning', text: '先检查。再修改。' },
-      { type: 'text', text: '最终答复。' },
+      { type: 'text', text: '先检查。再修改。静默旁白。最终答复。' },
     ])
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
+  })
+
+  it('keeps partial answers visible as text until the final answer completes the turn', async () => {
+    const { create } = await rig()
+    const { agent } = await create('codex-partial')
+    await send(agent, 'partial')
+    // Providers emit phases inconsistently; a partial answer is real answer content and
+    // must survive an interrupted turn, so it never collapses into reasoning. The host
+    // joins adjacent text rows, so both answers land in one visible text block.
+    expect(texts(agent)).toEqual(['部分答复。最终答复。'])
+    const visible = agent.session.deriveMessages()
+      .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
+      .flatMap(message => message.content.flatMap(block => block.type === 'reasoning' || block.type === 'text'
+        ? [{ type: block.type, text: block.text }] : []))
+    expect(visible).toEqual([{ type: 'text', text: '部分答复。最终答复。' }])
     expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
   })
 

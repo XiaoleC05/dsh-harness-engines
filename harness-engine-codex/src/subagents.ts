@@ -1,8 +1,21 @@
-/** Child-thread metadata from the Codex app-server. Never retain tool prompts or agent replies. */
-import type { HarnessSubagent } from 'dsh-harness'
+/**
+ * Child threads of one Codex app-server conversation, tracked as read-only sub-sessions.
+ * Identity, relations and lifecycle come from real thread/turn/item notifications. The parent
+ * snapshot keeps only coarse metadata and a bounded activity label; child prompts, reasoning,
+ * answers and structured tool details flow only through the subagent-session listener channel.
+ * @module
+ */
+import type { HarnessEngineToolDetail, HarnessSubagent, HarnessSubagentSessionEvent } from 'dsh-harness'
+import { codexTextPhase } from './narrative.ts'
+import { trackCodexTool } from './tool-details.ts'
 
 type Status = HarnessSubagent['status']
+type TextPhase = 'commentary' | 'answer'
+type PromptSource = 'preview' | 'collab' | 'user'
 const RECENT_LIMIT = 8
+/** Parent collaboration tools whose `prompt` is user-visible input delivered to each receiver. */
+const PROMPT_TOOLS = new Set(['spawnAgent', 'resumeAgent', 'sendInput', 'followupTask', 'sendMessage'])
+const RECEIVER_RUNNING_TOOLS = new Set(['spawnAgent', 'resumeAgent', 'sendInput', 'followupTask'])
 
 /** Short engine-supplied metadata. A null lastActivity clears the previously shown activity label. */
 interface AgentMeta {
@@ -78,6 +91,28 @@ function waitingLabel(value: unknown): string | undefined {
   return undefined
 }
 
+/**
+ * A fixed coarse activity label for one child item. The parent snapshot and process status are
+ * visible outside the child's read-only session, so nothing from the child's payload (command,
+ * query, path, tool arguments, server name, output, error, message or reasoning) is copied into
+ * a label: only the kind of visible work is reported.
+ */
+function activityLabel(item: Record<string, unknown> | undefined): string | undefined {
+  if (item === undefined) return undefined
+  switch (item.type) {
+    case 'commandExecution': return '执行命令'
+    case 'fileChange': return '修改文件'
+    case 'mcpToolCall': return '调用 MCP 工具'
+    case 'dynamicToolCall': return '调用工具'
+    case 'webSearch': return '搜索网页'
+    case 'imageView': return '查看图片'
+    case 'agentMessage': return '回复中'
+    case 'reasoning': return '思考中'
+    case 'plan': return '更新计划'
+    default: return undefined
+  }
+}
+
 function sameAgent(previous: HarnessSubagent, next: HarnessSubagent): boolean {
   const keys = new Set([...Object.keys(previous), ...Object.keys(next)])
   for (const key of keys) {
@@ -86,11 +121,64 @@ function sameAgent(previous: HarnessSubagent, next: HarnessSubagent): boolean {
   return true
 }
 
+/** Text of one protocol user message (text input parts only; attachments carry no inline text). */
+function userMessageText(item: Record<string, unknown>): string {
+  const content = item.content
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const raw of content) {
+    const part = record(raw)
+    if (part?.type === 'text' && typeof part.text === 'string' && part.text.length > 0) parts.push(part.text)
+  }
+  return parts.join('\n')
+}
+
+/** User-facing summary of a settled reasoning item; raw content is only a fallback when no summary exists. */
+function reasoningText(item: Record<string, unknown>): string {
+  const summary = Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string' && part.length > 0) : []
+  const content = summary.length > 0 ? summary
+    : Array.isArray(item.content) ? item.content.filter((part): part is string => typeof part === 'string' && part.length > 0) : []
+  return content.join('\n\n')
+}
+
+/** Transcript state of one child thread; nothing in here is ever exposed on the parent snapshot. */
+interface ChildTranscript {
+  /** At least one `start` was published for this child. */
+  started: boolean
+  /** A flight is open: its `start` was published and its `end` has not been published yet. */
+  active: boolean
+  /** The thread can never produce another flight (closed/archived/deleted, failed/stopped, process exit). */
+  terminal: boolean
+  /** Completed turns of earlier flights; their late notifications must never enter a newer flight. */
+  readonly staleTurnIds: Set<string>
+  /** The one turn whose notifications may update this flight once turn lifecycle is known. */
+  activeTurnId: string | undefined
+  /** Prompts already delivered in the current flight, for collab/preview/user echo deduplication. */
+  readonly prompts: Array<{ readonly text: string; readonly source: PromptSource }>
+  readonly itemPhases: Map<string, TextPhase>
+  readonly streamedText: Set<string>
+  readonly streamedReasoning: Set<string>
+  readonly toolDetails: Map<string, HarnessEngineToolDetail>
+}
+
+function emptyTranscript(): ChildTranscript {
+  return {
+    started: false, active: false, terminal: false, staleTurnIds: new Set(), activeTurnId: undefined,
+    prompts: [], itemPhases: new Map(), streamedText: new Set(), streamedReasoning: new Set(), toolDetails: new Map(),
+  }
+}
+
 /** Multiple tool calls and thread events can report the same child. Key by its thread, never by a tool id. */
 export class CodexSubagents {
   private readonly agents = new Map<string, HarnessSubagent>()
+  private readonly transcripts = new Map<string, ChildTranscript>()
+  private readonly listeners = new Set<(event: HarnessSubagentSessionEvent) => void>()
 
-  constructor(private readonly now: () => number = Date.now) {}
+  /**
+   * @param now - clock for snapshot timestamps.
+   * @param onListenerError - receives an observer failure; tracking and the parent stream continue regardless.
+   */
+  constructor(private readonly now: () => number = Date.now, private readonly onListenerError?: (error: unknown) => void) {}
 
   snapshot(): readonly HarnessSubagent[] {
     const active: HarnessSubagent[] = []
@@ -102,8 +190,154 @@ export class CodexSubagents {
     return [...active, ...recent]
   }
 
+  /**
+   * Subscribe to read-only child transcript events. Events are delivered synchronously in protocol order.
+   * @param listener - called for each child prompt, reasoning, text, tool and terminal event.
+   * @returns an unsubscribe function; a released listener receives nothing further.
+   */
+  subscribe(listener: (event: HarnessSubagentSessionEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private publish(event: HarnessSubagentSessionEvent): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event)
+      } catch (error) {
+        this.onListenerError?.(error)
+      }
+    }
+  }
+
+  private transcript(id: string): ChildTranscript {
+    let state = this.transcripts.get(id)
+    if (state === undefined) {
+      state = emptyTranscript()
+      this.transcripts.set(id, state)
+    }
+    return state
+  }
+
+  /** Reset everything scoped to one flight; earlier turns become stale so late notifications cannot mix in. */
+  private resetFlight(state: ChildTranscript): void {
+    if (state.activeTurnId !== undefined) state.staleTurnIds.add(state.activeTurnId)
+    state.activeTurnId = undefined
+    state.prompts.length = 0
+    state.itemPhases.clear()
+    state.streamedText.clear()
+    state.streamedReasoning.clear()
+    state.toolDetails.clear()
+  }
+
+  private publishStart(id: string, agent: HarnessSubagent, state: ChildTranscript): void {
+    state.started = true
+    state.active = true
+    this.publish({
+      kind: 'start', subagentId: id,
+      ...agent.name === undefined ? {} : { name: agent.name },
+      ...agent.role === undefined ? {} : { role: agent.role },
+      ...agent.model === undefined ? {} : { model: agent.model },
+      ...agent.startedAt === undefined ? {} : { startedAt: agent.startedAt },
+    })
+  }
+
+  /** A finished child became active again: open another flight under the same subagent id. */
+  private reopenFlight(id: string, agent: HarnessSubagent): void {
+    const state = this.transcript(id)
+    if (state.terminal) return
+    this.resetFlight(state)
+    this.publishStart(id, agent, state)
+  }
+
+  /**
+   * Open the child's transcript channel on real activity, emitting `start` with coarse metadata only
+   * at the beginning of each flight. Permanently closed transcripts never reopen.
+   */
+  private openSession(id: string): { agent: HarnessSubagent; state: ChildTranscript } | undefined {
+    const agent = this.agents.get(id)
+    if (agent === undefined) return undefined
+    const state = this.transcript(id)
+    if (state.terminal) return undefined
+    if (!state.active) {
+      this.resetFlight(state)
+      this.publishStart(id, agent, state)
+    }
+    return { agent, state }
+  }
+
+  /** Publish the end of the open flight; completed flights stay reusable, permanent closure seals the transcript. */
+  private publishEnd(id: string, agent: HarnessSubagent, state: ChildTranscript): void {
+    state.active = false
+    if (state.activeTurnId !== undefined) state.staleTurnIds.add(state.activeTurnId)
+    state.activeTurnId = undefined
+    this.publish({
+      kind: 'end', subagentId: id,
+      status: agent.status === 'completed' ? 'completed' : agent.status === 'failed' ? 'failed' : 'stopped',
+      ...agent.finishedAt === undefined ? {} : { finishedAt: agent.finishedAt },
+      ...agent.durationMs === undefined ? {} : { durationMs: agent.durationMs },
+      ...agent.tokens === undefined ? {} : { tokens: agent.tokens },
+    })
+  }
+
+  /**
+   * End the current flight once the snapshot row is settled. `completed` is a reusable flight end;
+   * `failed`/`stopped` and `seal` (thread closed/archived/deleted, process exit) permanently retire
+   * the transcript. An already-ended flight is not ended twice; a new active flight always ends.
+   */
+  private endSession(id: string, seal = false): void {
+    const agent = this.agents.get(id)
+    if (agent === undefined || !finished(agent.status)) return
+    const state = this.transcript(id)
+    if (state.terminal) return
+    const permanent = seal || agent.status === 'failed' || agent.status === 'stopped'
+    if (!state.active) {
+      if (!state.started) this.openSession(id)
+      else {
+        if (permanent) state.terminal = true
+        return
+      }
+    }
+    this.publishEnd(id, agent, state)
+    if (permanent) state.terminal = true
+  }
+
+  /**
+   * Emit one delivered user prompt. The thread preview is the initial user message; an exact or
+   * fuller copy of the same message (collab prompt, userMessage item) is not a second user turn.
+   */
+  private emitPrompt(id: string, text: string, source: PromptSource): void {
+    if (text.trim().length === 0) return
+    const live = this.openSession(id)
+    if (live === undefined) return
+    for (const previous of live.state.prompts) {
+      if (previous.text === text) return
+      if ((previous.source === 'preview' || source === 'preview')
+        && (previous.text.startsWith(text) || text.startsWith(previous.text))) return
+    }
+    live.state.prompts.push({ text, source })
+    this.publish({ kind: 'prompt', subagentId: id, text })
+  }
+
+  /** The app-server process exited: settle every still-open child transcript (active flights stop). */
+  settle(): void {
+    for (const [id, agent] of [...this.agents]) {
+      const state = this.transcripts.get(id)
+      if (state?.terminal) continue
+      if (finished(agent.status)) {
+        this.endSession(id, true)
+      } else {
+        this.update(id, 'stopped', agent.name, { lastActivity: null })
+        this.endSession(id, true)
+      }
+    }
+  }
+
   private update(id: string, status: Status, name?: string, meta: AgentMeta = {}): void {
     const previous = this.agents.get(id)
+    // A permanently retired child never returns to a running/waiting snapshot row; late resume or
+    // activity reports must not make the parent status disagree with the sealed transcript.
+    if (!finished(status) && this.transcripts.get(id)?.terminal === true) return
     const timestamp = this.now()
     const nextName = name ?? previous?.name
     const role = meta.role ?? previous?.role
@@ -153,6 +387,8 @@ export class CodexSubagents {
     const reorder = nowFinished && (!wasFinished || previous?.status !== status || previous?.name !== nextName)
     if (reorder) this.agents.delete(id)
     this.agents.set(id, next)
+    // A completed child becoming active again starts a fresh flight under the same subagent id.
+    if (previous?.status === 'completed' && !nowFinished) this.reopenFlight(id, next)
     if (nowFinished && this.agents.size > RECENT_LIMIT) {
       const recent = [...this.agents.values()].filter(agent => finished(agent.status))
       if (recent.length > RECENT_LIMIT) this.agents.delete(recent[0]!.id)
@@ -167,12 +403,22 @@ export class CodexSubagents {
       if (typeof id !== 'string' || !id || id === parent) return
       if (late && (!this.agents.has(id) || (item.kind !== 'completed' && item.kind !== 'interrupted'))) return
       const name = pathName(item.agentPath)
-      const meta: AgentMeta = { parentId: label(parent) }
+      // The activity item records the model resolved at sub-agent creation.
+      const meta: AgentMeta = { parentId: label(parent), model: modelName(item.model) }
       switch (item.kind) {
         case 'started':
-        case 'interacted': this.update(id, 'running', name, meta); break
-        case 'completed': this.update(id, 'completed', name, meta); break
-        case 'interrupted': this.update(id, 'stopped', name, meta); break
+        case 'interacted':
+          this.update(id, 'running', name, meta)
+          this.openSession(id)
+          break
+        case 'completed':
+          this.update(id, 'completed', name, meta)
+          this.endSession(id)
+          break
+        case 'interrupted':
+          this.update(id, 'stopped', name, meta)
+          this.endSession(id)
+          break
       }
       return
     }
@@ -187,15 +433,144 @@ export class CodexSubagents {
       const status = collabStatus(record(state)?.status)
       if (id && id !== parent && status !== undefined) this.update(id, status, undefined, meta)
     }
-    if (item.status !== 'completed' || !Array.isArray(item.receiverThreadIds)) return
-    for (const id of item.receiverThreadIds) {
-      if (typeof id !== 'string' || !id || id === parent) continue
-      if (item.tool === 'closeAgent' || item.tool === 'interruptAgent') {
-        this.update(id, 'stopped', undefined, meta)
-      } else if (!Object.hasOwn(states, id) && (item.tool === 'spawnAgent' || item.tool === 'resumeAgent'
-        || item.tool === 'sendInput' || item.tool === 'followupTask')) {
-        this.update(id, 'running', undefined, meta)
+    const completed = item.status === 'completed'
+    // The wire payload is untrusted: accept only a real list of non-empty child ids other than the parent.
+    const receivers: string[] = Array.isArray(item.receiverThreadIds) && completed
+      ? item.receiverThreadIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0 && id !== parent)
+      : []
+    if (completed) {
+      for (const id of receivers) {
+        if (item.tool === 'closeAgent' || item.tool === 'interruptAgent') {
+          this.update(id, 'stopped', undefined, meta)
+        } else if (!Object.hasOwn(states, id) && typeof item.tool === 'string' && RECEIVER_RUNNING_TOOLS.has(item.tool)) {
+          this.update(id, 'running', undefined, meta)
+        }
       }
+    }
+    // Snapshot rows settle first; transcript events then follow protocol causality: the delivered
+    // prompt precedes the child's resulting content and its terminal state.
+    if (completed && typeof item.prompt === 'string' && typeof item.tool === 'string' && PROMPT_TOOLS.has(item.tool)) {
+      for (const id of receivers) this.emitPrompt(id, item.prompt, 'collab')
+    }
+    for (const [id, state] of Object.entries(states)) {
+      if (!id || id === parent || !this.agents.has(id) || collabStatus(record(state)?.status) === undefined) continue
+      const agent = this.agents.get(id)!
+      if (finished(agent.status)) this.endSession(id)
+      else this.openSession(id)
+    }
+    if (completed) {
+      for (const id of receivers) {
+        const current = this.agents.get(id)
+        if (current === undefined) continue
+        if (finished(current.status)) this.endSession(id)
+        else if (typeof item.tool === 'string' && RECEIVER_RUNNING_TOOLS.has(item.tool)) this.openSession(id)
+      }
+    }
+  }
+
+  /** Whether a child notification belongs to the flight's current turn rather than an earlier completed one. */
+  private acceptsTurn(state: ChildTranscript, params: Record<string, unknown>): boolean {
+    const turnId = typeof params.turnId === 'string' && params.turnId !== '' ? params.turnId : undefined
+    if (turnId === undefined) return true
+    if (state.activeTurnId !== undefined) return state.activeTurnId === turnId
+    return !state.staleTurnIds.has(turnId)
+  }
+
+  /** Emit one child delta (agent-message text or reasoning summary) to its own transcript. */
+  private emitChildDelta(threadId: string, method: string, params: Record<string, unknown>): void {
+    const live = this.openSession(threadId)
+    if (live === undefined) return
+    const delta = typeof params.delta === 'string' ? params.delta : ''
+    if (delta.length === 0) return
+    const { state } = live
+    const id = typeof params.itemId === 'string' ? params.itemId : ''
+    if (method === 'item/agentMessage/delta') {
+      state.streamedText.add(id)
+      const phase = state.itemPhases.get(id)
+      this.publish({ kind: 'text', subagentId: threadId, text: delta, ...phase === undefined ? {} : { phase } })
+      return
+    }
+    if (method === 'item/reasoning/summaryTextDelta') {
+      state.streamedReasoning.add(id)
+      this.publish({ kind: 'reasoning', subagentId: threadId, text: delta })
+    }
+  }
+
+  /** Map one child item lifecycle to transcript events; deltas already streamed are never repeated. */
+  private emitChildItem(threadId: string, item: Record<string, unknown>, completed: boolean): void {
+    const live = this.openSession(threadId)
+    if (live === undefined) return
+    const { state } = live
+    const id = typeof item.id === 'string' ? item.id : ''
+    if (item.type === 'userMessage') {
+      const text = userMessageText(item)
+      if (text.length > 0) this.emitPrompt(threadId, text, 'user')
+      return
+    }
+    if (item.type === 'agentMessage') {
+      if (!completed) {
+        if (id !== '') {
+          const phase = codexTextPhase(item.phase)
+          if (phase === undefined) state.itemPhases.delete(id)
+          else state.itemPhases.set(id, phase)
+        }
+        return
+      }
+      const phase = codexTextPhase(item.phase)
+      state.itemPhases.delete(id)
+      const streamed = state.streamedText.delete(id) || state.streamedText.delete('')
+      if (streamed) return
+      if (typeof item.text === 'string' && item.text.length > 0) {
+        this.publish({ kind: 'text', subagentId: threadId, text: item.text, ...phase === undefined ? {} : { phase } })
+      }
+      return
+    }
+    if (item.type === 'reasoning') {
+      if (!completed) return
+      const streamed = state.streamedReasoning.delete(id) || state.streamedReasoning.delete('')
+      if (streamed) return
+      const text = reasoningText(item)
+      if (text.length > 0) this.publish({ kind: 'reasoning', subagentId: threadId, text })
+      return
+    }
+    // Visible tool kinds share the parent's structured projection, including its redaction.
+    const tracked = trackCodexTool(state.toolDetails, item, completed)
+    if (tracked === undefined) return
+    const { callId, description } = tracked
+    this.publish({
+      kind: 'tool', subagentId: threadId, callId,
+      title: description.title, toolKind: description.toolKind, status: description.status, detail: description.detail,
+    })
+  }
+
+  /**
+   * Route one live child-thread item or delta notification. The parent snapshot only updates a fixed
+   * coarse activity category while the child is in flight; the child's own transcript receives its
+   * content. Unknown children, other conversations' threads, permanently retired children and stale
+   * notifications from an earlier turn are ignored. A completed child may open another flight.
+   */
+  childEvent(threadId: unknown, method: string, params: Record<string, unknown>): void {
+    if (typeof threadId !== 'string') return
+    const agent = this.agents.get(threadId)
+    if (agent === undefined || finished(agent.status)) return
+    const transcript = this.transcript(threadId)
+    if (transcript.terminal || !this.acceptsTurn(transcript, params)) return
+    if (method === 'item/started' || method === 'item/completed') {
+      const item = record(params.item)
+      if (item === undefined) return
+      const next = activityLabel(item)
+      if (next !== undefined) this.update(threadId, agent.status, agent.name, { lastActivity: next })
+      this.emitChildItem(threadId, item, method === 'item/completed')
+      return
+    }
+    if (method === 'item/agentMessage/delta') {
+      this.update(threadId, agent.status, agent.name, { lastActivity: '回复中' })
+      this.emitChildDelta(threadId, method, params)
+      return
+    }
+    if (method === 'item/reasoning/summaryTextDelta') {
+      this.update(threadId, agent.status, agent.name, { lastActivity: '思考中' })
+      this.emitChildDelta(threadId, method, params)
     }
   }
 
@@ -220,6 +595,11 @@ export class CodexSubagents {
       const initial = threadStatus(thread.status)
       const status = initial === 'completed' || !initial ? previous?.status ?? 'starting' : initial
       this.update(id, status, name, { ...meta, ...status === 'waiting' ? { lastActivity: waitingLabel(thread.status) ?? null } : {} })
+      // Only a direct child of this parent conversation opens a transcript channel.
+      if (this.agents.get(id)?.parentId !== parent) return
+      if (this.transcript(id).terminal) return
+      this.openSession(id)
+      if (typeof thread.preview === 'string') this.emitPrompt(id, thread.preview, 'preview')
       return
     }
     const id = params.threadId
@@ -235,18 +615,66 @@ export class CodexSubagents {
       if (tokens !== undefined) this.update(id, agent.status, agent.name, { tokens })
       return
     }
-    if (method === 'turn/started') this.update(id, 'running', agent.name, { lastActivity: null })
-    if (method === 'turn/completed') {
-      const status = record(params.turn)?.status
-      if (status === 'completed') this.update(id, 'completed', agent.name, { lastActivity: null })
-      if (status === 'failed') this.update(id, 'failed', agent.name, { lastActivity: null })
-      if (status === 'interrupted') this.update(id, 'stopped', agent.name, { lastActivity: null })
+    if (method === 'turn/started') {
+      const state = this.transcript(id)
+      if (state.terminal) return
+      const turn = record(params.turn)
+      const turnId = typeof turn?.id === 'string' && turn.id !== '' ? turn.id
+        : typeof params.turnId === 'string' && params.turnId !== '' ? params.turnId : undefined
+      // A late start notification from an earlier flight's turn never reopens the child.
+      if (turnId !== undefined && state.staleTurnIds.has(turnId) && state.activeTurnId !== turnId) return
+      // A completed child becoming active starts a new flight (and publishes its fresh start) here.
+      this.update(id, 'running', agent.name, { lastActivity: null })
+      if (turnId !== undefined) {
+        if (state.activeTurnId !== undefined && state.activeTurnId !== turnId) state.staleTurnIds.add(state.activeTurnId)
+        state.staleTurnIds.delete(turnId)
+        state.activeTurnId = turnId
+      }
+      this.openSession(id)
+      return
     }
-    if (method === 'thread/closed' && !finished(agent.status)) this.update(id, 'stopped', agent.name, { lastActivity: null })
+    if (method === 'turn/completed') {
+      const state = this.transcript(id)
+      if (state.terminal) return
+      const turn = record(params.turn)
+      const turnId = typeof turn?.id === 'string' && turn.id !== '' ? turn.id
+        : typeof params.turnId === 'string' && params.turnId !== '' ? params.turnId : undefined
+      // Only the live turn of the current flight may move the snapshot or end its transcript.
+      if (turnId !== undefined && state.staleTurnIds.has(turnId) && state.activeTurnId !== turnId) return
+      const status = turn?.status
+      if (turnId !== undefined && (state.activeTurnId === turnId || state.activeTurnId === undefined)) {
+        state.staleTurnIds.add(turnId)
+        state.activeTurnId = undefined
+      }
+      if (status === 'completed') {
+        // A completed turn is an intermediate result: the thread stays reusable and emits no end.
+        this.update(id, 'completed', agent.name, { lastActivity: null })
+        // A turn that completed without any content still opens the transcript once for this child.
+        if (!state.started) this.openSession(id)
+      }
+      if (status === 'failed') {
+        this.update(id, 'failed', agent.name, { lastActivity: null })
+        this.endSession(id)
+      }
+      if (status === 'interrupted') {
+        this.update(id, 'stopped', agent.name, { lastActivity: null })
+        this.endSession(id)
+      }
+      return
+    }
+    if (method === 'thread/closed' || method === 'thread/archived' || method === 'thread/deleted') {
+      const current = this.agents.get(id)
+      if (current !== undefined && !finished(current.status)) this.update(id, 'stopped', current.name, { lastActivity: null })
+      // Closing, archiving or deleting a thread is permanent: no later flight may reopen it.
+      this.endSession(id, true)
+      return
+    }
     if (method !== 'thread/status/changed') return
     const status = threadStatus(params.status)
     if (status === undefined || (finished(agent.status) && (status === 'completed' || status === 'stopped'))) return
     const lastActivity = status === 'waiting' ? waitingLabel(params.status) ?? null : null
     this.update(id, status, agent.name, { lastActivity })
+    if (status === 'failed' || status === 'stopped') this.endSession(id)
+    else if (!finished(status)) this.openSession(id)
   }
 }
