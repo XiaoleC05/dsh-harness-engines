@@ -980,8 +980,15 @@ function label(value) {
 	const name = typeof value === "string" ? value.trim() : "";
 	return /^[\p{L}\p{N}_.: -]{1,64}$/u.test(name) ? name : void 0;
 }
+function modelName(value) {
+	const name = typeof value === "string" ? value.trim() : "";
+	return /^[\p{L}\p{N}_.:@+/-]{1,80}$/u.test(name) ? name : void 0;
+}
 function pathName(value) {
 	return typeof value === "string" ? label(value.split("/").at(-1)) : void 0;
+}
+function count$1(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 function collabStatus(status) {
 	switch (status) {
@@ -1011,9 +1018,25 @@ function threadStatus(value) {
 		default: return;
 	}
 }
+/** A waiting activity label comes only from Codex active flags, never from messages or prompts. */
+function waitingLabel(value) {
+	const flags = record(value)?.activeFlags;
+	if (!Array.isArray(flags)) return void 0;
+	if (flags.includes("waitingOnApproval")) return "等待审批";
+	if (flags.includes("waitingOnUserInput")) return "等待用户输入";
+}
+function sameAgent(previous, next) {
+	const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
+	for (const key of keys) if (Reflect.get(previous, key) !== Reflect.get(next, key)) return false;
+	return true;
+}
 /** Multiple tool calls and thread events can report the same child. Key by its thread, never by a tool id. */
 var CodexSubagents = class {
+	now;
 	agents = /* @__PURE__ */ new Map();
+	constructor(now = Date.now) {
+		this.now = now;
+	}
 	snapshot() {
 		const active = [];
 		const recent = [];
@@ -1021,16 +1044,49 @@ var CodexSubagents = class {
 		else active.push(agent);
 		return [...active, ...recent];
 	}
-	update(id, status, name = this.agents.get(id)?.name) {
+	update(id, status, name, meta = {}) {
 		const previous = this.agents.get(id);
-		if (previous?.status === status && previous.name === name) return;
-		if (finished(status)) this.agents.delete(id);
-		this.agents.set(id, {
+		const timestamp = this.now();
+		const nextName = name ?? previous?.name;
+		const role = meta.role ?? previous?.role;
+		const model = meta.model ?? previous?.model;
+		const parentId = meta.parentId ?? previous?.parentId;
+		const background = meta.background ?? previous?.background;
+		const tokens = meta.tokens ?? previous?.tokens;
+		const nowFinished = finished(status);
+		const wasFinished = previous !== void 0 && finished(previous.status);
+		const lastActivity = nowFinished ? void 0 : meta.lastActivity === void 0 ? previous?.lastActivity : meta.lastActivity === null ? void 0 : meta.lastActivity;
+		let startedAt;
+		let finishedAt;
+		let durationMs;
+		if (nowFinished) if (wasFinished && previous !== void 0 && previous.finishedAt !== void 0) {
+			startedAt = previous.startedAt;
+			finishedAt = previous.finishedAt;
+			durationMs = previous.durationMs;
+		} else {
+			startedAt = previous?.startedAt;
+			finishedAt = timestamp;
+			durationMs = startedAt === void 0 ? void 0 : Math.max(0, finishedAt - startedAt);
+		}
+		else startedAt = wasFinished ? timestamp : previous?.startedAt ?? timestamp;
+		const next = {
 			id,
 			status,
-			...name && { name }
-		});
-		if (finished(status) && this.agents.size > RECENT_LIMIT) {
+			...nextName === void 0 ? {} : { name: nextName },
+			...role === void 0 ? {} : { role },
+			...model === void 0 ? {} : { model },
+			...parentId === void 0 ? {} : { parentId },
+			...startedAt === void 0 ? {} : { startedAt },
+			...finishedAt === void 0 ? {} : { finishedAt },
+			...durationMs === void 0 ? {} : { durationMs },
+			...tokens === void 0 ? {} : { tokens },
+			...lastActivity === void 0 ? {} : { lastActivity },
+			...background === void 0 ? {} : { background }
+		};
+		if (previous !== void 0 && sameAgent(previous, next)) return;
+		if (nowFinished && (!wasFinished || previous?.status !== status || previous?.name !== nextName)) this.agents.delete(id);
+		this.agents.set(id, next);
+		if (nowFinished && this.agents.size > RECENT_LIMIT) {
 			const recent = [...this.agents.values()].filter((agent) => finished(agent.status));
 			if (recent.length > RECENT_LIMIT) this.agents.delete(recent[0].id);
 		}
@@ -1043,31 +1099,37 @@ var CodexSubagents = class {
 			if (typeof id !== "string" || !id || id === parent) return;
 			if (late && (!this.agents.has(id) || item.kind !== "completed" && item.kind !== "interrupted")) return;
 			const name = pathName(item.agentPath);
+			const meta = { parentId: label(parent) };
 			switch (item.kind) {
 				case "started":
 				case "interacted":
-					this.update(id, "running", name);
+					this.update(id, "running", name, meta);
 					break;
 				case "completed":
-					this.update(id, "completed", name);
+					this.update(id, "completed", name, meta);
 					break;
 				case "interrupted":
-					this.update(id, "stopped", name);
+					this.update(id, "stopped", name, meta);
 					break;
 			}
 			return;
 		}
 		if (late || item?.type !== "collabAgentToolCall" || item.senderThreadId !== parent) return;
+		const meta = {
+			model: modelName(item.model),
+			parentId: label(item.senderThreadId),
+			background: typeof item.background === "boolean" ? item.background : void 0
+		};
 		const states = record(item.agentsStates) ?? {};
 		for (const [id, state] of Object.entries(states)) {
 			const status = collabStatus(record(state)?.status);
-			if (id && id !== parent && status !== void 0) this.update(id, status);
+			if (id && id !== parent && status !== void 0) this.update(id, status, void 0, meta);
 		}
 		if (item.status !== "completed" || !Array.isArray(item.receiverThreadIds)) return;
 		for (const id of item.receiverThreadIds) {
 			if (typeof id !== "string" || !id || id === parent) continue;
-			if (item.tool === "closeAgent" || item.tool === "interruptAgent") this.update(id, "stopped");
-			else if (!Object.hasOwn(states, id) && (item.tool === "spawnAgent" || item.tool === "resumeAgent" || item.tool === "sendInput" || item.tool === "followupTask")) this.update(id, "running");
+			if (item.tool === "closeAgent" || item.tool === "interruptAgent") this.update(id, "stopped", void 0, meta);
+			else if (!Object.hasOwn(states, id) && (item.tool === "spawnAgent" || item.tool === "resumeAgent" || item.tool === "sendInput" || item.tool === "followupTask")) this.update(id, "running", void 0, meta);
 		}
 	}
 	/** Child notifications have their own turn ids and can arrive while the parent is idle. */
@@ -1080,28 +1142,511 @@ var CodexSubagents = class {
 			if ((thread.parentThreadId ?? spawn?.parent_thread_id) !== parent) return;
 			const previous = this.agents.get(id);
 			const name = pathName(spawn?.agent_path) ?? previous?.name ?? label(thread.agentNickname) ?? label(spawn?.agent_nickname) ?? label(thread.agentRole) ?? label(spawn?.agent_role);
+			const meta = {
+				role: label(thread.agentRole) ?? label(thread.agentType) ?? label(spawn?.agent_role) ?? label(spawn?.agent_type),
+				model: modelName(thread.model) ?? modelName(spawn?.model),
+				parentId: label(thread.parentThreadId) ?? label(spawn?.parent_thread_id),
+				background: typeof thread.background === "boolean" ? thread.background : typeof spawn?.background === "boolean" ? spawn.background : void 0
+			};
 			const initial = threadStatus(thread.status);
-			this.update(id, initial === "completed" || !initial ? previous?.status ?? "starting" : initial, name);
+			const status = initial === "completed" || !initial ? previous?.status ?? "starting" : initial;
+			this.update(id, status, name, {
+				...meta,
+				...status === "waiting" ? { lastActivity: waitingLabel(thread.status) ?? null } : {}
+			});
 			return;
 		}
 		const id = params.threadId;
 		if (typeof id !== "string") return;
 		const agent = this.agents.get(id);
 		if (!agent) return;
-		if (method === "turn/started") this.update(id, "running");
+		if (method === "thread/tokenUsage/updated") {
+			const total = record(record(params.tokenUsage)?.total);
+			const reported = total?.totalTokens;
+			const input = total?.inputTokens;
+			const output = total?.outputTokens;
+			const tokens = count$1(reported) ? reported : count$1(input) && count$1(output) ? input + output : void 0;
+			if (tokens !== void 0) this.update(id, agent.status, agent.name, { tokens });
+			return;
+		}
+		if (method === "turn/started") this.update(id, "running", agent.name, { lastActivity: null });
 		if (method === "turn/completed") {
 			const status = record(params.turn)?.status;
-			if (status === "completed") this.update(id, "completed");
-			if (status === "failed") this.update(id, "failed");
-			if (status === "interrupted") this.update(id, "stopped");
+			if (status === "completed") this.update(id, "completed", agent.name, { lastActivity: null });
+			if (status === "failed") this.update(id, "failed", agent.name, { lastActivity: null });
+			if (status === "interrupted") this.update(id, "stopped", agent.name, { lastActivity: null });
 		}
-		if (method === "thread/closed" && !finished(agent.status)) this.update(id, "stopped");
+		if (method === "thread/closed" && !finished(agent.status)) this.update(id, "stopped", agent.name, { lastActivity: null });
 		if (method !== "thread/status/changed") return;
 		const status = threadStatus(params.status);
 		if (status === void 0 || finished(agent.status) && (status === "completed" || status === "stopped")) return;
-		this.update(id, status);
+		const lastActivity = status === "waiting" ? waitingLabel(params.status) ?? null : null;
+		this.update(id, status, agent.name, { lastActivity });
 	}
 };
+//#endregion
+//#region lib/types/tool-details.js
+/** Structured facts from Codex app-server tool items. Never includes prompts, reasoning, or agent replies. */
+function asRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value) ? value : void 0;
+}
+function nonEmpty(value) {
+	return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function finiteNumber(value) {
+	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+function clipped(value, max) {
+	return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+}
+function errorText(value) {
+	if (typeof value === "string" && value.trim()) return value.trim();
+	const record = asRecord(value);
+	if (!record) return void 0;
+	for (const key of [
+		"message",
+		"error",
+		"detail"
+	]) {
+		const text = nonEmpty(record[key])?.trim();
+		if (text) return text;
+	}
+}
+function mergeInput(previous, additions) {
+	const input = { ...asRecord(previous) };
+	for (const [key, value] of Object.entries(additions)) if (value !== void 0) input[key] = value;
+	return Object.keys(input).length > 0 ? input : void 0;
+}
+const OMIT_BINARY = (length) => `[内嵌二进制数据已省略 ${length} 字符]`;
+const DATA_URL_HEADER = /^data:(?:[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(?:;[a-z0-9!#$&^_.+-]+(?:=[a-z0-9!#$&^_.+-]+)?)*,/iu;
+const DATA_URL_MARKER = /data:/giu;
+const SANITIZE_DEPTH = 20;
+const SANITIZE_ITEMS = 500;
+const SANITIZE_NODES = 4e3;
+const SANITIZE_STRING = 32e3;
+const SANITIZE_CHARS = 96e3;
+function isDataUrlPayloadChar(code) {
+	return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 43 || code === 47 || code === 61 || code === 37 || code === 95 || code === 46 || code === 126 || code === 58 || code === 64 || code === 33 || code === 36 || code === 38 || code === 42 || code === 59 || code === 45;
+}
+/** Replace embedded data URLs with a length-only placeholder, keeping surrounding text and ordinary https links. */
+function redactDataUrls(value) {
+	if (/^data:/iu.test(value.trimStart())) {
+		if (DATA_URL_HEADER.test(value.trimStart().slice(0, 512))) return OMIT_BINARY(value.length);
+	}
+	let output = "";
+	let last = 0;
+	DATA_URL_MARKER.lastIndex = 0;
+	for (let match = DATA_URL_MARKER.exec(value); match !== null; match = DATA_URL_MARKER.exec(value)) {
+		const found = match.index;
+		if (found > 0 && /[A-Za-z0-9_-]/u.test(value[found - 1])) continue;
+		const header = DATA_URL_HEADER.exec(value.slice(found, found + 512));
+		if (header === null) continue;
+		const payloadStart = found + header[0].length;
+		let end = payloadStart;
+		while (end < value.length && isDataUrlPayloadChar(value.charCodeAt(end))) end += 1;
+		if (end === payloadStart) continue;
+		output += value.slice(last, found) + OMIT_BINARY(end - found);
+		last = end;
+		DATA_URL_MARKER.lastIndex = end;
+	}
+	return last === 0 ? value : output + value.slice(last);
+}
+function sanitizeString(value, state) {
+	let text = redactDataUrls(value);
+	if (text.length > SANITIZE_STRING) text = `${text.slice(0, SANITIZE_STRING)}…[已截断，共 ${value.length} 字符]`;
+	const remaining = Math.max(0, SANITIZE_CHARS - state.chars);
+	if (text.length > remaining) text = remaining > 60 ? `${text.slice(0, remaining - 30)}…[内容过大已截断，共 ${value.length} 字符]` : "[内容过大已截断]";
+	state.chars += text.length;
+	return text;
+}
+function sanitizeValue(value, depth, state, insideResource) {
+	if (value === null || typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+	if (typeof value === "bigint") return value.toString().slice(0, 100);
+	if (typeof value === "string") return sanitizeString(value, state);
+	if (typeof value !== "object" || value === void 0) return void 0;
+	if (depth >= SANITIZE_DEPTH) return "[嵌套过深已省略]";
+	if (state.seen.has(value)) return "[循环引用已省略]";
+	if (state.nodes >= SANITIZE_NODES) return "[内容过大已省略]";
+	state.nodes += 1;
+	state.seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			const out = [];
+			const limit = Math.min(value.length, SANITIZE_ITEMS);
+			for (let index = 0; index < limit; index += 1) {
+				if (state.nodes >= SANITIZE_NODES) {
+					out.push("[内容过大已省略]");
+					break;
+				}
+				const cleaned = sanitizeValue(value[index], depth + 1, state, false);
+				out.push(cleaned === void 0 ? null : cleaned);
+			}
+			if (value.length > limit) out.push(`…[其余 ${value.length - limit} 项已省略]`);
+			return out;
+		}
+		const source = value;
+		const out = {};
+		const keys = Object.keys(source);
+		const type = source.type;
+		const resource = insideResource || type === "resource";
+		const binaryBlock = type === "image" || type === "audio" || type === "inputImage" || type === "inputAudio";
+		for (const key of keys.slice(0, SANITIZE_ITEMS)) {
+			if (state.nodes >= SANITIZE_NODES) {
+				out["…"] = "[内容过大已省略]";
+				break;
+			}
+			let raw;
+			try {
+				raw = source[key];
+			} catch {
+				out[key] = "[无法读取]";
+				continue;
+			}
+			if (raw === void 0 || typeof raw === "function" || typeof raw === "symbol") continue;
+			let cleaned;
+			if (typeof raw === "string" && (binaryBlock && (key === "data" || key === "blob") || resource && key === "blob")) cleaned = OMIT_BINARY(raw.length);
+			else cleaned = sanitizeValue(raw, depth + 1, state, key === "resource" && type === "resource");
+			if (cleaned === void 0) continue;
+			Object.defineProperty(out, key, {
+				value: cleaned,
+				enumerable: true,
+				writable: true,
+				configurable: true
+			});
+		}
+		if (keys.length > SANITIZE_ITEMS) out["…"] = `[其余 ${keys.length - SANITIZE_ITEMS} 项已省略]`;
+		return out;
+	} finally {
+		state.seen.delete(value);
+	}
+}
+/** Copy JSON-like data with binary payloads redacted and size/depth/cycle bounds applied. */
+function sanitizeStructured(value) {
+	return sanitizeValue(value, 0, {
+		seen: /* @__PURE__ */ new WeakSet(),
+		chars: 0,
+		nodes: 0
+	}, false);
+}
+/** Keep the adapter's original status semantics; only dynamic tool calls add an explicit failure flag. */
+function toolStatus(item, finished) {
+	if (!finished) return "in_progress";
+	if (item.status === "failed" || item.status === "declined") return "failed";
+	if (item.type === "dynamicToolCall" && item.success === false) return "failed";
+	return "completed";
+}
+function failureMessage(item, output, fallback) {
+	return clipped(errorText(item.error) ?? (item.status === "declined" ? fallback.replace(/失败$/u, "被拒绝") : void 0) ?? (typeof output === "string" && output.trim() ? output.trim() : void 0) ?? fallback, 500);
+}
+function commandDetail(item, finished, previous) {
+	const additions = {};
+	if (typeof item.command === "string") additions.command = item.command;
+	if (typeof item.cwd === "string") additions.cwd = item.cwd;
+	const input = mergeInput(previous?.input, additions);
+	const output = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : previous?.output;
+	const exitCode = finiteNumber(item.exitCode) ?? previous?.exitCode;
+	const error = toolStatus(item, finished) === "failed" ? failureMessage(item, output, "命令执行失败") : void 0;
+	return {
+		name: "commandExecution",
+		...input === void 0 ? {} : { input },
+		...output === void 0 ? {} : { output },
+		...exitCode === void 0 ? {} : { exitCode },
+		...error === void 0 ? {} : { error }
+	};
+}
+/** Rebuild the old and new sides of one unified diff. Headers are ignored; hunk bodies carry the content. */
+function parseUnifiedDiff(diff) {
+	const lines = diff.split(/\r?\n/u);
+	if (lines.at(-1) === "") lines.pop();
+	const oldLines = [];
+	const newLines = [];
+	let inHunk = false;
+	for (const raw of lines) {
+		if (raw.startsWith("@@")) {
+			inHunk = true;
+			continue;
+		}
+		if (!inHunk) {
+			if (raw === "" || raw.startsWith("+++ ") || raw.startsWith("--- ") || raw.startsWith("diff ") || raw.startsWith("index ") || raw.startsWith("new file") || raw.startsWith("deleted file") || raw.startsWith("similarity ") || raw.startsWith("rename ") || raw.startsWith("old mode") || raw.startsWith("new mode")) continue;
+			if (!raw.startsWith("+") && !raw.startsWith("-") && !raw.startsWith(" ")) continue;
+			inHunk = true;
+		}
+		if (raw.startsWith("diff ") || raw.startsWith("index ") || raw.startsWith("new file mode") || raw.startsWith("deleted file mode")) {
+			inHunk = false;
+			continue;
+		}
+		if (raw.startsWith("\\")) continue;
+		if (raw === "") {
+			oldLines.push("");
+			newLines.push("");
+			continue;
+		}
+		if (raw.startsWith("+")) {
+			newLines.push(raw.slice(1));
+			continue;
+		}
+		if (raw.startsWith("-")) {
+			oldLines.push(raw.slice(1));
+			continue;
+		}
+		if (raw.startsWith(" ")) {
+			const line = raw.slice(1);
+			oldLines.push(line);
+			newLines.push(line);
+			continue;
+		}
+		inHunk = false;
+	}
+	return oldLines.length > 0 || newLines.length > 0 ? {
+		oldLines,
+		newLines
+	} : void 0;
+}
+function changeKind(value) {
+	if (typeof value === "string" && value.length > 0) return value;
+	return nonEmpty(asRecord(value)?.type) ?? "update";
+}
+function fileChangeDetail(item, finished, previous) {
+	const changes = [];
+	if (Array.isArray(item.changes)) for (const entry of item.changes) {
+		const change = asRecord(entry);
+		const path = nonEmpty(change?.path);
+		if (!change || path === void 0) continue;
+		const kindRecord = asRecord(change.kind);
+		const movePath = nonEmpty(change.move_path) ?? nonEmpty(change.movePath) ?? nonEmpty(kindRecord?.move_path) ?? nonEmpty(kindRecord?.movePath);
+		const diff = typeof change.diff === "string" && change.diff.length > 0 ? change.diff : void 0;
+		changes.push({
+			path,
+			kind: changeKind(change.kind),
+			...movePath === void 0 ? {} : { movePath },
+			...diff === void 0 ? {} : { diff }
+		});
+	}
+	const error = toolStatus(item, finished) === "failed" ? failureMessage(item, void 0, "文件修改失败") : void 0;
+	if (changes.length === 0) {
+		if (previous !== void 0) return error === void 0 ? previous : {
+			...previous,
+			error
+		};
+		return {
+			name: "fileChange",
+			...error === void 0 ? {} : { error }
+		};
+	}
+	const diffs = [];
+	for (const change of changes) {
+		if (change.diff === void 0) continue;
+		const parsed = parseUnifiedDiff(change.diff);
+		if (parsed === void 0) continue;
+		if (change.kind === "add") {
+			if (parsed.newLines.length > 0) diffs.push({
+				path: change.path,
+				oldText: null,
+				newText: parsed.newLines.join("\n")
+			});
+			continue;
+		}
+		if (change.kind === "delete") {
+			if (parsed.oldLines.length > 0) diffs.push({
+				path: change.path,
+				oldText: parsed.oldLines.join("\n"),
+				newText: ""
+			});
+			continue;
+		}
+		if (parsed.oldLines.length === 0 && parsed.newLines.length === 0) continue;
+		diffs.push({
+			path: change.path,
+			oldText: parsed.oldLines.join("\n"),
+			newText: parsed.newLines.join("\n")
+		});
+	}
+	const summary = changes.map((change) => ({
+		path: change.path,
+		kind: change.kind,
+		...change.movePath === void 0 ? {} : { movePath: change.movePath }
+	}));
+	const rawChanges = changes.map((change) => ({
+		path: change.path,
+		kind: change.kind,
+		...change.movePath === void 0 ? {} : { movePath: change.movePath },
+		...change.diff === void 0 ? {} : { diff: change.diff }
+	}));
+	const locations = changes.map((change) => ({ path: change.path }));
+	return {
+		name: "fileChange",
+		input: { changes: summary },
+		rawOutput: { changes: rawChanges },
+		...diffs.length > 0 ? { diffs } : {},
+		locations,
+		...error === void 0 ? {} : { error }
+	};
+}
+function mcpResultText(result) {
+	if (typeof result === "string") return result;
+	try {
+		const text = JSON.stringify(result, null, 2);
+		return typeof text === "string" ? text : void 0;
+	} catch {
+		return String(result);
+	}
+}
+function mcpDetail(item, finished, previous) {
+	const name = [nonEmpty(item.server), nonEmpty(item.tool)].filter((part) => part !== void 0).join(".") || "MCP";
+	const additions = {};
+	if (typeof item.server === "string") additions.server = item.server;
+	if (typeof item.tool === "string") additions.tool = item.tool;
+	if (item.arguments !== void 0) additions.arguments = sanitizeStructured(item.arguments);
+	const input = mergeInput(previous?.input, additions);
+	const raw = { ...asRecord(previous?.rawOutput) ?? {} };
+	const hasResult = item.result !== void 0 && item.result !== null;
+	const result = hasResult ? sanitizeStructured(item.result) : void 0;
+	if (hasResult) raw.result = result;
+	const sanitizedError = item.error !== void 0 && item.error !== null ? sanitizeStructured(item.error) : void 0;
+	if (sanitizedError !== void 0) raw.error = sanitizedError;
+	const durationMs = finiteNumber(item.durationMs);
+	if (durationMs !== void 0) raw.durationMs = durationMs;
+	if (typeof item.status === "string") raw.status = item.status;
+	const rawOutput = Object.keys(raw).length > 0 ? raw : void 0;
+	const resultText = hasResult ? mcpResultText(result) : void 0;
+	const errorMessage = errorText(sanitizedError);
+	const output = resultText ?? (errorMessage === void 0 ? previous?.output : errorMessage);
+	const boundedOutput = output === void 0 ? void 0 : clipped(output, 32e3);
+	const error = toolStatus(item, finished) === "failed" ? clipped(errorMessage ?? (typeof boundedOutput === "string" && boundedOutput.trim() ? boundedOutput.trim() : item.status === "declined" ? "MCP 工具调用被拒绝" : "MCP 工具调用失败"), 500) : void 0;
+	return {
+		name,
+		...input === void 0 ? {} : { input },
+		...boundedOutput === void 0 ? {} : { output: boundedOutput },
+		...rawOutput === void 0 ? {} : { rawOutput },
+		...error === void 0 ? {} : { error }
+	};
+}
+function webSearchDetail(item, previous) {
+	const action = asRecord(item.action);
+	const query = nonEmpty(item.query) ?? nonEmpty(action?.query);
+	const additions = {};
+	if (typeof item.query === "string") additions.query = item.query;
+	if (item.action !== void 0) additions.action = item.action;
+	if (action !== void 0) {
+		if (Array.isArray(action.queries)) additions.queries = action.queries;
+		if (typeof action.url === "string") additions.url = action.url;
+		if (typeof action.pattern === "string") additions.pattern = action.pattern;
+	}
+	const input = mergeInput(previous?.input, additions);
+	const description = query ?? nonEmpty(action?.url) ?? nonEmpty(action?.pattern);
+	return {
+		name: "webSearch",
+		...input === void 0 ? {} : { input },
+		...description === void 0 ? {} : { description: clipped(description, 200) }
+	};
+}
+function imageViewDetail(item, previous) {
+	const path = typeof item.path === "string" ? item.path : void 0;
+	const input = mergeInput(previous?.input, path === void 0 ? {} : { path });
+	const locations = path ? [{ path }] : previous?.locations;
+	return {
+		name: "imageView",
+		...input === void 0 ? {} : { input },
+		...locations === void 0 ? {} : { locations }
+	};
+}
+function dynamicDetail(item, finished, previous) {
+	const tool = nonEmpty(item.tool);
+	const additions = {};
+	if (typeof item.tool === "string") additions.tool = item.tool;
+	if (item.arguments !== void 0) additions.arguments = sanitizeStructured(item.arguments);
+	const input = mergeInput(previous?.input, additions);
+	let output = previous?.output;
+	if (Array.isArray(item.contentItems)) {
+		const texts = [];
+		for (const entry of item.contentItems) {
+			const block = asRecord(entry);
+			if (!block) continue;
+			if (block.type === "inputText" && typeof block.text === "string") texts.push(redactDataUrls(block.text));
+			else if (block.type === "inputImage") texts.push("[image]");
+			else if (block.type === "inputAudio") texts.push("[audio]");
+		}
+		output = clipped(texts.join("\n"), 32e3);
+	}
+	const raw = { ...asRecord(previous?.rawOutput) ?? {} };
+	if (item.contentItems !== void 0 && item.contentItems !== null) raw.contentItems = sanitizeStructured(item.contentItems);
+	if (typeof item.success === "boolean") raw.success = item.success;
+	const durationMs = finiteNumber(item.durationMs);
+	if (durationMs !== void 0) raw.durationMs = durationMs;
+	if (typeof item.status === "string") raw.status = item.status;
+	const rawOutput = Object.keys(raw).length > 0 ? raw : void 0;
+	const sanitizedError = item.error !== void 0 && item.error !== null ? sanitizeStructured(item.error) : void 0;
+	const error = toolStatus(item, finished) === "failed" ? clipped(errorText(sanitizedError) ?? (typeof output === "string" && output.trim() ? output.trim() : item.status === "declined" ? "工具调用被拒绝" : "工具调用失败"), 500) : void 0;
+	return {
+		name: tool ?? "dynamicToolCall",
+		...input === void 0 ? {} : { input },
+		...output === void 0 ? {} : { output },
+		...rawOutput === void 0 ? {} : { rawOutput },
+		...error === void 0 ? {} : { error }
+	};
+}
+/**
+* Map one Codex app-server item to a harness tool event description.
+* Non-tool items and collaboration calls return undefined so they never become external tool cards.
+*/
+function describeCodexTool(item, finished, previous) {
+	switch (item.type) {
+		case "commandExecution": return {
+			title: "执行命令",
+			toolKind: "execute",
+			status: toolStatus(item, finished),
+			detail: commandDetail(item, finished, previous)
+		};
+		case "fileChange": return {
+			title: "修改文件",
+			toolKind: "edit",
+			status: toolStatus(item, finished),
+			detail: fileChangeDetail(item, finished, previous)
+		};
+		case "mcpToolCall": return {
+			title: [item.server, item.tool].filter((part) => typeof part === "string").join(".") || "MCP",
+			toolKind: "mcp",
+			status: toolStatus(item, finished),
+			detail: mcpDetail(item, finished, previous)
+		};
+		case "webSearch": return {
+			title: "搜索网页",
+			toolKind: "search",
+			status: toolStatus(item, finished),
+			detail: webSearchDetail(item, previous)
+		};
+		case "imageView": return {
+			title: "查看图片",
+			toolKind: "read",
+			status: toolStatus(item, finished),
+			detail: imageViewDetail(item, previous)
+		};
+		case "dynamicToolCall": return {
+			title: nonEmpty(item.tool) ?? "调用工具",
+			toolKind: "tool",
+			status: toolStatus(item, finished),
+			detail: dynamicDetail(item, finished, previous)
+		};
+		default: return;
+	}
+}
+/**
+* Accumulate in-flight tool facts by call id and clear the entry once the call settles.
+* Non-tool items return undefined and leave the map untouched.
+*/
+function trackCodexTool(pending, item, finished) {
+	const id = typeof item.id === "string" ? item.id : void 0;
+	const callId = id ?? randomUUID();
+	const description = describeCodexTool(item, finished, id === void 0 ? void 0 : pending.get(id));
+	if (description === void 0) return void 0;
+	if (id !== void 0) if (finished) pending.delete(id);
+	else pending.set(id, description.detail);
+	return {
+		callId,
+		description
+	};
+}
 //#endregion
 //#region lib/types/conversation.js
 /**
@@ -1493,7 +2038,9 @@ var CodexSession = class {
 			started: Promise.withResolvers(),
 			turnId: void 0,
 			streamedItems: /* @__PURE__ */ new Set(),
+			commentaryItems: /* @__PURE__ */ new Set(),
 			streamedReasoning: /* @__PURE__ */ new Set(),
+			toolDetails: /* @__PURE__ */ new Map(),
 			early: []
 		};
 		let timer;
@@ -1699,7 +2246,7 @@ var CodexSession = class {
 		const turn = this.active;
 		if (this.threadId === void 0) return;
 		if (params.threadId !== this.threadId) {
-			if (method === "thread/started" || method === "thread/status/changed" || method === "thread/closed" || method === "turn/started" || method === "turn/completed") if (turn && turn.turnId === void 0) turn.early.push({
+			if (method === "thread/started" || method === "thread/status/changed" || method === "thread/closed" || method === "turn/started" || method === "turn/completed" || method === "thread/tokenUsage/updated") if (turn && turn.turnId === void 0) turn.early.push({
 				method,
 				params
 			});
@@ -1761,7 +2308,12 @@ var CodexSession = class {
 		}
 		if (method === "item/started") {
 			const item = params.item;
-			if (typeof item === "object" && item !== null) this.onTool(turn, item, false);
+			if (typeof item === "object" && item !== null) {
+				const record = item;
+				this.onTool(turn, record, false);
+				const id = Reflect.get(record, "id");
+				if (Reflect.get(record, "type") === "agentMessage" && Reflect.get(record, "phase") === "commentary" && typeof id === "string" && id !== "") turn.commentaryItems.add(id);
+			}
 			if (typeof item === "object" && item !== null && Reflect.get(item, "type") === "commandExecution") {
 				const id = Reflect.get(item, "id");
 				if (typeof id === "string" && id !== "") this.commands.set(id, turn.turnId);
@@ -1771,9 +2323,10 @@ var CodexSession = class {
 		if (method === "item/agentMessage/delta") {
 			const text = typeof params.delta === "string" ? params.delta : void 0;
 			if (text !== void 0 && text.length > 0) {
-				turn.streamedItems.add(typeof params.itemId === "string" ? params.itemId : "");
+				const id = typeof params.itemId === "string" ? params.itemId : "";
+				turn.streamedItems.add(id);
 				turn.request.emit({
-					kind: "text",
+					kind: turn.commentaryItems.has(id) ? "reasoning" : "text",
 					text
 				});
 			}
@@ -1839,6 +2392,7 @@ var CodexSession = class {
 		}
 		if (item.type === "agentMessage") {
 			const id = typeof item.id === "string" ? item.id : "";
+			turn.commentaryItems.delete(id);
 			if (turn.streamedItems.delete(id) || turn.streamedItems.delete("") || item.phase === "commentary") return;
 			if (typeof item.text === "string" && item.text.length > 0) turn.request.emit({
 				kind: "text",
@@ -1849,17 +2403,16 @@ var CodexSession = class {
 		this.onTool(turn, item, true);
 	}
 	onTool(turn, item, finished) {
-		if (item.type !== "commandExecution" && item.type !== "fileChange" && item.type !== "mcpToolCall") return;
-		const callId = typeof item.id === "string" ? item.id : randomUUID();
-		const title = item.type === "mcpToolCall" ? [item.server, item.tool].filter((s) => typeof s === "string").join(".") || "MCP" : item.type === "fileChange" ? "修改文件" : "执行命令";
-		const toolKind = item.type === "fileChange" ? "edit" : item.type === "mcpToolCall" ? "mcp" : "execute";
-		const status = !finished ? "in_progress" : item.status === "failed" || item.status === "declined" ? "failed" : "completed";
+		const tracked = trackCodexTool(turn.toolDetails, item, finished);
+		if (tracked === void 0) return;
+		const { callId, description } = tracked;
 		turn.request.emit({
 			kind: "tool",
 			callId,
-			title,
-			toolKind,
-			status
+			title: description.title,
+			toolKind: description.toolKind,
+			status: description.status,
+			detail: description.detail
 		});
 	}
 };

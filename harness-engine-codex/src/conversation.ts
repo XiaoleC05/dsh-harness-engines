@@ -16,12 +16,14 @@ import type {
   HarnessEngineImage,
   HarnessEngineMcpServer,
   HarnessEngineOpenRequest,
+  HarnessEngineToolDetail,
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
 } from 'dsh-harness'
 import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { CodexSubagents } from './subagents.ts'
+import { trackCodexTool } from './tool-details.ts'
 
 /** Failure raised by the Codex app-server process. */
 class CodexEngineError extends HarnessError {
@@ -67,6 +69,9 @@ interface ActiveTurn {
   readonly done: PromiseWithResolvers<HarnessEngineTurnOutcome>
   turnId: string | undefined
   readonly streamedItems: Set<string>
+  readonly commentaryItems: Set<string>
+  /** Structured tool facts accumulated per call id until the call settles. */
+  readonly toolDetails: Map<string, HarnessEngineToolDetail>
   readonly streamedReasoning: Set<string>
   readonly early: Array<{ method: string; params: Record<string, unknown> }>
 }
@@ -440,7 +445,7 @@ class CodexSession {
     // An already cancelled step never reaches the engine, so its input stays undelivered for the next turn.
     if (request.signal.aborted) return { kind: 'cancelled' }
     const done = Promise.withResolvers<HarnessEngineTurnOutcome>()
-    const active: ActiveTurn = { request, done, started: Promise.withResolvers<void>(), turnId: undefined, streamedItems: new Set(), streamedReasoning: new Set(), early: [] }
+    const active: ActiveTurn = { request, done, started: Promise.withResolvers<void>(), turnId: undefined, streamedItems: new Set(), commentaryItems: new Set(), streamedReasoning: new Set(), toolDetails: new Map(), early: [] }
     let timer: ReturnType<typeof setTimeout> | undefined
     const timedOut = Promise.withResolvers<void>()
     const interrupt = (): void => {
@@ -625,7 +630,7 @@ class CodexSession {
     if (params.threadId !== this.threadId) {
       // Only metadata events for children belong here. Never route their text, tools or usage to the parent.
       if (method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
-        || method === 'turn/started' || method === 'turn/completed') {
+        || method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated') {
         if (turn && turn.turnId === undefined) turn.early.push({ method, params })
         else this.subagents.thread(this.threadId, method, params)
       }
@@ -682,7 +687,15 @@ class CodexSession {
     }
     if (method === 'item/started') {
       const item = params.item
-      if (typeof item === 'object' && item !== null) this.onTool(turn, item as Record<string, unknown>, false)
+      if (typeof item === 'object' && item !== null) {
+        const record = item as Record<string, unknown>
+        this.onTool(turn, record, false)
+        // Codex marks intermediate progress narration as commentary. Keep it in collapsed reasoning rows,
+        // never as ordinary answer text; the final_answer phase and unclassified items remain visible text.
+        const id = Reflect.get(record, 'id')
+        if (Reflect.get(record, 'type') === 'agentMessage' && Reflect.get(record, 'phase') === 'commentary'
+          && typeof id === 'string' && id !== '') turn.commentaryItems.add(id)
+      }
       if (typeof item === 'object' && item !== null && Reflect.get(item, 'type') === 'commandExecution') {
         const id: unknown = Reflect.get(item, 'id')
         if (typeof id === 'string' && id !== '') this.commands.set(id, turn.turnId)
@@ -692,8 +705,9 @@ class CodexSession {
     if (method === 'item/agentMessage/delta') {
       const text = typeof params.delta === 'string' ? params.delta : undefined
       if (text !== undefined && text.length > 0) {
-        turn.streamedItems.add(typeof params.itemId === 'string' ? params.itemId : '')
-        turn.request.emit({ kind: 'text', text })
+        const id = typeof params.itemId === 'string' ? params.itemId : ''
+        turn.streamedItems.add(id)
+        turn.request.emit({ kind: turn.commentaryItems.has(id) ? 'reasoning' : 'text', text })
       }
       return
     }
@@ -757,6 +771,7 @@ class CodexSession {
     }
     if (item.type === 'agentMessage') {
       const id = typeof item.id === 'string' ? item.id : ''
+      turn.commentaryItems.delete(id)
       if (turn.streamedItems.delete(id) || turn.streamedItems.delete('') || item.phase === 'commentary') return
       if (typeof item.text === 'string' && item.text.length > 0) {
         turn.request.emit({ kind: 'text', text: item.text })
@@ -767,13 +782,11 @@ class CodexSession {
   }
 
   private onTool(turn: ActiveTurn, item: Record<string, unknown>, finished: boolean): void {
-    if (item.type !== 'commandExecution' && item.type !== 'fileChange' && item.type !== 'mcpToolCall') return
-    const callId = typeof item.id === 'string' ? item.id : randomUUID()
-    const title = item.type === 'mcpToolCall'
-      ? [item.server, item.tool].filter(s => typeof s === 'string').join('.') || 'MCP'
-      : item.type === 'fileChange' ? '修改文件' : '执行命令'
-    const toolKind = item.type === 'fileChange' ? 'edit' : item.type === 'mcpToolCall' ? 'mcp' : 'execute'
-    const status = !finished ? 'in_progress' : item.status === 'failed' || item.status === 'declined' ? 'failed' : 'completed'
-    turn.request.emit({ kind: 'tool', callId, title, toolKind, status })
+    const tracked = trackCodexTool(turn.toolDetails, item, finished)
+    if (tracked === undefined) return
+    const { callId, description } = tracked
+    turn.request.emit({
+      kind: 'tool', callId, title: description.title, toolKind: description.toolKind, status: description.status, detail: description.detail,
+    })
   }
 }

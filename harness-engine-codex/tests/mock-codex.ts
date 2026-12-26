@@ -114,12 +114,15 @@ async function finishTurn(message: Rpc): Promise<void> {
       receiverThreadIds: ['child'], prompt: 'private child instructions' }
     if (text === 'spawn-agents') {
       notify('thread/started', { thread: { id: 'unrelated', parentThreadId: 'other', agentNickname: 'Other' } })
-      notify('thread/started', { thread: { id: 'child', parentThreadId: threadId, agentNickname: 'Ada', preview: 'private' } })
+      notify('thread/started', { thread: { id: 'child', parentThreadId: threadId, agentNickname: 'Ada', agentRole: 'general-purpose', model: 'gpt-5-codex', preview: 'private child instructions', background: true } })
       notify('item/completed', { threadId, turnId: 'old', item: { ...collab, tool: 'spawnAgent', receiverThreadIds: ['stale'] } })
       notify('item/completed', { threadId, turnId: 'turn-1', item: {
         ...collab, tool: 'spawnAgent', agentsStates: { child: { status: 'running', message: 'private output' } },
       } })
       notify('thread/status/changed', { threadId: 'child', status: { type: 'active', activeFlags: ['waitingOnApproval'] } })
+      notify('thread/tokenUsage/updated', { threadId: 'child', turnId: 'child-turn', tokenUsage: {
+        total: { inputTokens: 120, outputTokens: 30 }, last: { inputTokens: 100, outputTokens: 30 },
+      } })
       for (const method of ['item/started', 'item/completed']) {
         notify(method, { threadId, turnId: 'turn-1', item: { type: 'subAgentActivity', id: 'sub', agentThreadId: 'second',
           agentPath: '/root/review', kind: 'started' } })
@@ -214,6 +217,63 @@ async function finishTurn(message: Rpc): Promise<void> {
   if (text === 'mixed') {
     send({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn-1', itemId: 'early', delta: 'partial ' } })
     send({ jsonrpc: '2.0', method: 'item/completed', params: { threadId, turnId: 'turn-1', item: { id: 'early', type: 'agentMessage', text: 'partial ' } } })
+  }
+  if (text === 'commentary') {
+    const notify = (method: string, params: object) => send({ jsonrpc: '2.0', method, params: { threadId, turnId: 'turn-1', ...params } })
+    const progress = { id: 'progress-1', type: 'agentMessage', phase: 'commentary' }
+    notify('item/started', { item: { ...progress, text: '' } })
+    notify('item/agentMessage/delta', { itemId: progress.id, delta: '先检查。' })
+    notify('item/agentMessage/delta', { itemId: progress.id, delta: '再修改。' })
+    notify('item/completed', { item: { ...progress, text: '先检查。再修改。' } })
+    const answer = { id: 'answer-1', type: 'agentMessage', phase: 'final_answer' }
+    notify('item/started', { item: { ...answer, text: '' } })
+    notify('item/agentMessage/delta', { itemId: answer.id, delta: '最终' })
+    notify('item/agentMessage/delta', { itemId: answer.id, delta: '答复。' })
+    notify('item/completed', { item: { ...answer, text: '最终答复。' } })
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId, turnId: 'turn-1', turn: { id: 'turn-1', status: 'completed' } } })
+    return
+  }
+  if (text === 'tool-details') {
+    const notify = (method: string, item: Record<string, unknown>) => send({ jsonrpc: '2.0', method, params: { threadId, turnId: 'turn-1', item } })
+    // Starts carry command and cwd; completions carry only the result, so accumulation is observable.
+    notify('item/started', { type: 'commandExecution', id: 'cmd-1', command: 'npm test -- --run', cwd: 'D:/repo', status: 'inProgress' })
+    notify('item/completed', { type: 'commandExecution', id: 'cmd-1', status: 'completed', aggregatedOutput: 'all good\n', exitCode: 0 })
+    notify('item/started', { type: 'commandExecution', id: 'cmd-2', command: 'exit 7', cwd: 'D:/repo' })
+    notify('item/completed', { type: 'commandExecution', id: 'cmd-2', status: 'failed', aggregatedOutput: 'boom\n', exitCode: 7 })
+    notify('item/started', { type: 'fileChange', id: 'file-1', status: 'inProgress', changes: [] })
+    notify('item/completed', {
+      type: 'fileChange', id: 'file-1', status: 'completed', changes: [
+        { path: 'src/added.ts', kind: { type: 'add' }, diff: '@@ -0,0 +1,2 @@\n+export const a = 1\n+export const b = 2' },
+        { path: 'src/updated.ts', kind: { type: 'update', move_path: 'src/moved.ts' }, diff: '@@ -1,3 +1,3 @@\n const a = 1\n-const b = 2\n+const b = 3\n export { a, b }' },
+        { path: 'src/removed.ts', kind: { type: 'delete' }, diff: '@@ -1 +0,0 @@\n-export const gone = true' },
+      ],
+    })
+    notify('item/started', { type: 'mcpToolCall', id: 'mcp-1', server: 'github', tool: 'search', arguments: { query: 'codex' }, status: 'inProgress' })
+    notify('item/completed', {
+      type: 'mcpToolCall', id: 'mcp-1', server: 'github', tool: 'search', arguments: { query: 'codex' }, status: 'completed',
+      result: { content: [{ type: 'text', text: 'found' }] }, durationMs: 42,
+    })
+    notify('item/started', { type: 'mcpToolCall', id: 'mcp-2', server: 'github', tool: 'create_issue', arguments: { title: 'x' }, status: 'inProgress' })
+    notify('item/completed', {
+      type: 'mcpToolCall', id: 'mcp-2', server: 'github', tool: 'create_issue', arguments: { title: 'x' }, status: 'failed',
+      error: { message: 'permission denied' }, durationMs: 9,
+    })
+    notify('item/started', { type: 'dynamicToolCall', id: 'dyn-1', tool: 'lookup', arguments: { id: 1 }, status: 'inProgress' })
+    notify('item/completed', {
+      type: 'dynamicToolCall', id: 'dyn-1', tool: 'lookup', arguments: { id: 1 }, status: 'completed', success: true,
+      contentItems: [{ type: 'inputText', text: 'dynamic result' }], durationMs: 5,
+    })
+    notify('item/started', { type: 'webSearch', id: 'web-1', query: 'dsh harness', action: { type: 'search', query: 'dsh harness' } })
+    notify('item/completed', { type: 'webSearch', id: 'web-1', query: 'dsh harness', action: { type: 'search', query: 'dsh harness' } })
+    notify('item/started', { type: 'imageView', id: 'img-1', path: 'C:/tmp/shot.png' })
+    notify('item/completed', { type: 'imageView', id: 'img-1', path: 'C:/tmp/shot.png' })
+    // Collaboration calls belong to the subagent panel, never to an external tool card.
+    for (const method of ['item/started', 'item/completed']) {
+      notify(method, {
+        type: 'collabAgentToolCall', id: 'collab-private', tool: 'spawnAgent', status: method === 'item/started' ? 'inProgress' : 'completed',
+        senderThreadId: 'other-thread', receiverThreadIds: [], agentsStates: {}, prompt: 'private child instructions',
+      })
+    }
   }
   send({
     jsonrpc: '2.0',

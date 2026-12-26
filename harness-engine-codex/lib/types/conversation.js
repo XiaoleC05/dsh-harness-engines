@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { JsonRpcLineTransport, JsonRpcResponseError } from '@deepseek-ai/dsh-sdk-protocol';
 import { CodexSubagents } from "./subagents.js";
+import { trackCodexTool } from "./tool-details.js";
 /** Failure raised by the Codex app-server process. */
 class CodexEngineError extends HarnessError {
     /**
@@ -381,7 +382,7 @@ class CodexSession {
         if (request.signal.aborted)
             return { kind: 'cancelled' };
         const done = Promise.withResolvers();
-        const active = { request, done, started: Promise.withResolvers(), turnId: undefined, streamedItems: new Set(), streamedReasoning: new Set(), early: [] };
+        const active = { request, done, started: Promise.withResolvers(), turnId: undefined, streamedItems: new Set(), commentaryItems: new Set(), streamedReasoning: new Set(), toolDetails: new Map(), early: [] };
         let timer;
         const timedOut = Promise.withResolvers();
         const interrupt = () => {
@@ -584,7 +585,7 @@ class CodexSession {
         if (params.threadId !== this.threadId) {
             // Only metadata events for children belong here. Never route their text, tools or usage to the parent.
             if (method === 'thread/started' || method === 'thread/status/changed' || method === 'thread/closed'
-                || method === 'turn/started' || method === 'turn/completed') {
+                || method === 'turn/started' || method === 'turn/completed' || method === 'thread/tokenUsage/updated') {
                 if (turn && turn.turnId === undefined)
                     turn.early.push({ method, params });
                 else
@@ -651,8 +652,16 @@ class CodexSession {
         }
         if (method === 'item/started') {
             const item = params.item;
-            if (typeof item === 'object' && item !== null)
-                this.onTool(turn, item, false);
+            if (typeof item === 'object' && item !== null) {
+                const record = item;
+                this.onTool(turn, record, false);
+                // Codex marks intermediate progress narration as commentary. Keep it in collapsed reasoning rows,
+                // never as ordinary answer text; the final_answer phase and unclassified items remain visible text.
+                const id = Reflect.get(record, 'id');
+                if (Reflect.get(record, 'type') === 'agentMessage' && Reflect.get(record, 'phase') === 'commentary'
+                    && typeof id === 'string' && id !== '')
+                    turn.commentaryItems.add(id);
+            }
             if (typeof item === 'object' && item !== null && Reflect.get(item, 'type') === 'commandExecution') {
                 const id = Reflect.get(item, 'id');
                 if (typeof id === 'string' && id !== '')
@@ -663,8 +672,9 @@ class CodexSession {
         if (method === 'item/agentMessage/delta') {
             const text = typeof params.delta === 'string' ? params.delta : undefined;
             if (text !== undefined && text.length > 0) {
-                turn.streamedItems.add(typeof params.itemId === 'string' ? params.itemId : '');
-                turn.request.emit({ kind: 'text', text });
+                const id = typeof params.itemId === 'string' ? params.itemId : '';
+                turn.streamedItems.add(id);
+                turn.request.emit({ kind: turn.commentaryItems.has(id) ? 'reasoning' : 'text', text });
             }
             return;
         }
@@ -733,6 +743,7 @@ class CodexSession {
         }
         if (item.type === 'agentMessage') {
             const id = typeof item.id === 'string' ? item.id : '';
+            turn.commentaryItems.delete(id);
             if (turn.streamedItems.delete(id) || turn.streamedItems.delete('') || item.phase === 'commentary')
                 return;
             if (typeof item.text === 'string' && item.text.length > 0) {
@@ -743,15 +754,13 @@ class CodexSession {
         this.onTool(turn, item, true);
     }
     onTool(turn, item, finished) {
-        if (item.type !== 'commandExecution' && item.type !== 'fileChange' && item.type !== 'mcpToolCall')
+        const tracked = trackCodexTool(turn.toolDetails, item, finished);
+        if (tracked === undefined)
             return;
-        const callId = typeof item.id === 'string' ? item.id : randomUUID();
-        const title = item.type === 'mcpToolCall'
-            ? [item.server, item.tool].filter(s => typeof s === 'string').join('.') || 'MCP'
-            : item.type === 'fileChange' ? '修改文件' : '执行命令';
-        const toolKind = item.type === 'fileChange' ? 'edit' : item.type === 'mcpToolCall' ? 'mcp' : 'execute';
-        const status = !finished ? 'in_progress' : item.status === 'failed' || item.status === 'declined' ? 'failed' : 'completed';
-        turn.request.emit({ kind: 'tool', callId, title, toolKind, status });
+        const { callId, description } = tracked;
+        turn.request.emit({
+            kind: 'tool', callId, title: description.title, toolKind: description.toolKind, status: description.status, detail: description.detail,
+        });
     }
 }
 //# sourceMappingURL=conversation.js.map

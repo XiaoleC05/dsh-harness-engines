@@ -49,7 +49,7 @@ kind: "package-reference"
 
 指定 `configFile` 后，插件会按模型 ID 合并当前 profile、顶层模型、其他 profile、路由配置和 `model_catalog_json` 里的可见模型。未指定目录时，会查找配置文件旁的 `models_cache.json`。除非路由显式设置 `CODEX_HOME`，CLI 会使用配置文件所在目录。配置文件不可读时仍保留路由模型。修改文件会刷新菜单，无需启动 CLI。
 
-每个模型独立读取上下文上限和支持的推理档位。`model_reasoning_effort` 受支持时优先于目录和路由默认值。菜单显示同一 ID 对应的最大有效窗口。输入框右下角的上下文用量指示器优先采用运行中上报的 `modelContextWindow`，用量按最后一次请求的输入侧计算（含缓存命中与写入，不含该次输出）。推理摘要以原生推理块流式显示；只有未收到摘要流时才用完成条目的摘要或原始内容补齐。
+每个模型独立读取上下文上限和支持的推理档位。`model_reasoning_effort` 受支持时优先于目录和路由默认值。菜单显示同一 ID 对应的最大有效窗口。输入框右下角的上下文用量指示器优先采用运行中上报的 `modelContextWindow`，用量按最后一次请求的输入侧计算（含缓存命中与写入，不含该次输出）。推理摘要以原生推理块流式显示；只有未收到摘要流时才用完成条目的摘要或原始内容补齐。Codex 标记为 `commentary` 的流式中途进度/思考过程也以原生推理块显示（DSH 中为可折叠的「思考」行），不混入正文答复；`final_answer`、`partial_answer` 及未标注阶段的条目仍作为正文显示，已流式内容不会在完成时重复追加。
 
 线程以 `approvalPolicy: on-request` 和 `sandbox: workspace-write` 启动，因此权限请求会到达 Harness。会话选择了推理强度时，`effort` 写在 `turn/start` 上。第一个会话之前先用 Codex CLI 登录。
 
