@@ -84,11 +84,13 @@ dsh.cmd --profile headless-runtime --patch <claude-overlay.yml> --json --permiss
 
 原始日志 SHA-256：`codex-live.jsonl` = `97658eea12bb79133ecf4bdb619f2da7137359e34119e494237a62f1275b603a`（720 bytes）；`claude-live.jsonl` = `0154ef6f35b6d8f0a51b32736df7961c34b5e5cd712331f7ad6ef5ff09b5abad`（699 bytes）。两次探针的诊断 stderr 均同时出现 ZCode ACP 非致命 auth 警告；所选引擎由各自 session 的 binding 与截然不同的真实 usage 形态核对，仍只证明这两次最小在线响应，不把未运行的高级过程投影记作通过。
 
+**Pi 尝试（未得到在线回复）。** 同一安装候选按 bundle 静态路由 `pi-deepseek/deepseek-v4-pro` 启动真实 Pi；exit 1、耗时 3089 ms，session `session-36168ba9-5e7a-4fd9-bc15-d68f00568774`。原生事件 `turn_start → step_start → step_end → turn_end(error) → final(text:"")`，错误 `HARNESS_ENGINE_AUTH_REQUIRED: Sign in to the selected provider in Pi and retry.`。这说明安装的 Pi 路径能被候选加载并将认证缺失映射为原生错误，但没有模型回复，不记在线通过。没有读取或代填 Pi 凭据。`pi-live.jsonl` SHA-256 = `3abeaf34f6abbb404ea9572efecc1fd428b5d213196aac596b49dccf3c89da46`（766 bytes）。
+
 ## 环境调整与未闭合项
 
 1. **全新临时 profile 没有用户已保存的模型偏好。** ZCode 当时实时广播的模型值为 `account:bigmodel-individual-coding-plan\GLM-5.3`、`account:bigmodel-individual-coding-plan\GLM-5.3-Flash`、`zcode-bigmodel\glm-5.4`；bundle 静态默认 `zcode-bigmodel\glm-5.3-flash` 不在其中，原样启动由适配器拒绝。探针通过 `--patch` 显式提供实时广播的模型建立路由默认与会话默认，未修改 bundle 默认。coding-plan 路由的一次尝试由外部返回 `provider_not_configured` 认证失败；内置 `glm-5.4` 成功。该现象是本次环境/配置约束，不据此断言真实桌面 profile 的已保存偏好失效。
 2. **MCP bridge 启用已补验通过，但外部 backend 间歇启动失败仍待观察。** 初测两次启用失败已在第 3 节更正：恢复模块后的默认全量暴露与真实主机 `read` 调用均成功。早先失败只在模型选择阶段、尚未执行工具；根因未定，不外推为桌面回归，也不把已完成调用解读为启动稳定性证明。
-3. **Pi 与其他高级在线流程未补验。** 本轮未新增 Pi 在线调用；Codex/Claude 只验证真实单步 `PONG`，未在线验证真实 Codex commentary/final 分段或嵌套子线程、Claude forwarded subagent 或同 task_id 恢复、真实取消与尾段、任何引擎的 GUI 子会话导航。
+3. **Pi 在线与其他高级流程未通过。** Pi 已真实尝试，但所选 bundle provider 在当前环境返回 `HARNESS_ENGINE_AUTH_REQUIRED`，未得到回复；Codex/Claude 只验证真实单步 `PONG`，未在线验证真实 Codex commentary/final 分段或嵌套子线程、Claude forwarded subagent 或同 task_id 恢复、真实取消与尾段、任何引擎的 GUI 子会话导航。
 4. **未重启运行中的桌面进程。** 该进程是本会话自身宿主，且同一桌面有并行用户活动；README 也说明更新安装产物后须重启桌面才能加载。Windows 拒绝前台激活，未继续向用户会话输入。因此桌面 GUI 五类可视行为仍未验证，未把 headless 证据外推为可视化验收。
 
 ## 后续真实桌面验收清单
