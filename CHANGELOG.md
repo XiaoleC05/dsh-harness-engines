@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.4.0-alpha.2 — 2026-12-26
+
+- `harness-engine-pi` 健壮性与原生工具详情对齐：工具事件携带 `toolKind`；失败工具不再展示未应用的 diff；`prompt` 返回 `disposition: "handled"` 时正确结束而不等待不会到来的 `agent_settled`。`parentToolCallId` 嵌套工具调用仍是普通工具卡而非子代理。Pi 协议无子会话事件流，不伪造子代理跳转。回归：Pi 包 22 passed / 1 skipped（opt-in live）；本版为小型补丁版本，不包含仍在开发的 v2 过程/子代理架构。
+
 ## 0.4.0-alpha.1 — 2026-12-26
 
 - 修复 Grok Build 菜单中 Grok 4.7 的上下文只显示 256K 的问题。本机 Grok Build 2.0.21 的真实 ACP `models.availableModels` 元数据区分启动档位与最大支持档位：Composer 2.5 的 `totalContextTokens` 为 200000，`default`（Grok Build Auto）为 256000 且未公布其他档位；Grok 4.7 的 `totalContextTokens` 为 256000、`contextWindows` 为 `[256000, 500000]`。现在 `harness-bundle` 的静态模型目录为 Grok 4.7 声明 `contextWindow: 500000`，并同步 bundle 窗口回归与 ACP 可选真实 Grok 冒烟的目录输入；Auto 256000 与 Composer 2.5 200000 保持不变。ACP 2.0.21 只暴露 `model`、`reasoning_effort`、`fast`，不提供 `/context-window` 设置，目录值表示最大支持窗口；运行时若 CLI 上报 `usage_update.size`，ACP 适配器仍以该实际活动窗口计量，不被静态上限覆盖。未改 Grok 用户配置、认证或凭据。bundle 套件 12 passed；ACP 普通套件 68 passed / 4 skipped（72），全套 382 passed / 7 skipped（389）；`git diff --check` 通过。中英文 ACP README 同步说明。

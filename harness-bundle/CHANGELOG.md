@@ -1,8 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.4.0-alpha.1`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.4.0-alpha.2`；版本标题需与 `package.json` 和 tag 精确一致。
 
 ## Unreleased
+
+## 0.4.0-alpha.2 — 2026-12-26
+
+- `harness-engine-pi` 健壮性与原生工具详情对齐：工具事件携带 `toolKind`；失败工具不再展示未应用的 diff；`prompt` 返回 `disposition: "handled"` 时正确结束而不等待不会到来的 `agent_settled`。`parentToolCallId` 嵌套工具调用仍是普通工具卡而非子代理。Pi 协议无子会话事件流，不伪造子代理跳转。回归：Pi 包 22 passed / 1 skipped（opt-in live）；本版为小型补丁版本，不包含仍在开发的 v2 过程/子代理架构。
 
 ## 0.4.0-alpha.1 — 2026-12-26
 
