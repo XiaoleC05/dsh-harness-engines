@@ -4,19 +4,19 @@
 
 ## 结论
 
-已用桌面 profile 中实际安装的候选二进制，在独立 headless 进程中通过真实外部引擎 ZCode（ACP）完成两次在线回合：一次得到 `PONG`；一次产生中间工具调用与旁白，随后以独立原生步骤交付最终答复 `BETA`。这补上了此前只有离线 rig/模拟进程证据的空白。**它不是安装后桌面 GUI 的可视验收**：Electron 渲染、原生折叠外观、右键、取消按钮、右侧面板跳转与只读 child composer 仍未在候选上人工或截图验证。Codex、Claude、Pi 的在线服务也未在本次补验。
+已用桌面 profile 中实际安装的候选二进制，在独立 headless 进程中通过真实外部引擎 ZCode（ACP）完成多组在线回合，其中四类主要结果：最小回复 `PONG`；ZCode 原生终端调用加旁白后以独立原生步骤交付 `BETA`；主机 MCP bridge 启用并以默认全量工具暴露时得到 `PONG`；以及真实 `read` 工具经主机 MCP bridge 读取探针文件、在独立第 2 步返回 `MCP_READ_OK_7f3a`。这补上了此前只有离线 rig/模拟进程证据的空白。**它不是安装后桌面 GUI 的可视验收**：Electron 渲染、原生折叠外观、右键、取消按钮、右侧面板跳转与只读 child composer 仍未在候选上人工或截图验证。Codex、Claude、Pi 的在线服务也未在本次补验。
 
 ## 隔离方式与证据边界
 
 - 证据取自 `D:\10_Archive\DevData\dsh-home\profiles\desktop\node_modules`（由 `D:\12_DevData\dsh-home\profiles\desktop` 解析到的实际物理位置）安装的 `dsh-harness`、`dsh-harness-bundle` 与四个引擎目录。安装版本在发布时由 `scripts/desktop.mjs --check` 核验入口哈希；本次没有改动这些真实安装文件或桌面 profile 清单。
 - 在系统临时目录创建全新 `DSH_HOME` 与 headless profile，`dsh.profile.bundles` 仅含 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-headless`、`dsh-harness-bundle`；六包先复制到临时 profile，避免宿主进程写入真实 profile。
 - 为让从磁盘加载的候选包与打包宿主共享同一 `Session`、`LlmError` 等类身份，临时目录中的 12 个 `@deepseek-ai` peer 包以薄 ESM 代理重新导出 `resources/app.asar/dsh/node_modules/@deepseek-ai/...` 的同一模块实例；普通外部依赖使用只读 junction。该代理只存在于临时探针目录，不属于产品代码或发布资产。未适配前观察到 `Receiver must be an instance of class Session`；代理后真实 harness 成功初始化，说明该错误是隔离宿主装配差异而非候选包安装损坏。
-- 曾仅在临时元数据引擎副本中加一行“打印实时提供的模型值”的诊断，以选择合法模型；之后已撤销，撤销后的临时 ACP 入口 SHA-256 与真实安装副本逐字节一致。以下结果均使用撤销插桩后的副本。
+- 曾仅在临时元数据引擎副本中加诊断：先打印实时提供的模型值以选择合法模型；后段另打印默认 MCP 工具目录的名称/长度元数据。两处均已撤销；临时 `dsh-harness/lib/index.js` 诊断前后 SHA-256 均为 `8c3f63188f8cb1ab1d1145d1b4471a10ea93ce71b36adee95cddff8b376914e2`，ACP 入口也与真实安装副本逐字节一致。下文第 1、2、4 节为撤销诊断后的结果；第 3 节单独标明工具目录诊断及随后恢复后的复测。
 - 在线者为本机已配置且实时广播的内置路由 `zcode-bigmodel\glm-5.4`。没有读取、输出或提交任何凭据；日志仅保留运行结果所需事件，不收录模型内部推理正文。
 
 ## 在线证据
 
-原始临时 NDJSON 的 SHA-256：单步 `live54.jsonl` = `fdad0e05e35abb2c1352a616d58dbce22cc144292c801f89958e1a53c51559c5`（760 bytes）；工具分步 `multistep3.jsonl` = `e039c08d5efa5cfdc756d0aa865c002456a1be47bc04a17b00a6ae2f794e594f`（3147 bytes）。原始日志保留在本次临时探针目录，不提交模型内部推理正文；下列载荷为可审查的相关事件摘录。
+原始临时 NDJSON 的 SHA-256：单步 `live54.jsonl` = `fdad0e05e35abb2c1352a616d58dbce22cc144292c801f89958e1a53c51559c5`（760 bytes）；ZCode 原生终端分步 `multistep3.jsonl` = `e039c08d5efa5cfdc756d0aa865c002456a1be47bc04a17b00a6ae2f794e594f`（3147 bytes）；主机 MCP `read` 默认全量暴露 `mcp-default-read.jsonl` = `39a09ec2068d7693d35ea02d7730c39f6e188be0dfa5f5c2e198580b39219219`（1900 bytes）；allowlist `read` 验证 `mcp-read-call.jsonl` = `e4c7d80844f5dae0ac563f7e8a4a8165039b2945aa4fa6c9fc368f4b6a7ea77a`（1794 bytes）；默认暴露恢复后复测 `mcp-default-retest.jsonl` = `c675d86aef0ea2a095320e6d19ca93914f5c9ffa115bfe493bde36496190365d`（718 bytes）。原始日志保留在本次临时探针目录，不提交模型内部推理正文；下列载荷为可审查的相关事件摘录。
 
 ### 1. 最小单步真实回复
 
@@ -53,12 +53,23 @@ dsh.cmd --profile headless-runtime --patch <zcode-overlay-54.yml> --json --permi
 
 - 这是实际发布候选核心桥接输出的事件顺序：中间工具卡、推理、旁白都属于 step 1，最终答复在独立 step 2，`final.text` 只含最终答复。它不是 mock 回放，外部请求/工具执行由 ZCode 真实返回。
 - 在 headless NDJSON 中 `tool_call`/`tool_result` 先于 `thinking` 与该段旁白出现；旁白同属 step 1，并未并入最终步骤。该事实不宣称逐 token 实时，也不宣称工具卡出现前旁白已上屏；GUI 呈现顺序未作人工观察。
-- 该工具回合使用候选默认 `mcp.enabled:false`；ZCode 自身暴露的终端调用仍由桥接投影为原生工具卡并驱动第二步。未验证主机 MCP 注入模式，见下节。
+- 该工具回合使用候选默认 `mcp.enabled:false`；ZCode 自身暴露的终端调用仍由桥接投影为原生工具卡并驱动第二步。主机 MCP 注入模式另见第 3 节。
+
+### 3. 主机 MCP bridge 启用与真实工具调用
+
+探针在临时 overlay 设置 `harness.mcp.enabled:true`，未改发布默认或代码。最终成功证据：
+
+1. **默认全量工具暴露，恢复未插桩模块后复测。** `zcode-overlay-multistep.yml` 只启用 MCP、不设白名单；恢复后的临时模块运行 `dsh.cmd --profile headless-runtime --patch <overlay> --json --permission-mode read-only "Reply with exactly PONG. Do not use tools."`，退出 0、耗时 6216 ms，`turn_end(completed)`，`final.text="PONG"`，session `session-3f7f6929-6709-4381-bdd9-40a043aa5373`。
+2. **真实主机 `read` 经 MCP 调用，默认全量暴露。** 探针工作区放置仅含 `MCP_READ_OK_7f3a` 的 `mcp-read-probe.txt`，要求模型用 harness MCP `read`（不要用 Bash）读文件并只回内容。退出 0、耗时 10822 ms，session `session-d52f7abd-f2c5-4938-9f11-6de80fc73801`：step 1 `tool_call` 为 `tool:"read"`，输入为该探针文件实际路径，`tool_result completed` 返回原生包装的 `<content>1: MCP_READ_OK_7f3a</content>`；`step_end(1)` 后 `step_start(2)`，仅有最终文本 `MCP_READ_OK_7f3a`，usage 输入 27565 / 输出 172；`turn_end(completed)`，`final.text` 同值。该事件同时含原生 `thinking`（未收录正文）。这证明主机工具不只是挂在列表上，而是实际往返、落入原生工具卡并驱动独立最终步。
+3. **白名单 `["read"]` 对照。** 只暴露 `read` 时同一调用成功，退出 0、耗时 10048 ms，session `session-2433bcb0-7aa4-44f9-aa8a-6665a6c75ab5`，工具结果与最终 `MCP_READ_OK_7f3a` 相同；usage 输入 13138 / 输出 153。空列表 `tools:[]` 也能完成 `PONG`，退出 0、耗时 8113 ms（`mcp-empty.jsonl`，session `session-b9114c67-921e-4374-91b7-d9032911cab0`），证明 bridge 端点本身不阻止启动。
+4. **临时工具目录诊断。** 诊断副本记录到默认可见 23 项：`job_output`、`job_list`、`job_kill`、`todo_write`、`get_goal`、`create_goal`、`update_goal`、`skill`、`glob`、`grep`、`read`、`write`、`edit`、`apply_patch`、`pwsh`、`read_image`、`list_agents`、`wait_agent`、`send_message`、`subagent`、`subagent_fork`、`workflow`、`web_fetch`。诊断运行本身也成功返回 `PONG`（session `session-aa0be94b-0cc4-4b53-8a89-a863e6e5f982`）；恢复模块后第 1 项再次成功。该名单是临时 headless profile 的可见集合，不代表完整桌面插件集合。
+
+**更正初版补验判断。** 最初两次 `mcp.enabled:true` 探测（`multistep.jsonl`/`multistep2.jsonl`）均在约 22 秒选择模型阶段退出 1：外部报 `Internal error`，诊断见 backend reader exited。随后间隔若干次成功外部调用再测，空列表、`read` 白名单、默认全量列表与两次真实 `read` 调用均成功。这组对照不支持“MCP 注入必然导致启动失败”的初判；更像外部 ZCode backend 的间歇启动失败，根因未定，间歇性本身仍是运行风险。不能把早先两次记为稳定产品缺陷，也不能宣称启动永不失败。
 
 ## 环境调整与未闭合项
 
 1. **全新临时 profile 没有用户已保存的模型偏好。** ZCode 当时实时广播的模型值为 `account:bigmodel-individual-coding-plan\GLM-5.3`、`account:bigmodel-individual-coding-plan\GLM-5.3-Flash`、`zcode-bigmodel\glm-5.4`；bundle 静态默认 `zcode-bigmodel\glm-5.3-flash` 不在其中，原样启动由适配器拒绝。探针通过 `--patch` 显式提供实时广播的模型建立路由默认与会话默认，未修改 bundle 默认。coding-plan 路由的一次尝试由外部返回 `provider_not_configured` 认证失败；内置 `glm-5.4` 成功。该现象是本次环境/配置约束，不据此断言真实桌面 profile 的已保存偏好失效。
-2. **启用主机 MCP bridge 的探针未成功启动。** 把临时 overlay 的 `harness.mcp.enabled` 设为 true 后，两次都在选择模型阶段约 22 秒失败：`ZCode failed during model selection (zcode-bigmodel\glm-5.4): Internal error`，ZCode 诊断显示 backend reader exited。相同模型在 `mcp.enabled:false` 下成功。尚未区分这是精简 headless 装配/临时代理限制还是主机 MCP 注入的兼容缺陷，不能记为通过，也不能据此断言桌面回归；保留为后续核验重点。
+2. **MCP bridge 启用已补验通过，但外部 backend 间歇启动失败仍待观察。** 初测两次启用失败已在第 3 节更正：恢复模块后的默认全量暴露与真实主机 `read` 调用均成功。早先失败只在模型选择阶段、尚未执行工具；根因未定，不外推为桌面回归，也不把已完成调用解读为启动稳定性证明。
 3. **未重启运行中的桌面进程。** 该进程是本会话自身宿主，且同一桌面有并行用户活动；README 也说明更新安装产物后须重启桌面才能加载。Windows 拒绝前台激活，未继续向用户会话输入。因此桌面 GUI 五类可视行为仍未验证，未把 headless 证据外推为可视化验收。
 
 ## 后续真实桌面验收清单
@@ -66,4 +77,4 @@ dsh.cmd --profile headless-runtime --patch <zcode-overlay-54.yml> --json --permi
 - 在允许重启/独立桌面窗口的时机，用同一安装版本启动新桌面会话，选择已认证外部引擎。
 - 发送一个带明确旁白、至少一次工具调用和最终答复的小任务，观察真实中间步骤、原生工具卡折叠、最终正文纯净，并展开检查原始过程。
 - 验证取消时已落盘前缀/尾段均保留且仅有 interrupted 语义；验证右侧进程、环境行、已知真实子会话导航与只读子会话 composer。
-- 如仍要验证主机 MCP 注入，先保留本轮 `mcp.enabled:false` 成功基线与 `true` 启动失败诊断，再在完整桌面宿主比较。
+- 如需评估 ZCode backend 间歇启动失败，记录完整桌面宿主与精简 headless 的成功/失败次数和上游诊断，不将已成功的默认 MCP 注入重新列为未验证功能。
