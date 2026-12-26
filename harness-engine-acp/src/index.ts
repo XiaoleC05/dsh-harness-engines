@@ -5,7 +5,7 @@
  * @module dsh-harness-engine-acp
  */
 
-import { existsSync, watch, type FSWatcher } from 'node:fs'
+import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
@@ -14,7 +14,7 @@ import type { HarnessEngineOpenRequest, HarnessEngineRoute, HarnessPermissionMod
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { openAcpConversation, type AcpConversationSpec } from './conversation.ts'
-import { acpModelsFromSession, agySwitchSettingsFile, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile, type AcpCatalogModel, type AgyCatalogModel } from './model-catalog.ts'
+import { acpCatalogSelectionFromProviderConfig, acpModelsForSelection, acpModelsFromSession, acpModelsWithObservedReasoning, acpObservedReasoning, agySwitchSettingsFile, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile, type AcpCatalogModel, type AcpCatalogSelection, type AcpObservedReasoning, type AgyCatalogModel } from './model-catalog.ts'
 
 export const name = 'harness-engine-acp'
 export const inject = ['harness', 'subprocess']
@@ -112,6 +112,10 @@ export interface Config {
   modelCatalogFile?: string
   /** Read the live model directory from the ACP session/new `models.availableModels` response. Configured route models stay the fallback before the first probe and when it fails. */
   modelsFromAcp?: boolean
+  /** Read the live model directory from the startup ACP `configOptions` model selector snapshot. For agents such as ZCode that advertise models only as config options; configured route models stay the fallback. */
+  modelsFromAcpConfigOptions?: boolean
+  /** Restrict the live catalog to the ordered provider/model membership in a ZCode `provider_config.json` document (for example cc-switch's live file). Enabled provider rules list their models in `config.modelOrder` then `config.personalModelIds`; unlisted rows are never advertised. */
+  modelCatalogSelectionFile?: string
   /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */
   modelCatalogWatchFile?: string
   /** Model ids excluded from the derived and static catalog. Defaults to `[gemini-4-argon]`; pass `[]` to restore it. Keep at least one model per route. */
@@ -172,7 +176,9 @@ export const Config: z<Config> = z.object({
   command: z.string().min(1).required().description('Executable started for each session\'s conversation.'),
   modelCatalogFile: z.string().min(1).description('Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback.'),
   modelsFromAcp: z.boolean().default(false).description('Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback.'),
-  modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP models.availableModels probe; ~ expands to the home directory.'),
+  modelsFromAcpConfigOptions: z.boolean().default(false).description('Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback.'),
+  modelCatalogSelectionFile: z.string().min(1).description('ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised.'),
+  modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory.'),
   unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description('Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route.'),
   args: z.array(z.string()).default([]).description('Arguments of the executable.'),
   modelArgs: z.union([z.object({
@@ -276,7 +282,7 @@ function selectionOf(
 }
 
 /** Fields the schema always fills, so `apply` reads them as present. */
-type Defaulted = 'args' | 'modelsFromAcp' | 'resume' | 'permission' | 'idleTimeoutMs' | 'startTimeoutMs' | 'cancelGraceMs' | 'disposeEofGraceMs' | 'disposeGraceMs'
+type Defaulted = 'args' | 'modelsFromAcp' | 'modelsFromAcpConfigOptions' | 'resume' | 'permission' | 'idleTimeoutMs' | 'startTimeoutMs' | 'cancelGraceMs' | 'disposeEofGraceMs' | 'disposeGraceMs'
 
 /**
  * Register the configured ACP engine on `ctx.harness` for this plugin's lifetime.
@@ -331,6 +337,10 @@ export function apply(ctx: Context, config: Config): void {
       modelArgs: { insertAt: resolved.modelArgs.insertAt, model: resolved.modelArgs.model, effort: resolved.modelArgs.effort ?? [] },
     },
     ...resolved.configOptions === undefined ? {} : { configOptions: resolved.configOptions },
+    ...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
+    ...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true
+      ? { isCatalogModel: (value: string) => liveModels !== undefined && visible(liveModels).some(model => model.id === value) }
+      : {},
     ...resolved.authenticate === undefined ? {} : { authenticate: resolved.authenticate },
     resume: resolved.resume,
     startTimeoutMs: resolved.startTimeoutMs,
@@ -358,15 +368,63 @@ export function apply(ctx: Context, config: Config): void {
     open: request => openAcpConversation(spec, request),
   })
   if (catalogFile !== undefined || autoCatalog) watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes)
-  if (resolved.modelsFromAcp === true) {
+  if (resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true) {
     const entry = Object.entries(resolved.routes)[0]
     if (entry !== undefined) {
       const [providerName, primary] = entry
-      const watchFile = resolved.modelCatalogWatchFile === undefined ? undefined : expandCatalogPath(resolved.modelCatalogWatchFile)
+      const selectionFile = resolved.modelCatalogSelectionFile === undefined ? undefined : expandCatalogPath(resolved.modelCatalogSelectionFile)
+      const watchFile = resolved.modelCatalogWatchFile !== undefined
+        ? expandCatalogPath(resolved.modelCatalogWatchFile)
+        : selectionFile
+      let reportedSelectionIssue = false
+      // Last provider_config.json text read or polled. The fs watcher reacts quickly; the periodic signature check also
+      // heals missed/replaced-file events and a probe that happened to run while cc-switch was mid-write.
+      let polledSource: string | undefined
+      const readSource = (): string | undefined => {
+        if (selectionFile === undefined) return undefined
+        try { return readFileSync(selectionFile, 'utf8') } catch { return undefined }
+      }
+      const readSelection = (): AcpCatalogSelection | undefined => {
+        if (selectionFile === undefined) return undefined
+        let selection: AcpCatalogSelection | undefined
+        try {
+          const source = readFileSync(selectionFile, 'utf8')
+          polledSource = source
+          selection = acpCatalogSelectionFromProviderConfig(JSON.parse(source))
+        } catch (error: unknown) {
+          polledSource = readSource()
+          if (!reportedSelectionIssue) {
+            reportedSelectionIssue = true
+            // Never log the parser message: a SyntaxError from JSON.parse can quote a fragment of the file, which may
+            // contain an API key while cc-switch is rewriting provider_config.json.
+            const errorCode = typeof (error as { code?: unknown } | null)?.code === 'string'
+              ? (error as { code: string }).code
+              : error instanceof Error ? error.name : 'unknown'
+            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not read model selection ${selectionFile}: ${errorCode}`)
+          }
+          return undefined
+        }
+        if (selection === undefined) {
+          if (!reportedSelectionIssue) {
+            reportedSelectionIssue = true
+            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": ${selectionFile} has no enabled provider model rules; keeping the current catalog`)
+          }
+          return undefined
+        }
+        return selection
+      }
       let lastCatalogKey = modelCatalogKey(primary.models)
+      // Reasoning vocabularies learned from probing configured models, keyed by providerId\modelId. Adapters like ZCode
+      // advertise thought levels only for the selected model, so each configured model must be probed once to learn its
+      // own options; the cache is refreshed on every probe cycle and never leaks into unfiltered rows.
+      const observedReasoning = new Map<string, AcpObservedReasoning>()
+      let stagedDerived: AcpCatalogModel[] | undefined
+      let stageSelectionKey: string | undefined
+      let discovering = false
       let repairingDefault = false
+      let repairPending = false
       const repairStaleDefault = (): void => {
-        if (repairingDefault) return
+        if (repairingDefault) { repairPending = true; return }
         try {
           const service = ctx.get('agentDefaultModel' as never) as {
             currentSelection?: () => { provider?: unknown; model?: unknown; reasoningEffort?: unknown } | undefined
@@ -385,26 +443,71 @@ export function apply(ctx: Context, config: Config): void {
             ...chosen.defaultEffort === undefined ? {} : { reasoningEffort: chosen.defaultEffort },
           })).then(() => {
             repairingDefault = false
+            if (disposed) return
             for (const provider of Object.keys(routes)) ctx.emit('llm/models-updated', provider)
+            if (repairPending) { repairPending = false; repairStaleDefault() }
           }, (error: unknown) => {
             repairingDefault = false
-            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not repair stale default model: %o`, error)
+            repairPending = false
+            if (!disposed) ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not repair stale default model: %o`, error)
           })
         } catch (error: unknown) {
           repairingDefault = false
+          repairPending = false
           ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not inspect the default model: %o`, error)
         }
       }
-      const ingest = (raw: unknown): void => {
-        if (disposed) return
-        const derived = acpModelsFromSession(raw, primary.models)
-        if (derived === undefined) return
+      const publish = (input: AcpCatalogModel[]): void => {
+        let derived = input
+        if (selectionFile !== undefined) {
+          const selection = readSelection()
+          if (selection === undefined) return
+          const configuredCount = selection.providers.reduce((count, provider) => count + provider.models.length, 0)
+          if (configuredCount === 0) {
+            // DSH requires every registered route to keep a default model, so an empty cc-switch list cannot become an
+            // empty live catalog. Keep the last valid catalog (or the non-Plan static fallback on cold start) and never
+            // leak the adapter's unfiltered defaults.
+            if (!reportedSelectionIssue) {
+              reportedSelectionIssue = true
+              ctx.logger.warn(`harness-engine-acp "${resolved.engine}": ${selectionFile} has no configured models; keeping the current catalog`)
+            }
+            return
+          }
+          const selected = acpModelsForSelection(acpModelsWithObservedReasoning(derived, observedReasoning), selection)
+          if (selected === undefined) {
+            if (!reportedSelectionIssue) {
+              reportedSelectionIssue = true
+              ctx.logger.warn(`harness-engine-acp "${resolved.engine}": none of the models in ${selectionFile} is advertised by the live ACP catalog; keeping the current catalog`)
+            }
+            return
+          }
+          reportedSelectionIssue = false
+          derived = selected
+        }
         liveModels = derived.map(toModelConfig)
         repairStaleDefault()
         const next = modelCatalogKey(liveModels)
         if (next === lastCatalogKey) return
         lastCatalogKey = next
         for (const provider of Object.keys(routes)) ctx.emit('llm/models-updated', provider)
+      }
+      const ingest = (raw: unknown): void => {
+        if (disposed) return
+        const catalogOptions = resolved.configOptions?.effort === undefined ? {} : { effortOptionId: resolved.configOptions.effort }
+        const derived = acpModelsFromSession(raw, primary.models, catalogOptions)
+        if (derived === undefined) return
+        if (selectionFile !== undefined) {
+          const observed = acpObservedReasoning(raw, catalogOptions)
+          if (observed !== undefined) observedReasoning.set(observed.id, observed)
+        }
+        // While a cc-switch probe cycle learns each configured model's reasoning options, stage the newest snapshot instead
+        // of publishing a catalog whose not-yet-probed rows still look like they accept no efforts. Publishing once at the
+        // end also keeps DSH's clearStaleEffortSelection from dropping a valid active or saved effort in between.
+        if (discovering) {
+          stagedDerived = derived
+          return
+        }
+        publish(derived)
       }
       let disposed = false
       let probing = false
@@ -419,17 +522,98 @@ export function apply(ctx: Context, config: Config): void {
         pending = false
         const controller = new AbortController()
         activeProbe = controller
-        const seed = liveModels?.[0]?.id ?? primary.models[0]?.id ?? 'probe'
-        const request = {
-          provider: providerName, model: seed, cwd: process.cwd(), env: { ...primary.env }, signal: controller.signal,
-        } as unknown as HarnessEngineOpenRequest
-        const probeSpec: AcpConversationSpec = { ...spec, onModels: raw => { ingest(raw); controller.abort() } }
-        void openAcpConversation(probeSpec, request).then(conversation => conversation.close(), (error: unknown) => {
-          if (controller.signal.aborted) return
-          ctx.logger.warn(`harness-engine-acp "${resolved.engine}": live model probe failed: %o`, error)
-        }).finally(() => {
+        // Prefer the currently configured cc-switch models as seeds so a removed first row cannot stale the probe, then
+        // fall back to the last live rows and static route rows. On a model-selection failure, try each in turn.
+        const cycleSelection = readSelection()
+        const configuredSeeds = (cycleSelection?.providers ?? []).flatMap(provider =>
+          provider.models.map(modelId => provider.providerId + '\\' + modelId))
+        const seeds = [...new Set([
+          ...configuredSeeds,
+          ...(liveModels ?? []).map(model => model.id),
+          ...primary.models.map(model => model.id),
+          'probe',
+        ])]
+        const configuredIds = new Set(configuredSeeds)
+        const probeSpec: AcpConversationSpec = {
+          ...spec,
+          // A newly configured cc-switch row may not be in session/new's initial subset yet; the materialized catalog
+          // accepts it, so let the probe select it before the first full snapshot has been learned.
+          isCatalogModel: (value: string) => configuredIds.has(value) || spec.isCatalogModel?.(value) === true,
+          onModels: raw => {
+            ingest(raw)
+            // `models.availableModels` is complete at session/new. A configOptions snapshot is only complete after startup
+            // model selection, so keep that probe running until openAcpConversation resolves and closes it.
+            if (raw !== null && typeof raw === 'object' && Array.isArray(Reflect.get(raw, 'availableModels'))) controller.abort()
+          },
+        }
+        // Adapters such as ZCode advertise thought levels only for the currently selected model. When a cc-switch
+        // selection drives the catalog, probe every configured model so each row learns its own levels instead of
+        // leaving every row but the first without a thinking-mode picker. The whole cycle publishes once at the end.
+        stagedDerived = undefined
+        stageSelectionKey = cycleSelection === undefined ? undefined : JSON.stringify(cycleSelection)
+        // Any cycle driven by a cc-switch selection file is staged, even when the file was missing/invalid/empty when the
+        // cycle started. A valid selection written mid-cycle must trigger a fresh configured-seed cycle instead of
+        // letting the old fallback probe publish under the new selection (partial rows or empty thinking levels).
+        discovering = selectionFile !== undefined
+        type ProbeAttempt = 'ok' | 'model-selection' | 'error' | 'aborted'
+        const runSeed = async (seed: string): Promise<ProbeAttempt> => {
+          const request = {
+            provider: providerName, model: seed, cwd: process.cwd(), env: { ...primary.env }, signal: controller.signal,
+          } as unknown as HarnessEngineOpenRequest
+          try {
+            const conversation = await openAcpConversation(probeSpec, request)
+            await conversation.close()
+            return controller.signal.aborted ? 'aborted' : 'ok'
+          } catch (error: unknown) {
+            if (controller.signal.aborted) return 'aborted'
+            const message = error instanceof Error ? error.message : String(error)
+            // Only explicit model-selection refusals are expected while trying fallback seeds. Timeouts ("did not finish
+            // model selection") are real probe failures and must be logged instead of being retried silently.
+            if (message.includes(' model selection failed: ') || message.includes(' failed during model selection')) return 'model-selection'
+            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": live model probe failed: %o`, error)
+            return 'error'
+          }
+        }
+        const run = async (): Promise<void> => {
+          if (configuredSeeds.length > 0) {
+            let learnedAny = false
+            for (const seed of configuredSeeds) {
+              const attempt = await runSeed(seed)
+              if (attempt === 'aborted') return
+              if (attempt === 'ok') learnedAny = true
+            }
+            if (learnedAny) return
+          }
+          for (const seed of seeds) {
+            if (configuredIds.has(seed)) continue
+            const attempt = await runSeed(seed)
+            if (attempt === 'ok' || attempt === 'aborted' || attempt === 'error') return
+          }
+        }
+        void run().finally(() => {
           if (activeProbe === controller) activeProbe = undefined
           probing = false
+          discovering = false
+          const interrupted = pending
+          const staged = stagedDerived
+          stagedDerived = undefined
+          if (!disposed && !interrupted && staged !== undefined) {
+            if (selectionFile === undefined) {
+              publish(staged)
+            } else {
+              const latest = readSelection()
+              const latestKey = latest === undefined ? undefined : JSON.stringify(latest)
+              if (latestKey !== stageSelectionKey) {
+                // The cc-switch selection changed/arrived while this cycle was probing old seeds: its observations cannot
+                // describe the new rows, so discard them and start a fresh cycle instead of publishing a partial catalog.
+                pending = true
+              } else if (latest !== undefined) {
+                publish(staged)
+              }
+            }
+          }
+          stageSelectionKey = undefined
+          if (!disposed) repairStaleDefault()
           if (pending) { pending = false; probe() }
         })
       }
@@ -437,25 +621,83 @@ export function apply(ctx: Context, config: Config): void {
         if (timer !== undefined) clearTimeout(timer)
         timer = setTimeout(() => { timer = undefined; probe() }, 300)
       }
-      if (watchFile !== undefined) {
+      let watchRetry: ReturnType<typeof setTimeout> | undefined
+      let watchRetried = false
+      let watchWarningReported = false
+      const startWatching = (): void => {
+        if (disposed || watcher !== undefined || watchFile === undefined) return
+        if (watchRetry !== undefined) {
+          clearTimeout(watchRetry)
+          watchRetry = undefined
+        }
+        const watchDir = dirname(watchFile)
+        if (!existsSync(watchDir)) {
+          // cc-switch may not have created ~/.zcode/v2 yet; retry until the parent directory exists.
+          watchRetried = true
+          watchRetry = setTimeout(startWatching, 1000)
+          watchRetry.unref?.()
+          return
+        }
         try {
-          watcher = watch(dirname(watchFile), { persistent: false }, (_event, filename) => {
+          watcher = watch(watchDir, { persistent: false }, (_event, filename) => {
             if (filename != null && basename(filename.toString()) !== basename(watchFile)) return
             schedule()
           })
+          watchWarningReported = false
           watcher.on('error', (error: unknown) => {
-            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": stopped watching ${watchFile}: %o`, error)
+            if (!watchWarningReported) {
+              watchWarningReported = true
+              ctx.logger.warn(`harness-engine-acp "${resolved.engine}": stopped watching ${watchFile}: %o`, error)
+            }
             try { watcher?.close() } catch {}
             watcher = undefined
+            if (!disposed) {
+              watchRetried = true
+              watchRetry = setTimeout(startWatching, 1000)
+              watchRetry.unref?.()
+            }
           })
+          // A retry may attach after cc-switch already created the directory and wrote the file, so no fs event will
+          // arrive for that write; probe once now to catch up with the catalog it missed while detached.
+          if (watchRetried) {
+            watchRetried = false
+            schedule()
+          }
         } catch (error: unknown) {
-          ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error)
+          watcher = undefined
+          if (!watchWarningReported) {
+            watchWarningReported = true
+            ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error)
+          }
+          watchRetried = true
+          watchRetry = setTimeout(startWatching, 1000)
+          watchRetry.unref?.()
         }
+      }
+      if (watchFile !== undefined) startWatching()
+      let sourcePoll: ReturnType<typeof setInterval> | undefined
+      if (selectionFile !== undefined) {
+        sourcePoll = setInterval(() => {
+          if (disposed) return
+          const next = readSource()
+          if (next === polledSource) return
+          polledSource = next
+          schedule()
+        }, 1000)
+        sourcePoll.unref?.()
       }
       ctx.effect(() => () => {
         disposed = true
         pending = false
+        discovering = false
+        stagedDerived = undefined
+        stageSelectionKey = undefined
+        repairPending = false
         if (timer !== undefined) clearTimeout(timer)
+        if (watchRetry !== undefined) clearTimeout(watchRetry)
+        if (sourcePoll !== undefined) clearInterval(sourcePoll)
+        sourcePoll = undefined
+        watchRetry = undefined
         try { watcher?.close() } catch {}
         watcher = undefined
         activeProbe?.abort()

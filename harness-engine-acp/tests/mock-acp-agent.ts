@@ -30,6 +30,7 @@ import {
   type AgentContext,
   type SessionConfigOption,
   type RequestPermissionResponse,
+  type SessionUpdate,
 } from '@agentclientprotocol/sdk'
 
 const stateArg = process.argv.indexOf('--mock-state')
@@ -47,8 +48,30 @@ const argValue = (flag: string): string | undefined => {
 }
 const envList = (name: string): string[] | undefined => process.env[name]?.split(',').map(value => value.trim()).filter(Boolean)
 const variantMode = process.env.MOCK_VARIANTS === '1'
-const modelValues = envList('MOCK_MODELS') ?? (variantMode ? ['m1-low', 'm1-high'] : ['m1', 'm1-high'])
-const initialModel = argValue('-m') ?? process.env.MOCK_INITIAL_MODEL ?? (modelValues.includes('m1') ? 'm1' : modelValues[0])
+interface CatalogSnapshot {
+  readonly initial: readonly { readonly value: string; readonly name?: string }[]
+  readonly models: readonly { readonly value: string; readonly name?: string }[]
+  readonly thoughts?: Readonly<Record<string, readonly string[]>>
+  readonly defaultThoughts?: readonly string[]
+}
+const catalogFile = process.env.MOCK_MODEL_CATALOG_FILE
+const readCatalog = (): CatalogSnapshot | undefined => {
+  if (catalogFile === undefined) return undefined
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(catalogFile, 'utf8'))
+    if (typeof parsed !== 'object' || parsed === null) return undefined
+    const raw = parsed as Record<string, unknown>
+    return Array.isArray(raw.initial) && Array.isArray(raw.models) ? parsed as CatalogSnapshot : undefined
+  } catch { return undefined }
+}
+const catalog = readCatalog()
+appendFileSync(join(stateDir, 'catalog-ready.log'), `${process.pid} ${catalog === undefined ? 'none' : catalog.models.map(entry => entry.value).join(',')}\n`)
+const catalogModels = catalog?.models ?? []
+const catalogInitial = catalog?.initial ?? []
+const modelValues = catalog !== undefined ? catalogModels.map(entry => entry.value) : (envList('MOCK_MODELS') ?? (variantMode ? ['m1-low', 'm1-high'] : ['m1', 'm1-high']))
+const initialModel = catalog !== undefined
+  ? catalogInitial[0]?.value ?? catalogModels[0]?.value
+  : argValue('-m') ?? process.env.MOCK_INITIAL_MODEL ?? (modelValues.includes('m1') ? 'm1' : modelValues[0])
 const effortValues = envList('MOCK_EFFORTS')
 const effortOptionId = effortValues === undefined ? undefined : process.env.MOCK_EFFORT_OPTION ?? 'thought_level'
 const initialEffort = effortValues === undefined ? undefined : argValue('--reasoning-effort') ?? process.env.MOCK_INITIAL_EFFORT ?? effortValues[0]
@@ -67,6 +90,23 @@ if (effortValues !== undefined && effortOptionId !== undefined) {
   })
 }
 function currentConfigOptions(): SessionConfigOption[] {
+  if (catalog !== undefined) {
+    // ZCode-style adapter: session/new advertises only an initial subset; after the session is materialized the
+    // model selector expands to the full directory, and the thought options follow the selected model.
+    const listed = options._materialized === '1' ? catalogModels : catalogInitial
+    const currentModel = options.model ?? listed[0]?.value ?? ''
+    const dynamicThoughtId = process.env.MOCK_EFFORT_OPTION ?? 'thought'
+    const levels = catalog.thoughts?.[currentModel] ?? catalog.defaultThoughts ?? []
+    const result: SessionConfigOption[] = [{
+      id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModel,
+      options: listed.map(entry => ({ value: entry.value, name: entry.name ?? entry.value })),
+    }]
+    if (levels.length > 0) {
+      const currentThought = options.thought !== undefined && levels.includes(options.thought) ? options.thought : levels[levels.length - 1]!
+      result.push({ id: dynamicThoughtId, name: 'Thought Level', category: 'thought_level', type: 'select', currentValue: currentThought, options: levels.map(value => ({ value, name: value })) })
+    }
+    return result
+  }
   return configOptions.map(option => option.type === 'select'
     ? { ...option, currentValue: options[option.id] ?? option.currentValue }
     : option)
@@ -124,6 +164,38 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
     await client.notify(methods.client.session.update, {
       sessionId, update: { sessionUpdate: 'usage_update', used: 300, size: 8000 },
     })
+  }
+  if (text === 'tool-details') {
+    const toolUpdate = (update: Record<string, unknown>): Promise<unknown> =>
+      client.notify(methods.client.session.update, { sessionId, update: update as SessionUpdate })
+    // Read: rawInput only on tool_call; text, an image placeholder, rawOutput, and locations arrive in later updates.
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-read', title: 'Read src/app.ts', kind: 'read', status: 'pending', name: 'read_file', rawInput: { path: 'src/app.ts' }, locations: [{ path: 'src/app.ts', line: 3 }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-read', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'const a = 1' } }, { type: 'content', content: { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' } }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-read', rawOutput: { lines: 12, text: 'const a = 1' }, locations: [{ path: 'src/app.ts', line: 3 }, { path: 'src/index.ts', line: 1 }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-read', status: 'completed' })
+    // Late updates after a terminal status are ignored for the rest of the turn: no downgrade, no replacement snapshot.
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-read', status: 'in_progress', rawOutput: { lines: 999, text: 'late output' }, content: [{ type: 'content', content: { type: 'text', text: 'late output' } }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-read', rawOutput: { lines: 1000 } })
+    // Edit: diffs replace content; an omitted oldText is a new file.
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-edit', title: 'Edit src/app.ts', kind: 'edit', status: 'in_progress', name: 'apply_patch', rawInput: { patch: 'const a = 1 -> const a = 2' }, locations: [{ path: 'src/app.ts', line: 1 }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-edit', status: 'in_progress', content: [{ type: 'diff', path: 'src/app.ts', oldText: 'const a = 1', newText: 'const a = 2' }, { type: 'diff', path: 'src/new.ts', newText: 'export {}\n' }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-edit', status: 'completed' })
+    // Terminal: only the terminal id is recorded; output is never fabricated; the exit code is explicit in rawOutput.
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-term', title: 'Run tests', kind: 'execute', status: 'in_progress', name: 'run_tests', rawInput: { command: 'npm test' }, content: [{ type: 'terminal', terminalId: 'term-42' }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-term', status: 'completed', rawOutput: { exit_code: 0 } })
+    // Failed: the first output line is the error summary; rawOutput carries the numeric exit code.
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-fail', title: 'Run build', kind: 'execute', status: 'in_progress', name: 'run_build', rawInput: { command: 'npm run build' } })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-fail', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'Build failed: missing module\n    at src/app.ts:1:1' } }], rawOutput: { exitCode: 2, stderr: 'Build failed: missing module' } })
+    // Repeated terminal and downgrading late updates for a failed call are ignored as well.
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-fail', status: 'in_progress', rawOutput: { exitCode: 0 }, content: [{ type: 'content', content: { type: 'text', text: 'late success' } }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-fail', status: 'failed', title: 'Run build again' })
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-fail', title: 'Run build again', kind: 'execute', status: 'in_progress', name: 'run_build', rawInput: { command: 'late' } })
+    // Two calls interleave updates; each result keeps its own facts.
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-a', title: 'Check A', kind: 'search', status: 'in_progress', name: 'search_a', rawInput: { q: 'alpha' } })
+    await toolUpdate({ sessionUpdate: 'tool_call', toolCallId: 'det-b', title: 'Check B', kind: 'search', status: 'in_progress', name: 'search_b', rawInput: { q: 'beta' } })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-a', rawOutput: { hits: 2 } })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-b', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'B found' } }] })
+    await toolUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'det-a', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'A found' } }] })
   }
   if (text.includes('needs-permission')) {
     const decision = await client.request(methods.client.session.requestPermission, {
@@ -190,7 +262,7 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     authenticated = true
     return Promise.resolve({})
   })
-  .onRequest(methods.agent.session.new, ({ params }) => {
+  .onRequest(methods.agent.session.new, async ({ params }) => {
     requireAuth()
     writeFileSync(join(stateDir, 'mcp.json'), JSON.stringify(params.mcpServers ?? []))
     const sessionId = randomUUID()
@@ -203,7 +275,9 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     }
     const modes = { currentModeId: 'ask', availableModes: [{ id: 'ask', name: '问答' }, { id: 'plan', name: '计划' }] }
     const models = sessionModels()
-    return Promise.resolve({ sessionId, configOptions: currentConfigOptions(), ...process.env.MOCK_MODES === '1' ? { modes } : {}, ...models === undefined ? {} : { models } })
+    const delay = Number(process.env.MOCK_START_DELAY_MS ?? 0)
+    if (Number.isFinite(delay) && delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
+    return { sessionId, configOptions: currentConfigOptions(), ...process.env.MOCK_MODES === '1' ? { modes } : {}, ...models === undefined ? {} : { models } }
   })
   .onRequest(methods.agent.session.setMode, ({ params }) => {
     writeFileSync(join(stateDir, 'mode'), params.modeId)
@@ -229,8 +303,25 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
   })
   .onRequest(methods.agent.session.setConfigOption, ({ params }) => {
     const previous = { ...options }
-    if ('value' in params && typeof params.value === 'string') options[params.configId] = params.value
-    if (effortOptionId !== undefined && params.configId === effortOptionId && 'value' in params && typeof params.value === 'string') options.effort = params.value
+    const value = 'value' in params && typeof params.value === 'string' ? params.value : undefined
+    const dynamicEffortId = catalog !== undefined ? process.env.MOCK_EFFORT_OPTION ?? 'thought' : effortOptionId
+    if (catalog !== undefined && value !== undefined) {
+      if (params.configId === 'model' && !catalogModels.some(entry => entry.value === value) && !catalogInitial.some(entry => entry.value === value)) {
+        throw RequestError.invalidParams(undefined, `unknown model ${value}`)
+      }
+      if (params.configId === (process.env.MOCK_EFFORT_OPTION ?? 'thought')) {
+        const currentModel = options.model ?? ''
+        const levels = catalog.thoughts?.[currentModel] ?? catalog.defaultThoughts ?? []
+        if (!levels.includes(value)) throw RequestError.invalidParams(undefined, `thought level ${value} is not advertised for ${currentModel}`)
+      }
+    }
+    if (value !== undefined) options[params.configId] = value
+    if (catalog !== undefined && params.configId === 'model' && value !== undefined) {
+      options._materialized = '1'
+      delete options.thought
+      delete options.effort
+    }
+    if (dynamicEffortId !== undefined && params.configId === dynamicEffortId && value !== undefined) options.effort = value
     if (params.configId === 'session-type') writeFileSync(join(stateDir, 'mode'), String(options[params.configId]))
     if (process.env.MOCK_SET_EMPTY === '1') return Promise.resolve({ configOptions: [] })
     let response = currentConfigOptions()

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { acpModelsFromSession, agyModelsFromConfig, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile } from '../src/model-catalog.ts'
+import { acpCatalogSelectionFromProviderConfig, acpModelsForSelection, acpModelsFromSession, acpModelsWithObservedReasoning, acpObservedReasoning, agyModelsFromConfig, invalidateAgyCatalog, readAgyCatalogFile, resolveAgyCatalogFile } from '../src/model-catalog.ts'
 
 const directories: string[] = []
 
@@ -189,5 +189,167 @@ describe('ACP session model catalog', () => {
     expect(acpModelsFromSession({ availableModels: [{ name: 'no id' }] }, policy)).toBeUndefined()
     expect(acpModelsFromSession({ availableModels: 'no' }, policy)).toBeUndefined()
     expect(acpModelsFromSession(null, policy)).toBeUndefined()
+  })
+
+  it('derives a live catalog from ACP configOptions and attributes observed efforts to the selected model only', () => {
+    const fallback = [
+      { id: 'account:plan\\GLM-5.3', name: 'GLM-5.3', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] as ('text' | 'image')[] },
+      { id: 'vendor\\glm-5.3-flashx', name: 'FlashX', contextWindow: 128000, efforts: ['low', 'max'], defaultEffort: 'max', inputModalities: ['text'] as ('text' | 'image')[] },
+    ]
+    const configOptions = [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'account:plan\\GLM-5.3', options: [
+        { value: 'account:plan\\GLM-5.3', name: 'Coding Plan › GLM-5.3' },
+        { group: 'Personal', name: 'Personal', options: [
+          { value: 'vendor\\glm-5.3-flashx', name: 'BigModel API Key › glm-5.3-flashx' },
+          { value: 'vendor\\glm-5.4', name: 'BigModel API Key › glm-5.4' },
+        ] },
+        { value: 'vendor\\glm-5.4', name: 'duplicate' },
+      ] },
+      { id: 'thought', name: 'Thought', category: 'thought_level', type: 'select', currentValue: 'max', options: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] },
+      { id: 'mode', name: 'Mode', type: 'select', currentValue: 'build', options: [{ value: 'build' }] },
+    ]
+    const rows = acpModelsFromSession({ configOptions }, fallback, { effortOptionId: 'thought' })
+    expect(rows?.map(row => row.id)).toEqual(['account:plan\\GLM-5.3', 'vendor\\glm-5.3-flashx', 'vendor\\glm-5.4'])
+    expect(rows?.map(row => row.name)).toEqual(['Coding Plan › GLM-5.3', 'BigModel API Key › glm-5.3-flashx', 'BigModel API Key › glm-5.4'])
+    expect(rows?.[0]).toMatchObject({ default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] })
+    // Static rows keep their configured policy; unknown rows advertise no effort so DSH cannot send an unaccepted level.
+    expect(rows?.[1]).toMatchObject({ default: false, efforts: ['low', 'max'], defaultEffort: 'max', contextWindow: 128000, inputModalities: ['text'] })
+    expect(rows?.[2]).toMatchObject({ default: false, efforts: [], inputModalities: ['text', 'image'] })
+    expect(rows?.[2]?.defaultEffort).toBeUndefined()
+    expect(rows?.[2]?.contextWindow).toBeUndefined()
+  })
+
+  it('inherits the default 1M context policy on every selected GLM row from a live configOptions catalog', () => {
+    const modelIds = ['glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3-flashx-legal', 'glm-5.4']
+    // The singleton route fallback is the default policy; ZCode advertises these four only in the live selector.
+    const fallback = [{
+      id: `zcode-bigmodel\\${modelIds[0]}`, name: modelIds[0], default: true, contextWindow: 1_000_000,
+      inputModalities: ['text', 'image'] as ('text' | 'image')[],
+    }]
+    const configOptions = [{
+      id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: `zcode-bigmodel\\${modelIds[2]}`,
+      options: modelIds.map(id => ({ value: `zcode-bigmodel\\${id}`, name: `BigModel › ${id}` })),
+    }]
+    const rows = acpModelsFromSession({ configOptions }, fallback, { effortOptionId: 'thought' })
+    expect(rows?.map(row => row.id)).toEqual(modelIds.map(id => `zcode-bigmodel\\${id}`))
+    for (const row of rows ?? []) expect(row).toMatchObject({ contextWindow: 1_000_000, inputModalities: ['text', 'image'] })
+    const selected = acpModelsForSelection(rows ?? [], { providers: [{ providerId: 'zcode-bigmodel', models: modelIds }] })
+    expect(selected?.map(row => row.id)).toEqual(modelIds.map(id => `zcode-bigmodel\\${id}`))
+    expect(selected?.map(row => row.contextWindow)).toEqual([1_000_000, 1_000_000, 1_000_000, 1_000_000])
+    expect(selected?.map(row => row.default)).toEqual([true, false, false, false])
+    expect(selected?.every(row => (row.efforts ?? []).length === 0)).toBe(true)
+  })
+
+  it('uses the selected model effort options when they differ per model', () => {
+    const fallback = [{ id: 'account:plan\\GLM-5.3', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max' }]
+    const snapshot = (currentValue: string, levels: string[], current: string) => ({ configOptions: [
+      { id: 'model', category: 'model', type: 'select', currentValue, options: [
+        { value: 'account:plan\\GLM-5.3', name: 'GLM-5.3' }, { value: 'vendor\\glm-5.4', name: 'glm-5.4' },
+      ] },
+      { id: 'thought', category: 'thought_level', type: 'select', currentValue: current, options: levels.map(value => ({ value, name: value })) },
+    ] })
+    const selected = acpModelsFromSession(snapshot('vendor\\glm-5.4', ['disabled', 'enabled'], 'enabled'), fallback, { effortOptionId: 'thought' })
+    expect(selected?.find(row => row.default)?.id).toBe('vendor\\glm-5.4')
+    expect(selected?.[1]).toMatchObject({ id: 'vendor\\glm-5.4', default: true, efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(selected?.[0]).toMatchObject({ id: 'account:plan\\GLM-5.3', default: false, efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(selected?.[1]?.inputModalities).toEqual(['text'])
+  })
+
+  it('ignores configOptions snapshots without a usable model selector', () => {
+    expect(acpModelsFromSession({ configOptions: [{ id: 'mode', type: 'select', options: [{ value: 'build' }] }] }, policy)).toBeUndefined()
+    expect(acpModelsFromSession({ configOptions: [{ id: 'model', category: 'model', type: 'select', options: [{ value: '  ' }] }] }, policy)).toBeUndefined()
+    expect(acpModelsFromSession({ configOptions: 'no' }, policy)).toBeUndefined()
+    expect(acpModelsFromSession({}, policy)).toBeUndefined()
+  })
+
+  it('reads ordered model membership from enabled ZCode provider rules only', () => {
+    const selection = acpCatalogSelectionFromProviderConfig({
+      config: {
+        providerConfigRules: {
+          providerRules: [
+            { providerId: 'zcode-bigmodel', enabled: true, config: {
+              personalModelIds: ['glm-5.4', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.4', '  '],
+              modelOrder: ['glm-5.3-flash', 'glm-5.3-flashx-legal', 'glm-5.4'],
+            } },
+            { providerId: 'disabled-vendor', enabled: false, config: { modelOrder: ['hidden'] } },
+            { providerId: 'zcode-bigmodel', enabled: true, config: { modelOrder: ['duplicate-provider'] } },
+            { providerId: 'personal-only', config: { personalModelIds: ['  ', 'model-a', 'model-b', 'model-a'] } },
+            { enabled: true, config: { modelOrder: ['missing-provider'] } },
+          ],
+        },
+      },
+    })
+    expect(selection).toEqual({ providers: [
+      { providerId: 'zcode-bigmodel', models: ['glm-5.3-flash', 'glm-5.3-flashx-legal', 'glm-5.4', 'glm-5.3-flashx'] },
+      { providerId: 'personal-only', models: ['model-a', 'model-b'] },
+    ] })
+    expect(acpCatalogSelectionFromProviderConfig({ config: { providerConfigRules: { providerRules: [{ providerId: 'empty', enabled: true, config: { modelOrder: [], personalModelIds: [] } }] } } })).toEqual({ providers: [{ providerId: 'empty', models: [] }] })
+    expect(acpCatalogSelectionFromProviderConfig({ config: { providerConfigRules: { providerRules: [{ providerId: 'off', enabled: false, config: { modelOrder: ['x'] } }] } } })).toBeUndefined()
+    expect(acpCatalogSelectionFromProviderConfig({ config: {} })).toBeUndefined()
+    expect(acpCatalogSelectionFromProviderConfig(null)).toBeUndefined()
+  })
+
+  it('filters and reorders the live catalog to configured provider models with model ids as names', () => {
+    const fallback = [
+      { id: 'account:plan\\GLM-5.3', name: 'GLM-5.3', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] as ('text' | 'image')[] },
+    ]
+    const configOptions = [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'vendor\\glm-5.4', options: [
+        { value: 'account:plan\\GLM-5.3', name: 'Coding Plan › GLM-5.3' },
+        { value: 'vendor\\GLM-5.3', name: 'BigModel API Key › GLM-5.3' },
+        { group: 'BigModel API Key', name: 'BigModel API Key', options: [
+          { value: 'vendor\\glm-5.3-flash', name: 'BigModel API Key › glm-5.3-flash' },
+          { value: 'vendor\\glm-5.3-flashx', name: 'BigModel API Key › glm-5.3-flashx' },
+          { value: 'vendor\\glm-5.4', name: 'BigModel API Key › glm-5.4' },
+        ] },
+      ] },
+      { id: 'thought', name: 'Thought', category: 'thought_level', type: 'select', currentValue: 'max', options: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] },
+    ]
+    const rows = acpModelsFromSession({ configOptions }, fallback, { effortOptionId: 'thought' })
+    expect(rows?.map(row => row.id)).toEqual(['account:plan\\GLM-5.3', 'vendor\\GLM-5.3', 'vendor\\glm-5.3-flash', 'vendor\\glm-5.3-flashx', 'vendor\\glm-5.4'])
+    const selected = acpModelsForSelection(rows ?? [], { providers: [{ providerId: 'vendor', models: ['glm-5.3-flash', 'missing-model', 'glm-5.4'] }] })
+    expect(selected?.map(row => row.id)).toEqual(['vendor\\glm-5.3-flash', 'vendor\\glm-5.4'])
+    expect(selected?.map(row => row.name)).toEqual(['glm-5.3-flash', 'glm-5.4'])
+    expect(selected?.[0]).toMatchObject({ id: 'vendor\\glm-5.3-flash', default: true, efforts: [], inputModalities: ['text', 'image'] })
+    expect(selected?.[0]?.defaultEffort).toBeUndefined()
+    expect(selected?.[1]).toMatchObject({ id: 'vendor\\glm-5.4', default: false, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] })
+    expect(acpModelsForSelection(rows ?? [], { providers: [{ providerId: 'other', models: ['glm-5.4'] }] })).toBeUndefined()
+    expect(acpModelsForSelection(rows ?? [], { providers: [{ providerId: 'vendor', models: [] }] })).toBeUndefined()
+  })
+
+  it('extracts observed reasoning only for the selected model and merges learned vocabularies row by row', () => {
+    const options = { effortOptionId: 'thought' }
+    const snapshot = (current: string, levels: readonly string[], currentEffort?: string) => ({ configOptions: [
+      { id: 'model', category: 'model', type: 'select', currentValue: current, options: [{ value: current, name: current }] },
+      ...levels.length === 0 ? [] : [{ id: 'thought', category: 'thought_level', type: 'select', ...currentEffort === undefined ? {} : { currentValue: currentEffort }, options: levels.map(value => ({ value, name: value })) }],
+    ] })
+    expect(acpObservedReasoning(snapshot('vendor\\glm-5.3-flash', ['low', 'high', 'max'], 'max'), options)).toEqual({ id: 'vendor\\glm-5.3-flash', efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(acpObservedReasoning(snapshot('vendor\\glm-5.4', ['disabled', 'enabled'], 'enabled'), options)).toEqual({ id: 'vendor\\glm-5.4', efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(acpObservedReasoning(snapshot('vendor\\no-thought', []), options)).toEqual({ id: 'vendor\\no-thought', efforts: [] })
+    expect(acpObservedReasoning(snapshot('vendor\\bad-default', ['low', 'high'], 'max'), options)).toEqual({ id: 'vendor\\bad-default', efforts: ['low', 'high'] })
+    expect(acpObservedReasoning({ availableModels: [] }, options)).toBeUndefined()
+    expect(acpObservedReasoning({ configOptions: [{ id: 'thought', category: 'thought_level', type: 'select', options: [{ value: 'max' }] }] }, options)).toBeUndefined()
+    const learned = new Map([
+      ['vendor\\glm-5.3-flash', { id: 'vendor\\glm-5.3-flash', efforts: ['low', 'high', 'max'], defaultEffort: 'max' }],
+      ['vendor\\glm-5.4', { id: 'vendor\\glm-5.4', efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' }],
+      ['vendor\\no-default', { id: 'vendor\\no-default', efforts: ['off'] }],
+      ['vendor\\no-thought', { id: 'vendor\\no-thought', efforts: [] }],
+    ])
+    const rows = [
+      { id: 'vendor\\glm-5.3-flash', name: 'glm-5.3-flash', default: true, efforts: ['low'], defaultEffort: 'low', inputModalities: ['text'] as ('text' | 'image')[] },
+      { id: 'vendor\\glm-5.4', name: 'glm-5.4', default: false, efforts: [], inputModalities: ['text'] as ('text' | 'image')[] },
+      { id: 'vendor\\no-default', name: 'no-default', default: false, efforts: ['low', 'high'], defaultEffort: 'low', inputModalities: ['text'] as ('text' | 'image')[] },
+      { id: 'vendor\\no-thought', name: 'no-thought', default: false, efforts: ['low', 'high'], defaultEffort: 'high', inputModalities: ['text'] as ('text' | 'image')[] },
+      { id: 'vendor\\unknown', name: 'unknown', default: false, efforts: ['low'], defaultEffort: 'low', inputModalities: ['text'] as ('text' | 'image')[] },
+    ]
+    const merged = acpModelsWithObservedReasoning(rows, learned)
+    expect(merged[0]).toMatchObject({ id: 'vendor\\glm-5.3-flash', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(merged[1]).toMatchObject({ id: 'vendor\\glm-5.4', default: false, efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(merged[2]).toMatchObject({ id: 'vendor\\no-default', efforts: ['off'] })
+    expect('defaultEffort' in merged[2]!).toBe(false)
+    expect(merged[3]).toMatchObject({ id: 'vendor\\no-thought', name: 'no-thought', default: false, efforts: [] })
+    expect('defaultEffort' in merged[3]!).toBe(false)
+    expect(merged[4]).toBe(rows[4])
+    expect(rows[0]?.efforts).toEqual(['low'])
   })
 })

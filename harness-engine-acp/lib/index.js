@@ -32,6 +32,8 @@ var AcpEngineError = class extends HarnessError {
 const AUTH_REQUIRED_CODE = -32e3;
 /** Longest engine error text carried into a failure message. */
 const MAX_DETAIL_CHARS = 500;
+/** Longest first-line failure summary carried in tool detail. */
+const MAX_ERROR_SUMMARY_CHARS = 500;
 const formSchema = z$1.object({
 	type: z$1.literal("object").optional(),
 	required: z$1.array(z$1.string()).nullish(),
@@ -183,13 +185,16 @@ function selectValues(option) {
 	return option.options.flatMap((item) => "options" in item ? item.options.map((entry) => entry.value) : [item.value]);
 }
 /** Check that an advertised option is a select and offers the exact target value. */
-function advertisedIssue(options, id, value) {
+function advertisedIssue(options, id, value, isCatalogModel) {
 	if (!Array.isArray(options)) return `advertised configOptions are missing; cannot verify option "${id}"`;
 	const option = options.find((item) => item.id === id);
 	if (option === void 0) return `option "${id}" was not advertised`;
 	if (option.type !== "select") return `option "${id}" is not a select`;
 	const values = selectValues(option);
-	if (values === void 0 || !values.includes(value)) return `option "${id}" does not offer "${value}"`;
+	if (values === void 0 || !values.includes(value)) {
+		if (values !== void 0 && isCatalogModel?.(value) === true) return void 0;
+		return `option "${id}" does not offer "${value}"`;
+	}
 }
 /** Check a CLI response's full snapshot echoes the exact target option value. */
 function echoIssue(options, id, value) {
@@ -253,6 +258,222 @@ function stopOutcome(reason, displayName) {
 		};
 	}
 }
+/** Per-turn tool call trackers; a finished turn drops both in-flight and terminal entries. */
+const toolCallTrackers = /* @__PURE__ */ new WeakMap();
+/** The tracker of one active turn. */
+function toolCallTrackerOf(request) {
+	let tracker = toolCallTrackers.get(request);
+	if (tracker === void 0) {
+		tracker = {
+			calls: /* @__PURE__ */ new Map(),
+			terminal: /* @__PURE__ */ new Set()
+		};
+		toolCallTrackers.set(request, tracker);
+	}
+	return tracker;
+}
+/**
+* Drop the accumulated and terminal tool call facts of a turn whose prompt settled.
+* @param request - the finished turn.
+*/
+function clearToolCallState(request) {
+	toolCallTrackers.delete(request);
+}
+/** Whether a tool call already reached completed or failed during this turn; later updates for it are ignored. */
+function isToolCallTerminal(request, toolCallId) {
+	return toolCallTrackers.get(request)?.terminal.has(toolCallId) === true;
+}
+/** Wrapper keys under which structured engine output nests its exit facts. */
+const OUTPUT_WRAPPERS = [
+	"result",
+	"metadata",
+	"meta",
+	"_meta",
+	"details",
+	"structuredContent",
+	"structured_content"
+];
+/** Find the first value `pick` accepts in structured raw output, including JSON-encoded strings and common wrapper objects. */
+function structuredOutputValue(rawOutput, pick) {
+	const visit = (value, depth) => {
+		if (depth > 2 || typeof value !== "object" || value === null) return void 0;
+		if (Array.isArray(value)) {
+			for (const item of value) {
+				const found = visit(item, depth + 1);
+				if (found !== void 0) return found;
+			}
+			return;
+		}
+		const record = value;
+		const direct = pick(record);
+		if (direct !== void 0) return direct;
+		for (const key of OUTPUT_WRAPPERS) {
+			const found = visit(record[key], depth + 1);
+			if (found !== void 0) return found;
+		}
+	};
+	if (typeof rawOutput === "string") {
+		const trimmed = rawOutput.trim();
+		if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return void 0;
+		try {
+			return visit(JSON.parse(trimmed), 0);
+		} catch {
+			return;
+		}
+	}
+	return visit(rawOutput, 0);
+}
+/** Explicit numeric `exitCode`/`exit_code` in structured raw output, never inferred from text. */
+function exitCodeOf(rawOutput) {
+	return structuredOutputValue(rawOutput, (record) => {
+		for (const key of ["exitCode", "exit_code"]) {
+			const value = record[key];
+			if (typeof value === "number" && Number.isFinite(value)) return value;
+		}
+	});
+}
+/** Explicit `signal` in structured raw output. */
+function signalOf(rawOutput) {
+	return structuredOutputValue(rawOutput, (record) => typeof record.signal === "string" && record.signal.trim().length > 0 ? record.signal : void 0);
+}
+/** First non-empty trimmed line, bounded for a summary. */
+function firstSummaryLine(text) {
+	const line = text.split(/\r?\n/u).map((part) => part.trim()).find(Boolean);
+	if (line === void 0) return void 0;
+	return line.length <= MAX_ERROR_SUMMARY_CHARS ? line : `${line.slice(0, MAX_ERROR_SUMMARY_CHARS - 1)}…`;
+}
+/** A short stand-in for non-text tool content, so binary payloads never reach the card. */
+function contentPlaceholder(block) {
+	const described = (label, detail) => typeof detail === "string" && detail.length > 0 ? `[${label}: ${detail}]` : `[${label}]`;
+	switch (block.type) {
+		case "image":
+		case "audio": return described(block.type, block.mimeType);
+		case "resource_link": return described("resource_link", block.name ?? block.uri);
+		case "resource": {
+			const resource = block.resource;
+			const details = typeof resource === "object" && resource !== null ? resource : void 0;
+			return described("resource", details?.uri ?? details?.mimeType);
+		}
+		default: return typeof block.type === "string" && block.type.length > 0 ? `[${block.type}]` : void 0;
+	}
+}
+/** Convert ACP content blocks into result text, native diffs, and referenced terminal ids. */
+function contentFacts(content) {
+	if (content === void 0) return {};
+	const texts = [];
+	const diffs = [];
+	const terminalIds = [];
+	for (const item of content) {
+		if (typeof item !== "object" || item === null) continue;
+		const entry = item;
+		if (entry.type === "content") {
+			const block = entry.content;
+			if (typeof block !== "object" || block === null) continue;
+			const inner = block;
+			if (inner.type === "text") {
+				if (typeof inner.text === "string" && inner.text.length > 0) texts.push(inner.text);
+			} else {
+				const placeholder = contentPlaceholder(inner);
+				if (placeholder !== void 0) texts.push(placeholder);
+			}
+		} else if (entry.type === "diff") {
+			if (typeof entry.path !== "string" || entry.path.length === 0) continue;
+			diffs.push({
+				path: entry.path,
+				oldText: typeof entry.oldText === "string" ? entry.oldText : null,
+				newText: typeof entry.newText === "string" ? entry.newText : ""
+			});
+		} else if (entry.type === "terminal") {
+			if (typeof entry.terminalId === "string" && entry.terminalId.length > 0 && !terminalIds.includes(entry.terminalId)) terminalIds.push(entry.terminalId);
+		}
+	}
+	return {
+		...texts.length > 0 ? { output: texts.join("\n") } : {},
+		...diffs.length > 0 ? { diffs } : {},
+		...terminalIds.length > 0 ? { terminalIds } : {}
+	};
+}
+/** First-line failure summary from result text or structured raw output. */
+function failureSummary(output, rawOutput) {
+	if (output !== void 0) {
+		const line = firstSummaryLine(output);
+		if (line !== void 0) return line;
+	}
+	if (typeof rawOutput === "string") return firstSummaryLine(rawOutput);
+	if (rawOutput === void 0 || rawOutput === null) return void 0;
+	if (typeof rawOutput === "object" && !Array.isArray(rawOutput)) {
+		const record = rawOutput;
+		for (const key of [
+			"error",
+			"message",
+			"stderr",
+			"output",
+			"text",
+			"reason",
+			"detail"
+		]) {
+			const candidate = record[key];
+			const nested = key === "error" && typeof candidate === "object" && candidate !== null ? Reflect.get(candidate, "message") : void 0;
+			const text = typeof candidate === "string" ? candidate : typeof nested === "string" ? nested : void 0;
+			const line = text === void 0 ? void 0 : firstSummaryLine(text);
+			if (line !== void 0) return line;
+		}
+	}
+	try {
+		const serialized = JSON.stringify(rawOutput);
+		return serialized === void 0 ? void 0 : firstSummaryLine(serialized);
+	} catch {
+		return;
+	}
+}
+/** Apply explicit fields of one ACP tool call or update onto its accumulated state; omitted fields keep their prior value. */
+function accumulateToolCall(state, update) {
+	if (typeof update.title === "string" && update.title.length > 0) state.title = update.title;
+	if (typeof update.kind === "string" && update.kind.length > 0) state.kind = update.kind;
+	if (typeof update.name === "string" && update.name.trim().length > 0) state.name = update.name;
+	if (update.status !== void 0 && update.status !== null) state.status = update.status;
+	if (update.rawInput !== void 0) state.rawInput = update.rawInput;
+	if (update.rawOutput !== void 0) state.rawOutput = update.rawOutput;
+	if (Array.isArray(update.content)) state.content = update.content;
+	if (Array.isArray(update.locations)) state.locations = update.locations;
+}
+/** Build the current complete detail snapshot from accumulated call state, omitting absent facts. */
+function toolDetailOf(state, status) {
+	const content = contentFacts(state.content);
+	const rawOutput = state.rawOutput === null ? void 0 : state.rawOutput;
+	const detail = {};
+	if (state.name !== void 0) detail.name = state.name;
+	if (state.rawInput !== void 0 && state.rawInput !== null) detail.input = state.rawInput;
+	if (content.output !== void 0) detail.output = content.output;
+	if (rawOutput !== void 0) {
+		detail.rawOutput = rawOutput;
+		const exitCode = exitCodeOf(rawOutput);
+		if (exitCode !== void 0) detail.exitCode = exitCode;
+		const signal = signalOf(rawOutput);
+		if (signal !== void 0) detail.signal = signal;
+	}
+	if (content.diffs !== void 0) detail.diffs = content.diffs;
+	if (state.locations !== void 0) {
+		const locations = [];
+		for (const location of state.locations) {
+			if (typeof location?.path !== "string" || location.path.length === 0) continue;
+			locations.push({
+				path: location.path,
+				...typeof location.line === "number" && Number.isFinite(location.line) ? { line: location.line } : {}
+			});
+		}
+		if (locations.length > 0) detail.locations = locations;
+	}
+	const base = state.title ?? state.kind;
+	const terminal = content.terminalIds === void 0 ? void 0 : `终端 ${content.terminalIds.join(", ")}`;
+	const description = base !== void 0 && terminal !== void 0 ? `${base} · ${terminal}` : base ?? terminal;
+	if (description !== void 0) detail.description = description;
+	if (status === "failed") {
+		const error = failureSummary(content.output, rawOutput);
+		if (error !== void 0) detail.error = error;
+	}
+	return Object.keys(detail).length > 0 ? detail : void 0;
+}
 /**
 * Forward one session update of the active turn as an engine event.
 * @param update - the ACP session update.
@@ -272,25 +493,51 @@ function forwardUpdate(update, request) {
 				text: update.content.text
 			});
 			return;
-		case "tool_call":
+		case "tool_call": {
+			const tracker = toolCallTrackerOf(request);
+			if (tracker.terminal.has(update.toolCallId)) return;
+			const state = tracker.calls.get(update.toolCallId) ?? {};
+			accumulateToolCall(state, update);
+			const status = update.status ?? "pending";
+			state.status = status;
+			const detail = toolDetailOf(state, status);
 			request.emit({
 				kind: "tool",
 				callId: update.toolCallId,
 				title: update.title,
 				...update.kind === void 0 ? {} : { toolKind: update.kind },
-				status: update.status ?? "pending"
+				status,
+				...detail === void 0 ? {} : { detail }
 			});
+			if (status === "completed" || status === "failed") {
+				tracker.calls.delete(update.toolCallId);
+				tracker.terminal.add(update.toolCallId);
+			} else tracker.calls.set(update.toolCallId, state);
 			return;
-		case "tool_call_update":
-			if ((update.status ?? void 0) === void 0 && (update.title ?? void 0) === void 0) return;
+		}
+		case "tool_call_update": {
+			const tracker = toolCallTrackerOf(request);
+			if (tracker.terminal.has(update.toolCallId)) return;
+			if (!(update.status != null || update.title != null || update.name != null || update.kind != null || update.content !== void 0 && update.content !== null || update.locations !== void 0 && update.locations !== null || update.rawInput !== void 0 || update.rawOutput !== void 0)) return;
+			const state = tracker.calls.get(update.toolCallId) ?? {};
+			accumulateToolCall(state, update);
+			const status = update.status ?? state.status ?? "in_progress";
+			state.status = status;
+			const detail = toolDetailOf(state, status);
 			request.emit({
 				kind: "tool",
 				callId: update.toolCallId,
 				title: update.title ?? "",
 				...update.kind === void 0 || update.kind === null ? {} : { toolKind: update.kind },
-				status: update.status ?? "in_progress"
+				status,
+				...detail === void 0 ? {} : { detail }
 			});
+			if (status === "completed" || status === "failed") {
+				tracker.calls.delete(update.toolCallId);
+				tracker.terminal.add(update.toolCallId);
+			} else tracker.calls.set(update.toolCallId, state);
 			return;
+		}
 		default: return;
 	}
 }
@@ -412,6 +659,7 @@ async function openAcpConversation(spec, request) {
 			return Promise.resolve();
 		}
 		if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+			if (turn !== void 0 && isToolCallTerminal(turn.request, update.toolCallId)) return Promise.resolve();
 			if (update.status === "completed" || update.status === "failed") executions.delete(update.toolCallId);
 			else if (turn !== void 0 && update.kind === "execute") executions.add(update.toolCallId);
 		}
@@ -592,7 +840,7 @@ async function openAcpConversation(spec, request) {
 		let effortPlan;
 		if (options?.model !== void 0) {
 			const value = variant ?? request.model;
-			const issue = advertisedIssue(advertised, options.model, value);
+			const issue = advertisedIssue(advertised, options.model, value, spec.isCatalogModel);
 			if (issue !== void 0) selectionError(`model: ${issue}`);
 			modelPlan = {
 				id: options.model,
@@ -602,8 +850,10 @@ async function openAcpConversation(spec, request) {
 		else if (!modelViaArgv) selectionError("no model selector or model arguments are configured");
 		if (request.reasoningEffort !== void 0 && variant === void 0) {
 			if (options?.effort !== void 0) {
-				const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort);
-				if (issue !== void 0) selectionError(`effort: ${issue}`);
+				if (modelPlan === void 0) {
+					const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort);
+					if (issue !== void 0) selectionError(`effort: ${issue}`);
+				}
 				effortPlan = {
 					id: options.effort,
 					value: request.reasoningEffort
@@ -644,6 +894,8 @@ async function openAcpConversation(spec, request) {
 			advertisedOptions = result.configOptions;
 			receiveModes(result.configOptions);
 			if (effortPlan !== void 0) {
+				const offeredEffortIssue = advertisedIssue(advertisedOptions, effortPlan.id, effortPlan.value);
+				if (offeredEffortIssue !== void 0) selectionError(`effort: ${offeredEffortIssue}`);
 				const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
 					sessionId: current,
 					configId: effortPlan.id,
@@ -679,6 +931,11 @@ async function openAcpConversation(spec, request) {
 			...baseReceipt,
 			completed: completedPlan
 		});
+		if (spec.modelsFromAcpConfigOptions === true && Array.isArray(advertisedOptions)) try {
+			spec.onModels?.({ configOptions: advertisedOptions });
+		} catch (error) {
+			spec.warn(`${spec.displayName} model catalog observer failed`, error);
+		}
 	} catch (error) {
 		try {
 			await close();
@@ -880,6 +1137,7 @@ async function openAcpConversation(spec, request) {
 			} finally {
 				active = void 0;
 				executions.clear();
+				clearToolCallState(turn);
 				if (timer !== void 0) clearTimeout(timer);
 				if (listening) turn.signal.removeEventListener("abort", onAbort);
 			}
@@ -1085,21 +1343,104 @@ function resolveAgyCatalogFile(configured, options = {}) {
 	return existsSync(fallback) ? fallback : void 0;
 }
 /**
-* Normalize an ACP `models` catalog from session/new or session/load into route rows.
+* Normalize a live ACP catalog into route rows. `value` is either the `models` object advertised by
+* session/new / resume / load, or `{ configOptions }` captured after startup model selection from agents (such as ZCode)
+* that publish their model directory only as a `configOptions` model selector.
+* @param value - raw ACP `models` object or a `configOptions` snapshot wrapper.
+* @param fallback - configured route rows used for policy and unchanged defaults.
+* @param options - selector ids used when reading a `configOptions` snapshot.
+* @returns normalized rows, or undefined when the agent advertised no usable model.
+*/
+function acpModelsFromSession(value, fallback, options = {}) {
+	if (!record(value)) return void 0;
+	if (Array.isArray(value.availableModels)) return acpModelsFromAvailable(value.availableModels, fallback, text(value.currentModelId));
+	if (Array.isArray(value.configOptions)) return acpModelsFromConfigOptions(value.configOptions, fallback, options);
+}
+/**
+* Read the ordered model membership from a ZCode `provider_config.json` document. Enabled provider rules list
+* their models in `config.modelOrder` (display order) followed by `config.personalModelIds` (the selected set),
+* which is the same additive shape cc-switch writes when its ZCode provider is saved. Disabled rules and rules
+* without a provider id are ignored. Returns undefined when the document contains no enabled provider rule.
+* @param value - parsed `provider_config.json` value.
+* @returns provider/model membership ordered like the cc-switch model list, or undefined when not a provider config.
+*/
+function acpCatalogSelectionFromProviderConfig(value) {
+	if (!record(value) || !record(value.config)) return void 0;
+	const ruleContainer = record(value.config.providerConfigRules) ? value.config.providerConfigRules : void 0;
+	if (ruleContainer === void 0 || !Array.isArray(ruleContainer.providerRules)) return void 0;
+	const providers = [];
+	const seenProviders = /* @__PURE__ */ new Set();
+	for (const raw of ruleContainer.providerRules) {
+		if (!record(raw) || raw.enabled === false) continue;
+		const providerId = text(raw.providerId);
+		if (providerId === void 0 || seenProviders.has(providerId)) continue;
+		const config = record(raw.config) ? raw.config : void 0;
+		const models = [];
+		const seenModels = /* @__PURE__ */ new Set();
+		for (const key of ["modelOrder", "personalModelIds"]) {
+			const list = config?.[key];
+			if (!Array.isArray(list)) continue;
+			for (const entry of list) {
+				const modelId = text(entry);
+				if (modelId === void 0 || seenModels.has(modelId)) continue;
+				seenModels.add(modelId);
+				models.push(modelId);
+			}
+		}
+		seenProviders.add(providerId);
+		providers.push({
+			providerId,
+			models
+		});
+	}
+	return providers.length > 0 ? { providers } : void 0;
+}
+/**
+* Keep only the live ACP rows configured for the selected providers, in configured order. Rows are matched by the
+* exact `providerId\modelId` value the adapter accepts. Names become the configured model ids (as cc-switch lists
+* them); the first selected row is the default. Returns undefined when none of the configured models is advertised.
+* @param rows - rows derived from the ACP live snapshot.
+* @param selection - ordered provider/model membership from `acpCatalogSelectionFromProviderConfig`.
+* @returns selected rows with the first marked default, or undefined when the intersection is empty.
+*/
+function acpModelsForSelection(rows, selection) {
+	const advertised = new Map(rows.map((row) => [row.id, row]));
+	const selected = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const provider of selection.providers) for (const modelId of provider.models) {
+		const id = provider.providerId + "\\" + modelId;
+		if (seen.has(id)) continue;
+		const row = advertised.get(id);
+		if (row === void 0) continue;
+		seen.add(id);
+		selected.push({
+			...row,
+			name: modelId,
+			default: false
+		});
+	}
+	if (selected.length === 0) return void 0;
+	return selected.map((row, index) => ({
+		...row,
+		default: index === 0
+	}));
+}
+/**
+* Normalize an ACP catalog from session/new or session/load into route rows.
 * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
 * when it advertises `custom_provider:*` entries (CC Switch configured providers), only those rows are returned so
 * built-in MiniMax models do not pollute the CC Switch-configured list. Unknown models inherit effort, effort default,
 * context, and modality policy from the route's static rows.
-* @param value - raw ACP `models` object.
+* @param availableModels - advertised `availableModels` rows.
 * @param fallback - configured route rows used for policy and unchanged defaults.
+* @param current - advertised `currentModelId`.
 * @returns normalized rows, or undefined when the agent advertised no usable model.
 */
-function acpModelsFromSession(value, fallback) {
-	if (!record(value) || !Array.isArray(value.availableModels)) return void 0;
+function acpModelsFromAvailable(availableModels, fallback, current) {
 	const policy = fallback.find((model) => model.default === true) ?? fallback[0];
 	const parsed = [];
 	const seen = /* @__PURE__ */ new Set();
-	for (const raw of value.availableModels) {
+	for (const raw of availableModels) {
 		if (!record(raw)) continue;
 		const id = text(raw.modelId);
 		if (id === void 0 || seen.has(id)) continue;
@@ -1131,13 +1472,129 @@ function acpModelsFromSession(value, fallback) {
 	const customRows = parsed.filter((entry) => entry.providerId?.startsWith("custom_provider:") === true);
 	const rows = (customRows.length > 0 ? customRows : parsed).map((entry) => entry.row);
 	if (rows.length === 0) return void 0;
-	const current = text(value.currentModelId);
 	const previousDefault = fallback.find((model) => model.default === true)?.id;
 	const suffixOf = (id) => id.slice(id.lastIndexOf("/") + 1).replace(/#.*$/u, "");
 	let defaultId;
 	if (current !== void 0 && rows.some((row) => row.id === current)) defaultId = current;
 	else if (previousDefault !== void 0 && rows.some((row) => row.id === previousDefault)) defaultId = previousDefault;
 	else defaultId = rows.find((row) => suffixOf(row.id) === suffixOf(current ?? previousDefault ?? ""))?.id;
+	defaultId ??= rows[0].id;
+	return rows.map((row) => ({
+		...row,
+		default: row.id === defaultId
+	}));
+}
+/** Flatten a select config option's choices, including ACP grouped option lists, preserving advertised order. */
+function selectChoices(option) {
+	if (!record(option) || option.type !== "select" || !Array.isArray(option.options)) return [];
+	const choices = [];
+	const append = (item) => {
+		if (!record(item)) return;
+		const value = text(item.value);
+		if (value === void 0) return;
+		choices.push({
+			value,
+			name: text(item.name) ?? value
+		});
+	};
+	for (const item of option.options) {
+		if (record(item) && Array.isArray(item.options)) {
+			for (const nested of item.options) append(nested);
+			continue;
+		}
+		append(item);
+	}
+	return choices;
+}
+/**
+* Extract the reasoning efforts an ACP `configOptions` snapshot observed for its currently selected model. These
+* adapters only report thought levels for the selected row, so engines probe each configured model once and merge the
+* observed vocabularies back into the rest of the filtered catalog.
+* @param value - raw ACP snapshot (must carry a `configOptions` array).
+* @param options - selector ids used when reading a `configOptions` snapshot.
+* @returns the selected model id with its observed efforts (an empty list when no effort choices are advertised), or
+* undefined when the snapshot has no selected model to attribute an observation to.
+*/
+function acpObservedReasoning(value, options = {}) {
+	if (!record(value) || !Array.isArray(value.configOptions)) return void 0;
+	const declared = value.configOptions.filter(record);
+	const modelOption = declared.find((option) => option.category === "model") ?? declared.find((option) => option.id === "model");
+	const id = modelOption === void 0 ? void 0 : text(modelOption.currentValue);
+	if (id === void 0) return void 0;
+	const effortOption = options.effortOptionId === void 0 ? declared.find((option) => option.category === "thought_level") : declared.find((option) => option.id === options.effortOptionId);
+	const efforts = [...new Set(selectChoices(effortOption).map((choice) => choice.value))];
+	if (efforts.length === 0) return {
+		id,
+		efforts: []
+	};
+	const observedDefault = text(effortOption?.currentValue);
+	const defaultEffort = observedDefault !== void 0 && efforts.includes(observedDefault) ? observedDefault : void 0;
+	return {
+		id,
+		efforts,
+		...defaultEffort === void 0 ? {} : { defaultEffort }
+	};
+}
+/**
+* Apply reasoning vocabularies learned from earlier probes to matching catalog rows. The current probe's row already
+* carries its own observed vocabulary; rows for the other configured models receive what their own probes reported.
+* @param rows - live rows from the current ACP snapshot.
+* @param observed - learned reasoning choices keyed by full `providerId\modelId` id.
+* @returns rows with matching learned efforts and default effort applied.
+*/
+function acpModelsWithObservedReasoning(rows, observed) {
+	return rows.map((row) => {
+		const learned = observed.get(row.id);
+		if (learned === void 0) return row;
+		const { defaultEffort: _discarded, ...rest } = row;
+		return {
+			...rest,
+			efforts: [...learned.efforts],
+			...learned.defaultEffort === void 0 ? {} : { defaultEffort: learned.defaultEffort }
+		};
+	});
+}
+/**
+* Derive route rows from an ACP `configOptions` snapshot. Some adapters (ZCode 0.91.0) never publish
+* `models.availableModels`: the complete directory appears only in the model selector echoed after the session has been
+* materialized. Only the currently selected model has observed effort choices; other unknown rows declare no effort so
+* DSH never sends a level the model does not accept. Static rows still supply names, context, modality, and effort policy.
+*/
+function acpModelsFromConfigOptions(options, fallback, catalogOptions) {
+	const declared = options.filter(record);
+	const modelOption = declared.find((option) => option.category === "model") ?? declared.find((option) => option.id === "model");
+	const choices = selectChoices(modelOption);
+	if (choices.length === 0) return void 0;
+	const policy = fallback.find((model) => model.default === true) ?? fallback[0];
+	const current = modelOption === void 0 ? void 0 : text(modelOption.currentValue);
+	const effortOption = catalogOptions.effortOptionId === void 0 ? declared.find((option) => option.category === "thought_level") : declared.find((option) => option.id === catalogOptions.effortOptionId);
+	const observedEfforts = [...new Set(selectChoices(effortOption).map((choice) => choice.value))];
+	const observedDefault = text(effortOption?.currentValue);
+	const rows = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const choice of choices) {
+		if (seen.has(choice.value)) continue;
+		seen.add(choice.value);
+		const known = fallback.find((model) => model.id === choice.value);
+		const observed = choice.value === current && observedEfforts.length > 0;
+		const efforts = observed ? observedEfforts : [...known?.efforts ?? []];
+		const preferredEffort = observed ? observedDefault ?? known?.defaultEffort : known?.defaultEffort;
+		const defaultEffort = preferredEffort !== void 0 && efforts.includes(preferredEffort) ? preferredEffort : void 0;
+		const contextWindow = known?.contextWindow ?? policy?.contextWindow;
+		rows.push({
+			id: choice.value,
+			name: choice.name,
+			default: false,
+			...contextWindow === void 0 ? {} : { contextWindow },
+			efforts,
+			...defaultEffort === void 0 ? {} : { defaultEffort },
+			inputModalities: [...known?.inputModalities ?? policy?.inputModalities ?? ["text"]]
+		});
+	}
+	const previousDefault = policy?.id;
+	let defaultId;
+	if (current !== void 0 && rows.some((row) => row.id === current)) defaultId = current;
+	else if (previousDefault !== void 0 && rows.some((row) => row.id === previousDefault)) defaultId = previousDefault;
 	defaultId ??= rows[0].id;
 	return rows.map((row) => ({
 		...row,
@@ -1183,7 +1640,9 @@ const Config = z.object({
 	command: z.string().min(1).required().description("Executable started for each session's conversation."),
 	modelCatalogFile: z.string().min(1).description("Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback."),
 	modelsFromAcp: z.boolean().default(false).description("Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback."),
-	modelCatalogWatchFile: z.string().min(1).description("Local file whose changes trigger a new ACP models.availableModels probe; ~ expands to the home directory."),
+	modelsFromAcpConfigOptions: z.boolean().default(false).description("Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback."),
+	modelCatalogSelectionFile: z.string().min(1).description("ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised."),
+	modelCatalogWatchFile: z.string().min(1).description("Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory."),
 	unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description("Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route."),
 	args: z.array(z.string()).default([]).description("Arguments of the executable."),
 	modelArgs: z.union([z.object({
@@ -1337,6 +1796,8 @@ function apply(ctx, config) {
 			effort: resolved.modelArgs.effort ?? []
 		} },
 		...resolved.configOptions === void 0 ? {} : { configOptions: resolved.configOptions },
+		...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
+		...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true ? { isCatalogModel: (value) => liveModels !== void 0 && visible(liveModels).some((model) => model.id === value) } : {},
 		...resolved.authenticate === void 0 ? {} : { authenticate: resolved.authenticate },
 		resume: resolved.resume,
 		startTimeoutMs: resolved.startTimeoutMs,
@@ -1374,15 +1835,59 @@ function apply(ctx, config) {
 		open: (request) => openAcpConversation(spec, request)
 	});
 	if (catalogFile !== void 0 || autoCatalog) watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes);
-	if (resolved.modelsFromAcp === true) {
+	if (resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true) {
 		const entry = Object.entries(resolved.routes)[0];
 		if (entry !== void 0) {
 			const [providerName, primary] = entry;
-			const watchFile = resolved.modelCatalogWatchFile === void 0 ? void 0 : expandCatalogPath(resolved.modelCatalogWatchFile);
+			const selectionFile = resolved.modelCatalogSelectionFile === void 0 ? void 0 : expandCatalogPath(resolved.modelCatalogSelectionFile);
+			const watchFile = resolved.modelCatalogWatchFile !== void 0 ? expandCatalogPath(resolved.modelCatalogWatchFile) : selectionFile;
+			let reportedSelectionIssue = false;
+			let polledSource;
+			const readSource = () => {
+				if (selectionFile === void 0) return void 0;
+				try {
+					return readFileSync(selectionFile, "utf8");
+				} catch {
+					return;
+				}
+			};
+			const readSelection = () => {
+				if (selectionFile === void 0) return void 0;
+				let selection;
+				try {
+					const source = readFileSync(selectionFile, "utf8");
+					polledSource = source;
+					selection = acpCatalogSelectionFromProviderConfig(JSON.parse(source));
+				} catch (error) {
+					polledSource = readSource();
+					if (!reportedSelectionIssue) {
+						reportedSelectionIssue = true;
+						const errorCode = typeof error?.code === "string" ? error.code : error instanceof Error ? error.name : "unknown";
+						ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not read model selection ${selectionFile}: ${errorCode}`);
+					}
+					return;
+				}
+				if (selection === void 0) {
+					if (!reportedSelectionIssue) {
+						reportedSelectionIssue = true;
+						ctx.logger.warn(`harness-engine-acp "${resolved.engine}": ${selectionFile} has no enabled provider model rules; keeping the current catalog`);
+					}
+					return;
+				}
+				return selection;
+			};
 			let lastCatalogKey = modelCatalogKey(primary.models);
+			const observedReasoning = /* @__PURE__ */ new Map();
+			let stagedDerived;
+			let stageSelectionKey;
+			let discovering = false;
 			let repairingDefault = false;
+			let repairPending = false;
 			const repairStaleDefault = () => {
-				if (repairingDefault) return;
+				if (repairingDefault) {
+					repairPending = true;
+					return;
+				}
 				try {
 					const service = ctx.get("agentDefaultModel");
 					const current = service?.currentSelection?.();
@@ -1399,26 +1904,67 @@ function apply(ctx, config) {
 						...chosen.defaultEffort === void 0 ? {} : { reasoningEffort: chosen.defaultEffort }
 					})).then(() => {
 						repairingDefault = false;
+						if (disposed) return;
 						for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
+						if (repairPending) {
+							repairPending = false;
+							repairStaleDefault();
+						}
 					}, (error) => {
 						repairingDefault = false;
-						ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not repair stale default model: %o`, error);
+						repairPending = false;
+						if (!disposed) ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not repair stale default model: %o`, error);
 					});
 				} catch (error) {
 					repairingDefault = false;
+					repairPending = false;
 					ctx.logger.warn(`harness-engine-acp "${resolved.engine}": could not inspect the default model: %o`, error);
 				}
 			};
-			const ingest = (raw) => {
-				if (disposed) return;
-				const derived = acpModelsFromSession(raw, primary.models);
-				if (derived === void 0) return;
+			const publish = (input) => {
+				let derived = input;
+				if (selectionFile !== void 0) {
+					const selection = readSelection();
+					if (selection === void 0) return;
+					if (selection.providers.reduce((count, provider) => count + provider.models.length, 0) === 0) {
+						if (!reportedSelectionIssue) {
+							reportedSelectionIssue = true;
+							ctx.logger.warn(`harness-engine-acp "${resolved.engine}": ${selectionFile} has no configured models; keeping the current catalog`);
+						}
+						return;
+					}
+					const selected = acpModelsForSelection(acpModelsWithObservedReasoning(derived, observedReasoning), selection);
+					if (selected === void 0) {
+						if (!reportedSelectionIssue) {
+							reportedSelectionIssue = true;
+							ctx.logger.warn(`harness-engine-acp "${resolved.engine}": none of the models in ${selectionFile} is advertised by the live ACP catalog; keeping the current catalog`);
+						}
+						return;
+					}
+					reportedSelectionIssue = false;
+					derived = selected;
+				}
 				liveModels = derived.map(toModelConfig);
 				repairStaleDefault();
 				const next = modelCatalogKey(liveModels);
 				if (next === lastCatalogKey) return;
 				lastCatalogKey = next;
 				for (const provider of Object.keys(routes)) ctx.emit("llm/models-updated", provider);
+			};
+			const ingest = (raw) => {
+				if (disposed) return;
+				const catalogOptions = resolved.configOptions?.effort === void 0 ? {} : { effortOptionId: resolved.configOptions.effort };
+				const derived = acpModelsFromSession(raw, primary.models, catalogOptions);
+				if (derived === void 0) return;
+				if (selectionFile !== void 0) {
+					const observed = acpObservedReasoning(raw, catalogOptions);
+					if (observed !== void 0) observedReasoning.set(observed.id, observed);
+				}
+				if (discovering) {
+					stagedDerived = derived;
+					return;
+				}
+				publish(derived);
 			};
 			let disposed = false;
 			let probing = false;
@@ -1436,25 +1982,76 @@ function apply(ctx, config) {
 				pending = false;
 				const controller = new AbortController();
 				activeProbe = controller;
-				const request = {
-					provider: providerName,
-					model: liveModels?.[0]?.id ?? primary.models[0]?.id ?? "probe",
-					cwd: process.cwd(),
-					env: { ...primary.env },
-					signal: controller.signal
-				};
-				openAcpConversation({
+				const cycleSelection = readSelection();
+				const configuredSeeds = (cycleSelection?.providers ?? []).flatMap((provider) => provider.models.map((modelId) => provider.providerId + "\\" + modelId));
+				const seeds = [...new Set([
+					...configuredSeeds,
+					...(liveModels ?? []).map((model) => model.id),
+					...primary.models.map((model) => model.id),
+					"probe"
+				])];
+				const configuredIds = new Set(configuredSeeds);
+				const probeSpec = {
 					...spec,
+					isCatalogModel: (value) => configuredIds.has(value) || spec.isCatalogModel?.(value) === true,
 					onModels: (raw) => {
 						ingest(raw);
-						controller.abort();
+						if (raw !== null && typeof raw === "object" && Array.isArray(Reflect.get(raw, "availableModels"))) controller.abort();
 					}
-				}, request).then((conversation) => conversation.close(), (error) => {
-					if (controller.signal.aborted) return;
-					ctx.logger.warn(`harness-engine-acp "${resolved.engine}": live model probe failed: %o`, error);
-				}).finally(() => {
+				};
+				stagedDerived = void 0;
+				stageSelectionKey = cycleSelection === void 0 ? void 0 : JSON.stringify(cycleSelection);
+				discovering = selectionFile !== void 0;
+				const runSeed = async (seed) => {
+					const request = {
+						provider: providerName,
+						model: seed,
+						cwd: process.cwd(),
+						env: { ...primary.env },
+						signal: controller.signal
+					};
+					try {
+						await (await openAcpConversation(probeSpec, request)).close();
+						return controller.signal.aborted ? "aborted" : "ok";
+					} catch (error) {
+						if (controller.signal.aborted) return "aborted";
+						const message = error instanceof Error ? error.message : String(error);
+						if (message.includes(" model selection failed: ") || message.includes(" failed during model selection")) return "model-selection";
+						ctx.logger.warn(`harness-engine-acp "${resolved.engine}": live model probe failed: %o`, error);
+						return "error";
+					}
+				};
+				const run = async () => {
+					if (configuredSeeds.length > 0) {
+						let learnedAny = false;
+						for (const seed of configuredSeeds) {
+							const attempt = await runSeed(seed);
+							if (attempt === "aborted") return;
+							if (attempt === "ok") learnedAny = true;
+						}
+						if (learnedAny) return;
+					}
+					for (const seed of seeds) {
+						if (configuredIds.has(seed)) continue;
+						const attempt = await runSeed(seed);
+						if (attempt === "ok" || attempt === "aborted" || attempt === "error") return;
+					}
+				};
+				run().finally(() => {
 					if (activeProbe === controller) activeProbe = void 0;
 					probing = false;
+					discovering = false;
+					const interrupted = pending;
+					const staged = stagedDerived;
+					stagedDerived = void 0;
+					if (!disposed && !interrupted && staged !== void 0) if (selectionFile === void 0) publish(staged);
+					else {
+						const latest = readSelection();
+						if ((latest === void 0 ? void 0 : JSON.stringify(latest)) !== stageSelectionKey) pending = true;
+						else if (latest !== void 0) publish(staged);
+					}
+					stageSelectionKey = void 0;
+					if (!disposed) repairStaleDefault();
 					if (pending) {
 						pending = false;
 						probe();
@@ -1468,25 +2065,82 @@ function apply(ctx, config) {
 					probe();
 				}, 300);
 			};
-			if (watchFile !== void 0) try {
-				watcher = watch(dirname(watchFile), { persistent: false }, (_event, filename) => {
-					if (filename != null && basename(filename.toString()) !== basename(watchFile)) return;
-					schedule();
-				});
-				watcher.on("error", (error) => {
-					ctx.logger.warn(`harness-engine-acp "${resolved.engine}": stopped watching ${watchFile}: %o`, error);
-					try {
-						watcher?.close();
-					} catch {}
+			let watchRetry;
+			let watchRetried = false;
+			let watchWarningReported = false;
+			const startWatching = () => {
+				if (disposed || watcher !== void 0 || watchFile === void 0) return;
+				if (watchRetry !== void 0) {
+					clearTimeout(watchRetry);
+					watchRetry = void 0;
+				}
+				const watchDir = dirname(watchFile);
+				if (!existsSync(watchDir)) {
+					watchRetried = true;
+					watchRetry = setTimeout(startWatching, 1e3);
+					watchRetry.unref?.();
+					return;
+				}
+				try {
+					watcher = watch(watchDir, { persistent: false }, (_event, filename) => {
+						if (filename != null && basename(filename.toString()) !== basename(watchFile)) return;
+						schedule();
+					});
+					watchWarningReported = false;
+					watcher.on("error", (error) => {
+						if (!watchWarningReported) {
+							watchWarningReported = true;
+							ctx.logger.warn(`harness-engine-acp "${resolved.engine}": stopped watching ${watchFile}: %o`, error);
+						}
+						try {
+							watcher?.close();
+						} catch {}
+						watcher = void 0;
+						if (!disposed) {
+							watchRetried = true;
+							watchRetry = setTimeout(startWatching, 1e3);
+							watchRetry.unref?.();
+						}
+					});
+					if (watchRetried) {
+						watchRetried = false;
+						schedule();
+					}
+				} catch (error) {
 					watcher = void 0;
-				});
-			} catch (error) {
-				ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error);
+					if (!watchWarningReported) {
+						watchWarningReported = true;
+						ctx.logger.warn(`harness-engine-acp "${resolved.engine}": not watching ${watchFile}: %o`, error);
+					}
+					watchRetried = true;
+					watchRetry = setTimeout(startWatching, 1e3);
+					watchRetry.unref?.();
+				}
+			};
+			if (watchFile !== void 0) startWatching();
+			let sourcePoll;
+			if (selectionFile !== void 0) {
+				sourcePoll = setInterval(() => {
+					if (disposed) return;
+					const next = readSource();
+					if (next === polledSource) return;
+					polledSource = next;
+					schedule();
+				}, 1e3);
+				sourcePoll.unref?.();
 			}
 			ctx.effect(() => () => {
 				disposed = true;
 				pending = false;
+				discovering = false;
+				stagedDerived = void 0;
+				stageSelectionKey = void 0;
+				repairPending = false;
 				if (timer !== void 0) clearTimeout(timer);
+				if (watchRetry !== void 0) clearTimeout(watchRetry);
+				if (sourcePoll !== void 0) clearInterval(sourcePoll);
+				sourcePoll = void 0;
+				watchRetry = void 0;
 				try {
 					watcher?.close();
 				} catch {}

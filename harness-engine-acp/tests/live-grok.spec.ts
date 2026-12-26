@@ -57,7 +57,7 @@ it.runIf(executable !== undefined && executable !== '')('real Grok streams a rea
     authenticate: { methodId: 'grok.com' }, resume: ['resume', 'load'],
     permission: { presets: { 'workspace-write': 'allow', 'danger-full-access': 'allow' }, fallback: 'allow' },
     routes: { 'grok-build': { displayName: 'Grok Build', models: [{
-      id: 'grok-4.7', name: 'Grok 4.7', contextWindow: 256000,
+      id: 'grok-4.7', name: 'Grok 4.7', contextWindow: 500000,
       inputModalities: ['text', 'image'], efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high',
     }] } },
   })

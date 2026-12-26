@@ -27,8 +27,12 @@ export interface AcpConversationSpec {
         readonly effort?: string;
     };
     readonly discoverModel?: boolean;
-    /** Receives the agent's advertised `models` catalog from session/new, resume, or load. */
+    /** Receives the agent's advertised `models` catalog from session/new, resume, or load; with `modelsFromAcpConfigOptions`, also the final `{ configOptions }` snapshot after startup model selection. */
     readonly onModels?: (models: unknown) => void;
+    /** Submit the final startup `configOptions` snapshot to `onModels` for agents that advertise models only as a model config option. */
+    readonly modelsFromAcpConfigOptions?: boolean;
+    /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */
+    readonly isCatalogModel?: (value: string) => boolean;
     /** Authentication method used when the agent answers `auth_required`. */
     readonly authenticate?: {
         readonly methodId: string;
@@ -115,6 +119,11 @@ export declare function conversationArgv(spec: AcpConversationSpec, model: strin
  * @returns the terminal outcome; an unknown future reason is a failure, never a completion.
  */
 export declare function stopOutcome(reason: StopReason, displayName: string): HarnessEngineTurnOutcome;
+/**
+ * Drop the accumulated and terminal tool call facts of a turn whose prompt settled.
+ * @param request - the finished turn.
+ */
+export declare function clearToolCallState(request: HarnessEngineTurnRequest): void;
 /**
  * Forward one session update of the active turn as an engine event.
  * @param update - the ACP session update.

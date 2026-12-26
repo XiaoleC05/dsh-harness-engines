@@ -206,22 +206,109 @@ export function resolveAgyCatalogFile(configured, options = {}) {
     return existsSync(fallback) ? fallback : undefined;
 }
 /**
- * Normalize an ACP `models` catalog from session/new or session/load into route rows.
+ * Normalize a live ACP catalog into route rows. `value` is either the `models` object advertised by
+ * session/new / resume / load, or `{ configOptions }` captured after startup model selection from agents (such as ZCode)
+ * that publish their model directory only as a `configOptions` model selector.
+ * @param value - raw ACP `models` object or a `configOptions` snapshot wrapper.
+ * @param fallback - configured route rows used for policy and unchanged defaults.
+ * @param options - selector ids used when reading a `configOptions` snapshot.
+ * @returns normalized rows, or undefined when the agent advertised no usable model.
+ */
+export function acpModelsFromSession(value, fallback, options = {}) {
+    if (!record(value))
+        return undefined;
+    if (Array.isArray(value.availableModels))
+        return acpModelsFromAvailable(value.availableModels, fallback, text(value.currentModelId));
+    if (Array.isArray(value.configOptions))
+        return acpModelsFromConfigOptions(value.configOptions, fallback, options);
+    return undefined;
+}
+/**
+ * Read the ordered model membership from a ZCode `provider_config.json` document. Enabled provider rules list
+ * their models in `config.modelOrder` (display order) followed by `config.personalModelIds` (the selected set),
+ * which is the same additive shape cc-switch writes when its ZCode provider is saved. Disabled rules and rules
+ * without a provider id are ignored. Returns undefined when the document contains no enabled provider rule.
+ * @param value - parsed `provider_config.json` value.
+ * @returns provider/model membership ordered like the cc-switch model list, or undefined when not a provider config.
+ */
+export function acpCatalogSelectionFromProviderConfig(value) {
+    if (!record(value) || !record(value.config))
+        return undefined;
+    const ruleContainer = record(value.config.providerConfigRules) ? value.config.providerConfigRules : undefined;
+    if (ruleContainer === undefined || !Array.isArray(ruleContainer.providerRules))
+        return undefined;
+    const providers = [];
+    const seenProviders = new Set();
+    for (const raw of ruleContainer.providerRules) {
+        if (!record(raw) || raw.enabled === false)
+            continue;
+        const providerId = text(raw.providerId);
+        if (providerId === undefined || seenProviders.has(providerId))
+            continue;
+        const config = record(raw.config) ? raw.config : undefined;
+        const models = [];
+        const seenModels = new Set();
+        for (const key of ['modelOrder', 'personalModelIds']) {
+            const list = config?.[key];
+            if (!Array.isArray(list))
+                continue;
+            for (const entry of list) {
+                const modelId = text(entry);
+                if (modelId === undefined || seenModels.has(modelId))
+                    continue;
+                seenModels.add(modelId);
+                models.push(modelId);
+            }
+        }
+        seenProviders.add(providerId);
+        providers.push({ providerId, models });
+    }
+    return providers.length > 0 ? { providers } : undefined;
+}
+/**
+ * Keep only the live ACP rows configured for the selected providers, in configured order. Rows are matched by the
+ * exact `providerId\modelId` value the adapter accepts. Names become the configured model ids (as cc-switch lists
+ * them); the first selected row is the default. Returns undefined when none of the configured models is advertised.
+ * @param rows - rows derived from the ACP live snapshot.
+ * @param selection - ordered provider/model membership from `acpCatalogSelectionFromProviderConfig`.
+ * @returns selected rows with the first marked default, or undefined when the intersection is empty.
+ */
+export function acpModelsForSelection(rows, selection) {
+    const advertised = new Map(rows.map(row => [row.id, row]));
+    const selected = [];
+    const seen = new Set();
+    for (const provider of selection.providers) {
+        for (const modelId of provider.models) {
+            const id = provider.providerId + '\\' + modelId;
+            if (seen.has(id))
+                continue;
+            const row = advertised.get(id);
+            if (row === undefined)
+                continue;
+            seen.add(id);
+            selected.push({ ...row, name: modelId, default: false });
+        }
+    }
+    if (selected.length === 0)
+        return undefined;
+    return selected.map((row, index) => ({ ...row, default: index === 0 }));
+}
+/**
+ * Normalize an ACP catalog from session/new or session/load into route rows.
  * MiniMax's extension carries per-model context and effort metadata under `_meta['minimax-code/model']`;
  * when it advertises `custom_provider:*` entries (CC Switch configured providers), only those rows are returned so
  * built-in MiniMax models do not pollute the CC Switch-configured list. Unknown models inherit effort, effort default,
  * context, and modality policy from the route's static rows.
- * @param value - raw ACP `models` object.
+ * @param availableModels - advertised `availableModels` rows.
  * @param fallback - configured route rows used for policy and unchanged defaults.
+ * @param current - advertised `currentModelId`.
  * @returns normalized rows, or undefined when the agent advertised no usable model.
  */
-export function acpModelsFromSession(value, fallback) {
-    if (!record(value) || !Array.isArray(value.availableModels))
-        return undefined;
+function acpModelsFromAvailable(availableModels, fallback, current) {
     const policy = fallback.find(model => model.default === true) ?? fallback[0];
     const parsed = [];
     const seen = new Set();
-    for (const raw of value.availableModels) {
+    for (const raw of availableModels) {
         if (!record(raw))
             continue;
         const id = text(raw.modelId);
@@ -260,7 +347,6 @@ export function acpModelsFromSession(value, fallback) {
     const rows = (customRows.length > 0 ? customRows : parsed).map(entry => entry.row);
     if (rows.length === 0)
         return undefined;
-    const current = text(value.currentModelId);
     const previousDefault = fallback.find(model => model.default === true)?.id;
     const suffixOf = (id) => id.slice(id.lastIndexOf('/') + 1).replace(/#.*$/u, '');
     let defaultId;
@@ -270,6 +356,133 @@ export function acpModelsFromSession(value, fallback) {
         defaultId = previousDefault;
     else
         defaultId = rows.find(row => suffixOf(row.id) === suffixOf(current ?? previousDefault ?? ''))?.id;
+    defaultId ??= rows[0].id;
+    return rows.map(row => ({ ...row, default: row.id === defaultId }));
+}
+/** Flatten a select config option's choices, including ACP grouped option lists, preserving advertised order. */
+function selectChoices(option) {
+    if (!record(option) || option.type !== 'select' || !Array.isArray(option.options))
+        return [];
+    const choices = [];
+    const append = (item) => {
+        if (!record(item))
+            return;
+        const value = text(item.value);
+        if (value === undefined)
+            return;
+        choices.push({ value, name: text(item.name) ?? value });
+    };
+    for (const item of option.options) {
+        if (record(item) && Array.isArray(item.options)) {
+            for (const nested of item.options)
+                append(nested);
+            continue;
+        }
+        append(item);
+    }
+    return choices;
+}
+/**
+ * Extract the reasoning efforts an ACP `configOptions` snapshot observed for its currently selected model. These
+ * adapters only report thought levels for the selected row, so engines probe each configured model once and merge the
+ * observed vocabularies back into the rest of the filtered catalog.
+ * @param value - raw ACP snapshot (must carry a `configOptions` array).
+ * @param options - selector ids used when reading a `configOptions` snapshot.
+ * @returns the selected model id with its observed efforts (an empty list when no effort choices are advertised), or
+ * undefined when the snapshot has no selected model to attribute an observation to.
+ */
+export function acpObservedReasoning(value, options = {}) {
+    if (!record(value) || !Array.isArray(value.configOptions))
+        return undefined;
+    const declared = value.configOptions.filter(record);
+    const modelOption = declared.find(option => option.category === 'model') ?? declared.find(option => option.id === 'model');
+    const id = modelOption === undefined ? undefined : text(modelOption.currentValue);
+    if (id === undefined)
+        return undefined;
+    const effortOption = options.effortOptionId === undefined
+        ? declared.find(option => option.category === 'thought_level')
+        : declared.find(option => option.id === options.effortOptionId);
+    const efforts = [...new Set(selectChoices(effortOption).map(choice => choice.value))];
+    if (efforts.length === 0)
+        return { id, efforts: [] };
+    const observedDefault = text(effortOption?.currentValue);
+    const defaultEffort = observedDefault !== undefined && efforts.includes(observedDefault) ? observedDefault : undefined;
+    return {
+        id,
+        efforts,
+        ...(defaultEffort === undefined ? {} : { defaultEffort }),
+    };
+}
+/**
+ * Apply reasoning vocabularies learned from earlier probes to matching catalog rows. The current probe's row already
+ * carries its own observed vocabulary; rows for the other configured models receive what their own probes reported.
+ * @param rows - live rows from the current ACP snapshot.
+ * @param observed - learned reasoning choices keyed by full `providerId\modelId` id.
+ * @returns rows with matching learned efforts and default effort applied.
+ */
+export function acpModelsWithObservedReasoning(rows, observed) {
+    return rows.map(row => {
+        const learned = observed.get(row.id);
+        if (learned === undefined)
+            return row;
+        const { defaultEffort: _discarded, ...rest } = row;
+        return {
+            ...rest,
+            efforts: [...learned.efforts],
+            ...(learned.defaultEffort === undefined ? {} : { defaultEffort: learned.defaultEffort }),
+        };
+    });
+}
+/**
+ * Derive route rows from an ACP `configOptions` snapshot. Some adapters (ZCode 0.91.0) never publish
+ * `models.availableModels`: the complete directory appears only in the model selector echoed after the session has been
+ * materialized. Only the currently selected model has observed effort choices; other unknown rows declare no effort so
+ * DSH never sends a level the model does not accept. Static rows still supply names, context, modality, and effort policy.
+ */
+function acpModelsFromConfigOptions(options, fallback, catalogOptions) {
+    const declared = options.filter(record);
+    const modelOption = declared.find(option => option.category === 'model') ?? declared.find(option => option.id === 'model');
+    const choices = selectChoices(modelOption);
+    if (choices.length === 0)
+        return undefined;
+    const policy = fallback.find(model => model.default === true) ?? fallback[0];
+    const current = modelOption === undefined ? undefined : text(modelOption.currentValue);
+    const effortOption = catalogOptions.effortOptionId === undefined
+        ? declared.find(option => option.category === 'thought_level')
+        : declared.find(option => option.id === catalogOptions.effortOptionId);
+    const observedEfforts = [...new Set(selectChoices(effortOption).map(choice => choice.value))];
+    const observedDefault = text(effortOption?.currentValue);
+    const rows = [];
+    const seen = new Set();
+    for (const choice of choices) {
+        if (seen.has(choice.value))
+            continue;
+        seen.add(choice.value);
+        const known = fallback.find(model => model.id === choice.value);
+        // Effort options follow the selected model: they describe only the row that is current in this snapshot.
+        const observed = choice.value === current && observedEfforts.length > 0;
+        const efforts = observed ? observedEfforts : [...known?.efforts ?? []];
+        const preferredEffort = observed ? observedDefault ?? known?.defaultEffort : known?.defaultEffort;
+        const defaultEffort = preferredEffort !== undefined && efforts.includes(preferredEffort) ? preferredEffort : undefined;
+        // Context follows the same exact-row-then-default-policy precedence as modalities. ZCode advertises a single
+        // shared context window through the route's default row; dropping the policy fallback made every live row windowless.
+        const contextWindow = known?.contextWindow ?? policy?.contextWindow;
+        rows.push({
+            id: choice.value,
+            name: choice.name,
+            default: false,
+            ...contextWindow === undefined ? {} : { contextWindow },
+            efforts,
+            ...defaultEffort === undefined ? {} : { defaultEffort },
+            inputModalities: [...known?.inputModalities ?? policy?.inputModalities ?? ['text']],
+        });
+    }
+    const previousDefault = policy?.id;
+    let defaultId;
+    if (current !== undefined && rows.some(row => row.id === current))
+        defaultId = current;
+    else if (previousDefault !== undefined && rows.some(row => row.id === previousDefault))
+        defaultId = previousDefault;
     defaultId ??= rows[0].id;
     return rows.map(row => ({ ...row, default: row.id === defaultId }));
 }

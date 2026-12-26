@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Group from '@deepseek-ai/cordis-plugin-group'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -28,7 +28,7 @@ interface Rig {
   readonly ctx: Context
   readonly state: string
   readonly engine: { dispose(): Promise<void> }
-  create(id: string, effort?: string): Promise<AgentHandle>
+  create(id: string, effort?: string, model?: string): Promise<AgentHandle>
   starts(): string[]
 }
 
@@ -94,11 +94,11 @@ async function rig(options: { env?: Record<string, string>; engine?: Partial<acp
     ctx,
     state,
     engine,
-    create: async (id, effort) => ctx.agents.create({
+    create: async (id, effort, model) => ctx.agents.create({
       sessionId: brandString<SessionId>(id),
       agentOptions: {
         provider: 'mock',
-          model: options.model ?? 'm1',
+          model: model ?? options.model ?? 'm1',
         ...effort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(effort) },
       },
       meta: { cwd: workspace, agentPreset: 'harness-mock' },
@@ -282,9 +282,93 @@ describe('harness ACP engine', () => {
     const calls = allEvents.filter(event => event.type === 'tool/call')
     // Two turns, one engine-owned tool each, recorded beside native assistant blocks instead of inside reasoning.
     expect(calls).toHaveLength(2)
-    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read README.md', engine: 'mock', kind: 'read' }) })
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read README.md', engine: 'mock', kind: 'read', engineName: 'Mock ACP', description: 'Read README.md' }) })
     expect(allEvents.filter(event => event.type === 'tool/result')).toHaveLength(2)
     expect(starts()).toHaveLength(1)
+  })
+
+  it('records structured ACP tool details across tool_call updates', { timeout: TIMEOUT }, async () => {
+    interface ToolResultData {
+      message: { role: string; isError: boolean; content: { type: string; text?: string }[] }
+      meta?: { harnessExternal?: { detail?: Record<string, unknown> } }
+    }
+    const { create } = await rig()
+    const { agent } = await create('acp-tool-details')
+    await send(agent, 'tool-details')
+    const allEvents = await agent.session.readEvents()
+    const calls = allEvents
+      .filter(event => event.type === 'tool/call')
+      .map(event => JSON.parse((event.data as unknown as { arguments: string }).arguments) as Record<string, unknown>)
+    const results = allEvents
+      .filter(event => event.type === 'tool/result')
+      .map(event => event.data as unknown as ToolResultData)
+    const resultOf = (name: string): ToolResultData | undefined =>
+      results.find(result => result.meta?.harnessExternal?.detail?.name === name)
+    const detailOf = (name: string): Record<string, unknown> | undefined => resultOf(name)?.meta?.harnessExternal?.detail
+
+    // Read: rawInput and name come from tool_call; text content, rawOutput, and locations arrive in later updates.
+    expect(calls.find(call => call.tool === 'read_file')).toEqual({
+      action: 'Read src/app.ts', engine: 'mock', kind: 'read', engineName: 'Mock ACP', tool: 'read_file',
+      input: { path: 'src/app.ts' }, description: 'Read src/app.ts',
+    })
+    expect(resultOf('read_file')?.message).toMatchObject({ role: 'tool', isError: false, content: [{ type: 'text', text: 'const a = 1\n[image: image/png]' }] })
+    expect(detailOf('read_file')).toEqual({
+      name: 'read_file', input: { path: 'src/app.ts' },
+      output: 'const a = 1\n[image: image/png]',
+      rawOutput: { lines: 12, text: 'const a = 1' },
+      locations: [{ path: 'src/app.ts', line: 3 }, { path: 'src/index.ts', line: 1 }],
+      description: 'Read src/app.ts',
+    })
+
+    // Edit: diff content becomes native diffs; an omitted oldText is a new file; no output text is invented.
+    expect(resultOf('apply_patch')?.message).toMatchObject({ isError: false, content: [{ type: 'text', text: '已完成' }] })
+    expect(detailOf('apply_patch')).toEqual({
+      name: 'apply_patch', input: { patch: 'const a = 1 -> const a = 2' },
+      diffs: [
+        { path: 'src/app.ts', oldText: 'const a = 1', newText: 'const a = 2' },
+        { path: 'src/new.ts', oldText: null, newText: 'export {}\n' },
+      ],
+      locations: [{ path: 'src/app.ts', line: 1 }],
+      description: 'Edit src/app.ts',
+    })
+
+    // Terminal: only the terminal id is recorded in the description; exit_code is read from rawOutput.
+    expect(resultOf('run_tests')?.message).toMatchObject({ isError: false, content: [{ type: 'text', text: '已完成' }] })
+    expect(detailOf('run_tests')).toEqual({
+      name: 'run_tests', input: { command: 'npm test' }, rawOutput: { exit_code: 0 }, exitCode: 0,
+      description: 'Run tests · 终端 term-42',
+    })
+
+    // Failed: the first line of output becomes the error summary; exitCode comes from rawOutput.
+    expect(resultOf('run_build')?.message).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: 'Build failed: missing module\n    at src/app.ts:1:1' }],
+    })
+    expect(detailOf('run_build')).toEqual({
+      name: 'run_build', input: { command: 'npm run build' },
+      output: 'Build failed: missing module\n    at src/app.ts:1:1',
+      rawOutput: { exitCode: 2, stderr: 'Build failed: missing module' }, exitCode: 2,
+      description: 'Run build', error: 'Build failed: missing module',
+    })
+
+    // Interleaved calls keep separate snapshots; an update without status stays in progress and keeps its own rawInput.
+    expect(detailOf('search_a')).toEqual({
+      name: 'search_a', input: { q: 'alpha' }, output: 'A found', rawOutput: { hits: 2 }, description: 'Check A',
+    })
+    expect(detailOf('search_b')).toEqual({
+      name: 'search_b', input: { q: 'beta' }, output: 'B found', description: 'Check B',
+    })
+
+    // Late updates after completed/failed emit nothing: one result per call and no downgraded persisted status.
+    expect(results.filter(result => result.meta?.harnessExternal?.detail?.name === 'read_file')).toHaveLength(1)
+    expect(results.filter(result => result.meta?.harnessExternal?.detail?.name === 'run_build')).toHaveLength(1)
+    const turn = allEvents.filter(event => event.type === 'plugin:harness/turn').at(-1)?.data as unknown as { tools?: { id: string; title: string; status: string }[] } | undefined
+    expect(turn?.tools).toEqual(expect.arrayContaining([
+      { id: 'det-read', title: 'Read src/app.ts', status: 'completed' },
+      { id: 'det-fail', title: 'Run build', status: 'failed' },
+      { id: 'det-a', title: 'Check A', status: 'completed' },
+      { id: 'det-b', title: 'Check B', status: 'completed' },
+    ]))
   })
 
   it('leads a new ACP session with the Session prompt and does not repeat it', { timeout: TIMEOUT }, async () => {
@@ -425,7 +509,9 @@ describe('harness ACP engine', () => {
     expect(updates).toBeGreaterThan(0)
     rows = await ctx.llm.listModels('mock')
     expect(rows.map(row => row.id)).toEqual(['custom_provider:demo/MiniMax-M5', 'custom_provider:demo/MiniMax-M6'])
-    expect(roster()?.model).toBe('custom_provider:demo/MiniMax-M6')
+    let refreshedModel: string | undefined
+    for (let attempt = 0; attempt < 50 && (refreshedModel = roster()?.model) !== 'custom_provider:demo/MiniMax-M6'; attempt++) await sleep(20)
+    expect(refreshedModel).toBe('custom_provider:demo/MiniMax-M6')
     const beforeListChange = updates
     writeFileSync(file, JSON.stringify(snapshot('custom_provider:demo/MiniMax-M5', false)))
     for (let attempt = 0; attempt < 100 && updates === beforeListChange; attempt++) await sleep(100)
@@ -472,6 +558,552 @@ describe('harness ACP engine', () => {
     expect(ctx.harness.bindingOf(agent.session)?.reasoningEffort).toBe('max')
     await send(agent, 'hello')
     expect(textOf(assistants(agent)[0])).toBe('turn 1: hello model=custom_provider:demo/MiniMax-M5 effort=-')
+  })
+
+  it('reads the ZCode-style live catalog from configOptions, admits models missing from session/new, and refreshes on file change', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-live-config-options-')
+    const file = join(dir, 'provider_config.json')
+    const plan = 'account:plan'
+    const vendor = 'vendor'
+    const ids = {
+      plan53: plan + '\\GLM-5.3',
+      planFlash: plan + '\\GLM-5.3-Flash',
+      flash: vendor + '\\glm-5.3-flash',
+      flashx: vendor + '\\glm-5.3-flashx',
+      flashxLegal: vendor + '\\glm-5.3-flashx-legal',
+      glm54: vendor + '\\glm-5.4',
+    }
+    const snapshot = (withFlashx: boolean, withPlan53 = true) => ({
+      initial: [
+        ...withPlan53 ? [{ value: ids.plan53, name: 'Coding Plan › GLM-5.3' }] : [],
+        { value: ids.planFlash, name: 'Coding Plan › GLM-5.3-Flash' },
+        { value: ids.glm54, name: 'BigModel API Key › glm-5.4' },
+      ],
+      models: [
+        ...withPlan53 ? [{ value: ids.plan53, name: 'Coding Plan › GLM-5.3' }] : [],
+        { value: ids.planFlash, name: 'Coding Plan › GLM-5.3-Flash' },
+        { value: ids.flash, name: 'BigModel API Key › glm-5.3-flash' },
+        ...withFlashx ? [{ value: ids.flashx, name: 'BigModel API Key › glm-5.3-flashx' }, { value: ids.flashxLegal, name: 'BigModel API Key › glm-5.3-flashx-legal' }] : [],
+        { value: ids.glm54, name: 'BigModel API Key › glm-5.4' },
+      ],
+      thoughts: { [ids.glm54]: ['disabled', 'enabled'] },
+      defaultThoughts: ['low', 'high', 'max'],
+    })
+    writeFileSync(file, JSON.stringify(snapshot(true)))
+    const { ctx, create, state } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: file },
+      model: ids.flashx,
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        modelsFromAcpConfigOptions: true, modelCatalogWatchFile: file,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: ids.plan53, name: 'GLM-5.3', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    let rows = await ctx.llm.listModels('mock')
+    for (let attempt = 0; attempt < 100 && rows.length === 1; attempt++) { await sleep(100); rows = await ctx.llm.listModels('mock') }
+    expect(rows.map(row => row.id)).toEqual([ids.plan53, ids.planFlash, ids.flash, ids.flashx, ids.flashxLegal, ids.glm54])
+    expect(rows.map(row => row.name)).toEqual(['Coding Plan › GLM-5.3', 'Coding Plan › GLM-5.3-Flash', 'BigModel API Key › glm-5.3-flash', 'BigModel API Key › glm-5.3-flashx', 'BigModel API Key › glm-5.3-flashx-legal', 'BigModel API Key › glm-5.4'])
+    const known = await ctx.llm.resolveModelInfo('mock', ids.plan53)
+    expect(known.reasoning?.efforts.map(effort => String(effort.id))).toEqual(['low', 'high', 'max'])
+    expect(String(known.reasoning?.defaultEffort)).toBe('max')
+    // Unknown live rows advertise no effort; DSH cannot ask them for an unaccepted level.
+    const personal = await ctx.llm.resolveModelInfo('mock', ids.glm54)
+    expect(personal.reasoning?.efforts ?? []).toEqual([])
+    await expect(ctx.llm.resolveModelInfo('mock', vendor + '\\not-configured')).rejects.toThrow(/lists no model/)
+    // This model was never in the initial session/new advertisement, only in the materialized catalog.
+    const { agent } = await create('acp-live-config-model')
+    await send(agent, 'hello')
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
+    expect(textOf(assistants(agent)[0])).toBe('turn 1: hello model=' + ids.flashx + ' effort=-')
+    // A live row without observed or configured effort policy must not accept a stale reasoning effort.
+    const stale = await create('acp-live-config-stale-effort', 'low')
+    await send(stale.agent, 'hello')
+    expect(await lastTurnEnd(stale.agent)).toMatchObject({ reason: { kind: 'error' } })
+    expect(JSON.stringify(await lastTurnEnd(stale.agent))).toContain('does not support reasoning effort')
+    expect(prompts(state)).toEqual(['"hello"'])
+    let updates = 0
+    ctx.on('llm/models-updated', (provider: string) => { if (provider === 'mock') updates++ })
+    writeFileSync(file, JSON.stringify(snapshot(false)))
+    for (let attempt = 0; attempt < 100 && updates === 0; attempt++) await sleep(100)
+    expect(updates).toBeGreaterThan(0)
+    rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => row.id)).toEqual([ids.plan53, ids.planFlash, ids.flash, ids.glm54])
+    // Removing the provider that owned the previous first row invalidates the preferred probe seed; the probe must
+    // fall back to another known row instead of keeping the stale catalog forever.
+    const beforeSeedRemoval = updates
+    writeFileSync(file, JSON.stringify(snapshot(false, false)))
+    for (let attempt = 0; attempt < 100 && updates === beforeSeedRemoval; attempt++) await sleep(100)
+    expect(updates).toBeGreaterThan(beforeSeedRemoval)
+    rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => row.id)).toEqual([ids.planFlash, ids.flash, ids.glm54])
+  })
+
+  it('mirrors only the cc-switch provider models and follows reorder, removal, addition, and clearing', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-cc-switch-selection-')
+    const file = join(dir, 'provider_config.json')
+    const plan = 'account:bigmodel-individual-coding-plan'
+    const vendor = 'zcode-bigmodel'
+    const ids = {
+      plan53: plan + '\\GLM-5.3',
+      planFlash: plan + '\\GLM-5.3-Flash',
+      builtin53: vendor + '\\GLM-5.3',
+      builtinFlash: vendor + '\\GLM-5.3-Flash',
+      flash: vendor + '\\glm-5.3-flash',
+      flashx: vendor + '\\glm-5.3-flashx',
+      flashxLegal: vendor + '\\glm-5.3-flashx-legal',
+      glm54: vendor + '\\glm-5.4',
+      glm55: vendor + '\\glm-5.5',
+    }
+    const snapshot = (models: { value: string; name: string }[], modelsInOrder: string[], thoughts: Record<string, readonly string[]> = { [ids.glm54]: ['disabled', 'enabled'] }) => ({
+      initial: [
+        { value: ids.plan53, name: 'BigModel Coding Plan › GLM-5.3' },
+        { value: ids.planFlash, name: 'BigModel Coding Plan › GLM-5.3-Flash' },
+        { value: ids.glm54, name: 'BigModel API Key › glm-5.4' },
+      ],
+      models,
+      thoughts,
+      defaultThoughts: ['low', 'high', 'max'],
+      config: { providerConfigRules: { providerRules: [
+        { providerId: vendor, providerName: 'BigModel API Key', enabled: true, config: { modelOrder: modelsInOrder, personalModelIds: modelsInOrder } },
+        { providerId: 'zcode-disabled', enabled: false, config: { modelOrder: ['must-not-appear'] } },
+      ] } },
+    })
+    const planRows = [
+      { value: ids.plan53, name: 'BigModel Coding Plan › GLM-5.3' },
+      { value: ids.planFlash, name: 'BigModel Coding Plan › GLM-5.3-Flash' },
+    ]
+    const vendorRows = [
+      { value: ids.builtin53, name: 'BigModel API Key › GLM-5.3' },
+      { value: ids.builtinFlash, name: 'BigModel API Key › GLM-5.3-Flash' },
+      { value: ids.flash, name: 'BigModel API Key › glm-5.3-flash' },
+      { value: ids.flashx, name: 'BigModel API Key › glm-5.3-flashx' },
+      { value: ids.flashxLegal, name: 'BigModel API Key › glm-5.3-flashx-legal' },
+      { value: ids.glm54, name: 'BigModel API Key › glm-5.4' },
+    ]
+    writeFileSync(file, JSON.stringify(snapshot([...planRows, ...vendorRows], ['glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3-flashx-legal', 'glm-5.4'])))
+    const { ctx, create, state } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: file },
+      model: ids.flash,
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        modelsFromAcpConfigOptions: true,
+        modelCatalogSelectionFile: file,
+        modelCatalogWatchFile: file,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: ids.plan53, name: 'GLM-5.3', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    const updates: string[] = []
+    ctx.on('llm/models-updated', (provider: string) => updates.push(provider))
+    // DSH may still save the old Coding Plan row as its default. The filtered catalog must repair it to the first
+    // cc-switch model and its measured default effort once every configured model's reasoning options are learned.
+    let savedDefault: Record<string, unknown> | undefined
+    let currentDefault: Record<string, unknown> = { provider: 'mock', model: ids.plan53, reasoningEffort: 'high' }
+    ctx.provide('agentDefaultModel' as never, {
+      currentSelection: () => currentDefault,
+      saveSelection: (next: Record<string, unknown>) => { savedDefault = next; currentDefault = next; return Promise.resolve() },
+    } as never)
+    interface ReasoningView { readonly efforts: string[]; readonly defaultEffort?: string }
+    const reasoningOf = async (model: string): Promise<ReasoningView | undefined> => {
+      try {
+        const info = await ctx.llm.resolveModelInfo('mock', model)
+        const defaultEffort = info.reasoning?.defaultEffort
+        return {
+          efforts: (info.reasoning?.efforts ?? []).map(effort => String(effort.id)),
+          ...(defaultEffort === undefined ? {} : { defaultEffort: String(defaultEffort) }),
+        }
+      } catch { return undefined }
+    }
+    const waitReasoning = async (model: string, efforts: string[], defaultEffort?: string): Promise<ReasoningView | undefined> => {
+      let actual: ReasoningView | undefined
+      for (let attempt = 0; attempt < 150; attempt++) {
+        actual = await reasoningOf(model)
+        if (actual !== undefined && actual.efforts.join(',') === efforts.join(',') && actual.defaultEffort === defaultEffort) return actual
+        await sleep(100)
+      }
+      return actual
+    }
+    const waitSavedDefault = async (expected: Record<string, unknown>): Promise<void> => {
+      for (let attempt = 0; attempt < 150 && JSON.stringify(savedDefault) !== JSON.stringify(expected); attempt++) await sleep(100)
+    }
+    // The first published catalog must already include every configured row's thinking levels: publishing an incomplete
+    // catalog would let DSH's clearStaleEffortSelection drop an active/saved effort for a not-yet-probed model.
+    let firstPublishedGlm54: Promise<ReasoningView | undefined> | undefined
+    let published = 0
+    ctx.on('llm/models-updated', (provider: string) => {
+      if (provider !== 'mock' || published++ > 0) return
+      firstPublishedGlm54 = reasoningOf(ids.glm54)
+    })
+    let rows = await ctx.llm.listModels('mock')
+    for (let attempt = 0; attempt < 100 && rows.length === 1; attempt++) { await sleep(100); rows = await ctx.llm.listModels('mock') }
+    expect(rows.map(row => row.id)).toEqual([ids.flash, ids.flashx, ids.flashxLegal, ids.glm54])
+    expect(rows.map(row => row.name)).toEqual(['glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3-flashx-legal', 'glm-5.4'])
+    // Each configured model is probed once: every row carries its own measured thinking levels, not just the first row,
+    // and each level vocabulary/default follows the model (GLM-5.4's on/off variants differ from the GLM-5.3 low/high/max).
+    expect(await waitReasoning(ids.flash, ['low', 'high', 'max'], 'max')).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(await waitReasoning(ids.flashx, ['low', 'high', 'max'], 'max')).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(await waitReasoning(ids.flashxLegal, ['low', 'high', 'max'], 'max')).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(await waitReasoning(ids.glm54, ['disabled', 'enabled'], 'enabled')).toEqual({ efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    await expect(ctx.llm.resolveModelInfo('mock', ids.plan53)).rejects.toThrow(/lists no model/)
+    await expect(ctx.llm.resolveModelInfo('mock', ids.builtin53)).rejects.toThrow(/lists no model/)
+    await waitSavedDefault({ provider: 'mock', model: ids.flash, reasoningEffort: 'max' })
+    expect(savedDefault).toEqual({ provider: 'mock', model: ids.flash, reasoningEffort: 'max' })
+    expect(firstPublishedGlm54).toBeDefined()
+    expect(await firstPublishedGlm54).toEqual({ efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    const { agent } = await create('acp-cc-switch-model')
+    const roster = () => ctx.sessionProjections.getProjections(agent.session).values.harnessEngines?.engines.find(entry => entry.id === 'mock')
+    expect(roster()?.model).toBe(ids.flash)
+    await send(agent, 'hello')
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
+    expect(textOf(assistants(agent)[0])).toContain('turn 1: hello model=' + ids.flash + ' effort=')
+    // cc-switch edit: remove the old first and last rows, add glm-5.5, and reorder the survivors.
+    const modelsB = [...planRows, ...vendorRows.filter(row => row.value !== ids.flash && row.value !== ids.flashxLegal), { value: ids.glm55, name: 'BigModel API Key › glm-5.5' }]
+    const expectedB = [ids.glm54, ids.glm55, ids.flashx]
+    const beforeEdit = updates.length
+    writeFileSync(file, JSON.stringify(snapshot(modelsB, ['glm-5.4', 'glm-5.5', 'glm-5.3-flashx'])))
+    for (let attempt = 0; attempt < 100; attempt++) {
+      rows = await ctx.llm.listModels('mock')
+      if (rows.map(row => row.id).join(',') === expectedB.join(',')) break
+      await sleep(100)
+    }
+    expect(updates.length).toBeGreaterThan(beforeEdit)
+    expect(rows.map(row => row.id)).toEqual(expectedB)
+    expect(rows.map(row => row.name)).toEqual(['glm-5.4', 'glm-5.5', 'glm-5.3-flashx'])
+    expect(await waitReasoning(ids.glm54, ['disabled', 'enabled'], 'enabled')).toEqual({ efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(await waitReasoning(ids.glm55, ['low', 'high', 'max'], 'max')).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(await waitReasoning(ids.flashx, ['low', 'high', 'max'], 'max')).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    await waitSavedDefault({ provider: 'mock', model: ids.glm54, reasoningEffort: 'enabled' })
+    expect(savedDefault).toEqual({ provider: 'mock', model: ids.glm54, reasoningEffort: 'enabled' })
+    await expect(ctx.llm.resolveModelInfo('mock', ids.flash)).rejects.toThrow(/lists no model/)
+    const warnings: string[] = []
+    const warnSpy = vi.spyOn(ctx.logger, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(arg => typeof arg === 'string' ? arg : String(arg)).join(' '))
+    })
+    // Clearing every cc-switch model cannot become an empty DSH route: roster()/defaultModel require a model, so the
+    // last valid non-Plan catalog must stay in place rather than crashing engine projections or leaking ACP defaults.
+    const beforeClear = updates.length
+    writeFileSync(file, JSON.stringify(snapshot(modelsB, [])))
+    for (let attempt = 0; attempt < 100 && !warnings.some(warning => warning.includes('has no configured models')); attempt++) await sleep(100)
+    expect(warnings.some(warning => warning.includes('has no configured models'))).toBe(true)
+    expect(updates.length).toBe(beforeClear)
+    rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => row.id)).toEqual(expectedB)
+    expect(() => roster()).not.toThrow()
+    expect(roster()?.model).toBe(ids.glm54)
+    // A later valid reorder resumes syncing and clears the saved effort when that model no longer advertises it.
+    const expectedC = [ids.glm55, ids.glm54, ids.flashx]
+    const beforeReorder = updates.length
+    writeFileSync(file, JSON.stringify(snapshot(modelsB, ['glm-5.5', 'glm-5.4', 'glm-5.3-flashx'])))
+    for (let attempt = 0; attempt < 100; attempt++) {
+      rows = await ctx.llm.listModels('mock')
+      if (rows.map(row => row.id).join(',') === expectedC.join(',')) break
+      await sleep(100)
+    }
+    expect(updates.length).toBeGreaterThan(beforeReorder)
+    expect(rows.map(row => row.id)).toEqual(expectedC)
+    expect(rows.map(row => row.name)).toEqual(['glm-5.5', 'glm-5.4', 'glm-5.3-flashx'])
+    // Reordering alone keeps GLM-5.4's valid enabled effort even though it is no longer the first row.
+    await sleep(500)
+    expect(savedDefault).toEqual({ provider: 'mock', model: ids.glm54, reasoningEffort: 'enabled' })
+    // If the adapter later changes GLM-5.4's offered levels, the next probe refresh replaces the learned vocabulary
+    // and repairs DSH's saved default from the now-invalid "enabled" to the model's new default "high".
+    const beforeVariantsChanged = updates.length
+    writeFileSync(file, JSON.stringify(snapshot(modelsB, ['glm-5.5', 'glm-5.4', 'glm-5.3-flashx'], { [ids.glm54]: ['low', 'high'] })))
+    expect(await waitReasoning(ids.glm54, ['low', 'high'], 'high')).toEqual({ efforts: ['low', 'high'], defaultEffort: 'high' })
+    await waitSavedDefault({ provider: 'mock', model: ids.glm54, reasoningEffort: 'high' })
+    expect(savedDefault).toEqual({ provider: 'mock', model: ids.glm54, reasoningEffort: 'high' })
+    expect(updates.length).toBeGreaterThan(beforeVariantsChanged)
+    // When the adapter stops advertising thought options for a model, its previously learned vocabulary must disappear
+    // instead of being retained forever, and DSH's now-invalid saved effort must be dropped.
+    const beforeThoughtsRemoved = updates.length
+    writeFileSync(file, JSON.stringify(snapshot(modelsB, ['glm-5.5', 'glm-5.4', 'glm-5.3-flashx'], { [ids.glm54]: [] })))
+    expect(await waitReasoning(ids.glm54, [])).toEqual({ efforts: [] })
+    await waitSavedDefault({ provider: 'mock', model: ids.glm54 })
+    expect(savedDefault).toEqual({ provider: 'mock', model: ids.glm54 })
+    expect(updates.length).toBeGreaterThan(beforeThoughtsRemoved)
+    // A malformed config must not echo its raw JSON (which may contain an API key) into logs, and must keep the last
+    // valid catalog rather than exposing unfiltered rows.
+    const beforeInvalid = warnings.length
+    const fakeSecret = 'sk-DUMMY-SECRET-abcdef1234567890'
+    writeFileSync(file, '{"apiKey": ' + fakeSecret + '}')
+    for (let attempt = 0; attempt < 100 && warnings.length === beforeInvalid; attempt++) await sleep(100)
+    expect(warnings.length).toBeGreaterThan(beforeInvalid)
+    expect(warnings.slice(beforeInvalid).join('\n')).not.toContain(fakeSecret)
+    expect(warnings.slice(beforeInvalid).join('\n')).not.toContain('DUMMY-SECRET')
+    rows = await ctx.llm.listModels('mock')
+    expect(rows.map(row => row.id)).toEqual(expectedC)
+    warnSpy.mockRestore()
+  })
+
+  it('discards an interrupted probe cycle instead of publishing old observations under a newer cc-switch selection', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-selection-midcycle-')
+    const file = join(dir, 'provider_config.json')
+    const vendor = 'zcode-bigmodel'
+    const flash = vendor + '\\glm-5.3-flash'
+    const glm54 = vendor + '\\glm-5.4'
+    const glm55 = vendor + '\\glm-5.5'
+    const snapshot = (modelOrder: string[], models: { value: string; name: string }[]) => ({
+      initial: [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }],
+      models,
+      thoughts: { [glm54]: ['disabled', 'enabled'] },
+      defaultThoughts: ['low', 'high', 'max'],
+      config: { providerConfigRules: { providerRules: [
+        { providerId: vendor, enabled: true, config: { modelOrder, personalModelIds: modelOrder } },
+      ] } },
+    })
+    const rowsA = [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }]
+    const rowsB = [...rowsA, { value: glm55, name: 'glm-5.5' }]
+    writeFileSync(file, JSON.stringify(snapshot(['glm-5.3-flash', 'glm-5.4'], rowsA)))
+    const { ctx, starts } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: file, MOCK_START_DELAY_MS: '300' },
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        modelsFromAcpConfigOptions: true,
+        modelCatalogSelectionFile: file,
+        modelCatalogWatchFile: file,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: flash, name: 'glm-5.3-flash', default: true, inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    const updates: number[] = []
+    ctx.on('llm/models-updated', (provider: string) => { if (provider === 'mock') updates.push(Date.now()) })
+    for (let attempt = 0; attempt < 100 && starts().length === 0; attempt++) await sleep(20)
+    expect(starts().length).toBeGreaterThanOrEqual(1)
+    // cc-switch edits while the first cycle is still probing: the adapter processes of that cycle only know rowsA, but
+    // the new selection asks for glm55. Publishing the old staged snapshot under the new selection would emit a catalog
+    // missing glm55's thinking levels and let DSH clear a valid selected effort.
+    writeFileSync(file, JSON.stringify(snapshot(['glm-5.4', 'glm-5.5'], rowsB)))
+    const reasoningOf = async (id: string) => {
+      try {
+        const info = await ctx.llm.resolveModelInfo('mock', id)
+        const defaultEffort = info.reasoning?.defaultEffort
+        return { efforts: (info.reasoning?.efforts ?? []).map(effort => String(effort.id)), ...(defaultEffort === undefined ? {} : { defaultEffort: String(defaultEffort) }) }
+      } catch { return { efforts: [] as string[] } }
+    }
+    let rows = await ctx.llm.listModels('mock')
+    let glm54Info: { efforts: string[]; defaultEffort?: string } = { efforts: [] }
+    let glm55Info: { efforts: string[]; defaultEffort?: string } = { efforts: [] }
+    for (let attempt = 0; attempt < 150; attempt++) {
+      rows = await ctx.llm.listModels('mock')
+      glm54Info = await reasoningOf(glm54)
+      glm55Info = await reasoningOf(glm55)
+      if (rows.map(row => row.id).join(',') === [glm54, glm55].join(',') && glm54Info.efforts.length > 0 && glm55Info.efforts.length > 0) break
+      await sleep(100)
+    }
+    expect(rows.map(row => row.id)).toEqual([glm54, glm55])
+    expect(glm54Info).toEqual({ efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(glm55Info).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    await sleep(600)
+    expect(updates).toHaveLength(1)
+  })
+
+  it('does not publish an old fallback probe under a selection that becomes valid mid-cycle', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-selection-invalid-start-')
+    const file = join(dir, 'provider_config.json')
+    const decoyDir = join(dir, 'decoy')
+    mkdirSync(decoyDir)
+    const decoy = join(decoyDir, 'ignored.json')
+    writeFileSync(decoy, '{}')
+    const vendor = 'zcode-bigmodel'
+    const flash = vendor + '\\glm-5.3-flash'
+    const glm54 = vendor + '\\glm-5.4'
+    const glm55 = vendor + '\\glm-5.5'
+    const snapshot = (modelOrder: string[], models: { value: string; name: string }[], configured: boolean) => ({
+      initial: [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }],
+      models,
+      thoughts: { [glm54]: ['disabled', 'enabled'] },
+      defaultThoughts: ['low', 'high', 'max'],
+      config: { providerConfigRules: { providerRules: configured ? [
+        { providerId: vendor, enabled: true, config: { modelOrder, personalModelIds: modelOrder } },
+      ] : [] } },
+    })
+    const rowsA = [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }]
+    const rowsB = [...rowsA, { value: glm55, name: 'glm-5.5' }]
+    // Valid adapter catalog but no enabled cc-switch rule: the startup probe starts with no configured seeds and falls
+    // back to the old static route. During that slow probe cc-switch finishes writing a valid selection; no fs.watch
+    // event is delivered because the watch target is a decoy in another directory.
+    writeFileSync(file, JSON.stringify(snapshot([], rowsA, false)))
+    const { ctx, state, starts } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: file, MOCK_START_DELAY_MS: '250' },
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        modelsFromAcpConfigOptions: true,
+        modelCatalogSelectionFile: file,
+        modelCatalogWatchFile: decoy,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: flash, name: 'glm-5.3-flash', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max', inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    const updates: number[] = []
+    ctx.on('llm/models-updated', (provider: string) => { if (provider === 'mock') updates.push(Date.now()) })
+    const readyFile = join(state, 'catalog-ready.log')
+    const ready = () => existsSync(readyFile) && readFileSync(readyFile, 'utf8').trim().length > 0
+    for (let attempt = 0; attempt < 100 && !ready(); attempt++) await sleep(20)
+    expect(ready()).toBe(true)
+    expect(starts().length).toBeGreaterThanOrEqual(1)
+    writeFileSync(file, JSON.stringify(snapshot(['glm-5.4', 'glm-5.5'], rowsB, true)))
+    const reasoningOf = async (id: string) => {
+      try {
+        const info = await ctx.llm.resolveModelInfo('mock', id)
+        const defaultEffort = info.reasoning?.defaultEffort
+        return { efforts: (info.reasoning?.efforts ?? []).map(effort => String(effort.id)), ...(defaultEffort === undefined ? {} : { defaultEffort: String(defaultEffort) }) }
+      } catch { return { efforts: [] as string[] } }
+    }
+    let rows = await ctx.llm.listModels('mock')
+    let glm54Info: { efforts: string[]; defaultEffort?: string } = { efforts: [] }
+    let glm55Info: { efforts: string[]; defaultEffort?: string } = { efforts: [] }
+    for (let attempt = 0; attempt < 150; attempt++) {
+      rows = await ctx.llm.listModels('mock')
+      glm54Info = await reasoningOf(glm54)
+      glm55Info = await reasoningOf(glm55)
+      if (rows.map(row => row.id).join(',') === [glm54, glm55].join(',') && glm54Info.efforts.length > 0 && glm55Info.efforts.length > 0) break
+      await sleep(100)
+    }
+    expect(rows.map(row => row.id)).toEqual([glm54, glm55])
+    expect(glm54Info).toEqual({ efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(glm55Info).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    await sleep(600)
+    expect(updates).toHaveLength(1)
+  })
+
+  it('reconciles a cc-switch selection change even when no fs watcher event reaches the selection file', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-selection-poll-')
+    const file = join(dir, 'provider_config.json')
+    const decoyDir = join(dir, 'decoy')
+    mkdirSync(decoyDir)
+    const decoy = join(decoyDir, 'ignored.json')
+    writeFileSync(decoy, '{}')
+    const vendor = 'zcode-bigmodel'
+    const flash = vendor + '\\glm-5.3-flash'
+    const flashx = vendor + '\\glm-5.3-flashx'
+    const glm54 = vendor + '\\glm-5.4'
+    const snapshot = (modelOrder: string[], models: { value: string; name: string }[]) => ({
+      initial: [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }],
+      models,
+      thoughts: { [glm54]: ['disabled', 'enabled'] },
+      defaultThoughts: ['low', 'high', 'max'],
+      config: { providerConfigRules: { providerRules: [
+        { providerId: vendor, enabled: true, config: { modelOrder, personalModelIds: modelOrder } },
+      ] } },
+    })
+    const rowsA = [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }]
+    const rowsB = [...rowsA, { value: flashx, name: 'glm-5.3-flashx' }]
+    writeFileSync(file, JSON.stringify(snapshot(['glm-5.3-flash', 'glm-5.4'], rowsA)))
+    const { ctx, starts } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: file },
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        modelsFromAcpConfigOptions: true,
+        modelCatalogSelectionFile: file,
+        // The observed watch target is an unrelated file in another directory, so writing the selection file cannot
+        // trigger fs.watch here; the periodic source reconciliation must still pick up cc-switch's change.
+        modelCatalogWatchFile: decoy,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: flash, name: 'glm-5.3-flash', default: true, inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    let rows = await ctx.llm.listModels('mock')
+    for (let attempt = 0; attempt < 100 && rows.length === 1; attempt++) { await sleep(100); rows = await ctx.llm.listModels('mock') }
+    expect(rows.map(row => row.id)).toEqual([flash, glm54])
+    const initialStarts = starts().length
+    writeFileSync(file, JSON.stringify(snapshot(['glm-5.4', 'glm-5.3-flashx'], rowsB)))
+    let glm54Info: { efforts: string[]; defaultEffort?: string } = { efforts: [] }
+    let flashxInfo: { efforts: string[]; defaultEffort?: string } = { efforts: [] }
+    const reasoningOf = async (id: string) => {
+      try {
+        const info = await ctx.llm.resolveModelInfo('mock', id)
+        const defaultEffort = info.reasoning?.defaultEffort
+        return { efforts: (info.reasoning?.efforts ?? []).map(effort => String(effort.id)), ...(defaultEffort === undefined ? {} : { defaultEffort: String(defaultEffort) }) }
+      } catch { return { efforts: [] as string[] } }
+    }
+    for (let attempt = 0; attempt < 100; attempt++) {
+      rows = await ctx.llm.listModels('mock')
+      glm54Info = await reasoningOf(glm54)
+      flashxInfo = await reasoningOf(flashx)
+      if (rows.map(row => row.id).join(',') === [glm54, flashx].join(',') && glm54Info.efforts.length > 0 && flashxInfo.efforts.length > 0) break
+      await sleep(100)
+    }
+    expect(rows.map(row => row.id)).toEqual([glm54, flashx])
+    expect(glm54Info).toEqual({ efforts: ['disabled', 'enabled'], defaultEffort: 'enabled' })
+    expect(flashxInfo).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(starts().length).toBeGreaterThanOrEqual(initialStarts + 2)
+  })
+
+  it('starts watching a selection file whose parent directory appears after startup', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-selection-late-')
+    const catalogFile = join(dir, 'catalog.json')
+    const nested = join(dir, 'v2')
+    const selectionFile = join(nested, 'provider_config.json')
+    const vendor = 'zcode-bigmodel'
+    const plan = 'account:plan'
+    const flash = vendor + '\\glm-5.3-flash'
+    const flashx = vendor + '\\glm-5.3-flashx'
+    const glm54 = vendor + '\\glm-5.4'
+    writeFileSync(catalogFile, JSON.stringify({
+      initial: [
+        { value: plan + '\\GLM-5.3', name: 'Coding Plan › GLM-5.3' },
+        { value: glm54, name: 'BigModel API Key › glm-5.4' },
+      ],
+      models: [
+        { value: plan + '\\GLM-5.3', name: 'Coding Plan › GLM-5.3' },
+        { value: flash, name: 'BigModel API Key › glm-5.3-flash' },
+        { value: flashx, name: 'BigModel API Key › glm-5.3-flashx' },
+        { value: glm54, name: 'BigModel API Key › glm-5.4' },
+      ],
+      defaultThoughts: ['low', 'high', 'max'],
+    }))
+    const selection = { config: { providerConfigRules: { providerRules: [
+      { providerId: vendor, enabled: true, config: { modelOrder: ['glm-5.3-flash', 'glm-5.3-flashx'], personalModelIds: ['glm-5.3-flash', 'glm-5.3-flashx'] } },
+    ] } } }
+    const { ctx, starts } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: catalogFile },
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        modelsFromAcpConfigOptions: true,
+        modelCatalogSelectionFile: selectionFile,
+        modelCatalogWatchFile: selectionFile,
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          { id: glm54, name: 'glm-5.4', default: true, inputModalities: ['text', 'image'] },
+        ] } },
+      },
+    })
+    // Let the initial probe finish while the parent directory is still missing; only the watcher retry can catch up.
+    for (let attempt = 0; attempt < 50 && starts().length === 0; attempt++) await sleep(100)
+    expect(starts().length).toBeGreaterThan(0)
+    await sleep(800)
+    const initial = await ctx.llm.listModels('mock')
+    expect(initial.map(row => row.id)).toEqual([glm54])
+    mkdirSync(nested, { recursive: true })
+    writeFileSync(selectionFile, JSON.stringify(selection))
+    let rows = initial
+    const effortsOf = async (id: string) => {
+      try {
+        const info = await ctx.llm.resolveModelInfo('mock', id)
+        const defaultEffort = info.reasoning?.defaultEffort
+        return { efforts: (info.reasoning?.efforts ?? []).map(effort => String(effort.id)), defaultEffort: defaultEffort === undefined ? undefined : String(defaultEffort) }
+      } catch { return { efforts: [] as string[], defaultEffort: undefined } }
+    }
+    let flashInfo = { efforts: [] as string[], defaultEffort: undefined as string | undefined }
+    let flashxInfo = { efforts: [] as string[], defaultEffort: undefined as string | undefined }
+    for (let attempt = 0; attempt < 100; attempt++) {
+      rows = await ctx.llm.listModels('mock')
+      flashInfo = await effortsOf(flash)
+      flashxInfo = await effortsOf(flashx)
+      if (rows.map(row => row.id).join(',') === [flash, flashx].join(',') && starts().length >= 3 && flashInfo.efforts.length > 0 && flashxInfo.efforts.length > 0) break
+      await sleep(100)
+    }
+    expect(rows.map(row => row.id)).toEqual([flash, flashx])
+    expect(rows.map(row => row.name)).toEqual(['glm-5.3-flash', 'glm-5.3-flashx'])
+    // Both configured models were probed after the watcher finally attached, so each has its own thinking levels.
+    expect(starts().length).toBeGreaterThanOrEqual(3)
+    expect(flashInfo).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(flashxInfo).toEqual({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
   })
 
   it('keeps the configured fallback when an ACP session advertises no models', { timeout: TIMEOUT }, async () => {
@@ -726,6 +1358,44 @@ describe('harness ACP engine', () => {
     const { agent } = await create('acp-zcode-model', 'max')
     await send(agent, 'hello')
     expect(textOf(assistants(agent)[0])).toBe(`turn 1: hello model=${modelId} effort=max`)
+  })
+
+  it('applies the target model before validating its model-specific thought levels', { timeout: TIMEOUT }, async () => {
+    const catalogFile = join(directory('dsh-acp-thought-'), 'catalog.json')
+    const flash = 'zcode-bigmodel\\glm-5.3-flash'
+    const glm54 = 'zcode-bigmodel\\glm-5.4'
+    writeFileSync(catalogFile, JSON.stringify({
+      initial: [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }],
+      models: [{ value: flash, name: 'glm-5.3-flash' }, { value: glm54, name: 'glm-5.4' }],
+      defaultThoughts: ['low', 'high', 'max'],
+      thoughts: { [glm54]: ['disabled', 'enabled'] },
+    }))
+    const { state, create } = await rig({
+      env: { MOCK_MODEL_CATALOG_FILE: catalogFile },
+      engine: {
+        configOptions: { model: 'model', effort: 'thought' },
+        routes: { mock: { displayName: 'Mock ACP', models: [
+          // The static route deliberately lists a wider union so DSH lets the request reach the engine; the adapter's
+          // target-model vocabulary is narrower, and the engine must reject the mismatch after switching models.
+          { id: flash, name: 'glm-5.3-flash', efforts: ['low', 'high', 'max', 'enabled'], defaultEffort: 'max', inputModalities: ['text', 'image'] },
+          { id: glm54, name: 'glm-5.4', efforts: ['disabled', 'enabled', 'low'], defaultEffort: 'enabled', inputModalities: ['text', 'image'] },
+        ] } },
+      },
+      model: glm54,
+    })
+    for (const effort of ['enabled', 'disabled'] as const) {
+      const { agent } = await create(`acp-glm54-thought-${effort}`, effort)
+      await send(agent, `hello-${effort}`)
+      expect(textOf(assistants(agent)[0])).toContain(`model=${glm54} effort=${effort}`)
+    }
+    const { agent: wrong } = await create('acp-glm54-wrong-thought', 'low')
+    await send(wrong, 'must-not-run')
+    expect(JSON.stringify(await lastTurnEnd(wrong))).toContain('model selection failed')
+    expect(prompts(state)).not.toContain('"must-not-run"')
+    const { agent: wrongFlash } = await create('acp-flash-wrong-thought', 'enabled', flash)
+    await send(wrongFlash, 'must-not-run-flash')
+    expect(JSON.stringify(await lastTurnEnd(wrongFlash))).toContain('model selection failed')
+    expect(prompts(state)).not.toContain('must-not-run')
   })
 
   it.each([

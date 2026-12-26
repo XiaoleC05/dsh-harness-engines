@@ -19,6 +19,9 @@ import {
   type SessionModeState,
   type SessionUpdate,
   type StopReason,
+  type ToolCallContent,
+  type ToolCallLocation,
+  type ToolCallUpdate,
   type Usage,
 } from '@agentclientprotocol/sdk'
 import { HarnessError } from '@deepseek-ai/dsh-error'
@@ -27,6 +30,10 @@ import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
   HarnessEngineConversation,
   HarnessEngineOpenRequest,
+  HarnessEngineToolDetail,
+  HarnessEngineToolDiff,
+  HarnessEngineToolLocation,
+  HarnessEngineToolStatus,
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
 } from 'dsh-harness'
@@ -54,6 +61,9 @@ const AUTH_REQUIRED_CODE = -32000
 /** Longest engine error text carried into a failure message. */
 const MAX_DETAIL_CHARS = 500
 
+/** Longest first-line failure summary carried in tool detail. */
+const MAX_ERROR_SUMMARY_CHARS = 500
+
 /** Resolved process, protocol, and teardown settings of one ACP engine. */
 export interface AcpConversationSpec {
   /** Engine display name used in failure messages. */
@@ -71,8 +81,12 @@ export interface AcpConversationSpec {
   /** ACP session configuration options that receive the model and the effort. */
   readonly configOptions?: { readonly model?: string; readonly effort?: string }
   readonly discoverModel?: boolean
-  /** Receives the agent's advertised `models` catalog from session/new, resume, or load. */
+  /** Receives the agent's advertised `models` catalog from session/new, resume, or load; with `modelsFromAcpConfigOptions`, also the final `{ configOptions }` snapshot after startup model selection. */
   readonly onModels?: (models: unknown) => void
+  /** Submit the final startup `configOptions` snapshot to `onModels` for agents that advertise models only as a model config option. */
+  readonly modelsFromAcpConfigOptions?: boolean
+  /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */
+  readonly isCatalogModel?: (value: string) => boolean
   /** Authentication method used when the agent answers `auth_required`. */
   readonly authenticate?: { readonly methodId: string }
   /** Resumption methods tried in order for a recorded conversation. */
@@ -271,6 +285,7 @@ function advertisedIssue(
   options: readonly SessionConfigOption[] | null | undefined,
   id: string,
   value: string,
+  isCatalogModel?: (value: string) => boolean,
 ): string | undefined {
   if (!Array.isArray(options)) return `advertised configOptions are missing; cannot verify option "${id}"`
   const option = options.find(item => item.id === id)
@@ -278,6 +293,8 @@ function advertisedIssue(
   if (option.type !== 'select') return `option "${id}" is not a select`
   const values = selectValues(option)
   if (values === undefined || !values.includes(value)) {
+    // A live catalog may list models the agent only advertises after the session is materialized.
+    if (values !== undefined && isCatalogModel?.(value) === true) return undefined
     return `option "${id}" does not offer "${value}"`
   }
   return undefined
@@ -360,6 +377,247 @@ export function stopOutcome(reason: StopReason, displayName: string): HarnessEng
   }
 }
 
+/** Accumulated ACP facts of one in-flight tool call, keyed by its protocol id. */
+interface AcpToolCallState {
+  title?: string
+  kind?: string
+  status?: HarnessEngineToolStatus
+  name?: string
+  rawInput?: unknown
+  rawOutput?: unknown
+  content?: readonly ToolCallContent[]
+  locations?: readonly ToolCallLocation[]
+}
+
+/** Tool call facts of one active turn: in-flight accumulators and calls already closed by a terminal status. */
+interface AcpToolCallTracker {
+  readonly calls: Map<string, AcpToolCallState>
+  readonly terminal: Set<string>
+}
+
+/** Per-turn tool call trackers; a finished turn drops both in-flight and terminal entries. */
+const toolCallTrackers = new WeakMap<HarnessEngineTurnRequest, AcpToolCallTracker>()
+
+/** The tracker of one active turn. */
+function toolCallTrackerOf(request: HarnessEngineTurnRequest): AcpToolCallTracker {
+  let tracker = toolCallTrackers.get(request)
+  if (tracker === undefined) {
+    tracker = { calls: new Map(), terminal: new Set() }
+    toolCallTrackers.set(request, tracker)
+  }
+  return tracker
+}
+
+/**
+ * Drop the accumulated and terminal tool call facts of a turn whose prompt settled.
+ * @param request - the finished turn.
+ */
+export function clearToolCallState(request: HarnessEngineTurnRequest): void {
+  toolCallTrackers.delete(request)
+}
+
+/** Whether a tool call already reached completed or failed during this turn; later updates for it are ignored. */
+function isToolCallTerminal(request: HarnessEngineTurnRequest, toolCallId: string): boolean {
+  return toolCallTrackers.get(request)?.terminal.has(toolCallId) === true
+}
+
+/** Wrapper keys under which structured engine output nests its exit facts. */
+const OUTPUT_WRAPPERS = ['result', 'metadata', 'meta', '_meta', 'details', 'structuredContent', 'structured_content'] as const
+
+/** Find the first value `pick` accepts in structured raw output, including JSON-encoded strings and common wrapper objects. */
+function structuredOutputValue<T>(rawOutput: unknown, pick: (record: Record<string, unknown>) => T | undefined): T | undefined {
+  const visit = (value: unknown, depth: number): T | undefined => {
+    if (depth > 2 || typeof value !== 'object' || value === null) return undefined
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = visit(item, depth + 1)
+        if (found !== undefined) return found
+      }
+      return undefined
+    }
+    const record = value as Record<string, unknown>
+    const direct = pick(record)
+    if (direct !== undefined) return direct
+    for (const key of OUTPUT_WRAPPERS) {
+      const found = visit(record[key], depth + 1)
+      if (found !== undefined) return found
+    }
+    return undefined
+  }
+  if (typeof rawOutput === 'string') {
+    const trimmed = rawOutput.trim()
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return undefined
+    try { return visit(JSON.parse(trimmed), 0) } catch { return undefined }
+  }
+  return visit(rawOutput, 0)
+}
+
+/** Explicit numeric `exitCode`/`exit_code` in structured raw output, never inferred from text. */
+function exitCodeOf(rawOutput: unknown): number | undefined {
+  return structuredOutputValue(rawOutput, record => {
+    for (const key of ['exitCode', 'exit_code']) {
+      const value = record[key]
+      if (typeof value === 'number' && Number.isFinite(value)) return value
+    }
+    return undefined
+  })
+}
+
+/** Explicit `signal` in structured raw output. */
+function signalOf(rawOutput: unknown): string | undefined {
+  return structuredOutputValue(rawOutput, record => typeof record.signal === 'string' && record.signal.trim().length > 0 ? record.signal : undefined)
+}
+
+/** First non-empty trimmed line, bounded for a summary. */
+function firstSummaryLine(text: string): string | undefined {
+  const line = text.split(/\r?\n/u).map(part => part.trim()).find(Boolean)
+  if (line === undefined) return undefined
+  return line.length <= MAX_ERROR_SUMMARY_CHARS ? line : `${line.slice(0, MAX_ERROR_SUMMARY_CHARS - 1)}…`
+}
+
+/** A short stand-in for non-text tool content, so binary payloads never reach the card. */
+function contentPlaceholder(block: Record<string, unknown>): string | undefined {
+  const described = (label: string, detail: unknown): string => typeof detail === 'string' && detail.length > 0 ? `[${label}: ${detail}]` : `[${label}]`
+  switch (block.type) {
+    case 'image':
+    case 'audio':
+      return described(block.type, block.mimeType)
+    case 'resource_link':
+      return described('resource_link', block.name ?? block.uri)
+    case 'resource': {
+      const resource = block.resource
+      const details = typeof resource === 'object' && resource !== null ? resource as Record<string, unknown> : undefined
+      return described('resource', details?.uri ?? details?.mimeType)
+    }
+    default:
+      return typeof block.type === 'string' && block.type.length > 0 ? `[${block.type}]` : undefined
+  }
+}
+
+/** Facts derived from one ACP content collection. */
+interface AcpContentFacts {
+  output?: string
+  diffs?: HarnessEngineToolDiff[]
+  terminalIds?: string[]
+}
+
+/** Convert ACP content blocks into result text, native diffs, and referenced terminal ids. */
+function contentFacts(content: readonly ToolCallContent[] | undefined): AcpContentFacts {
+  if (content === undefined) return {}
+  const texts: string[] = []
+  const diffs: HarnessEngineToolDiff[] = []
+  const terminalIds: string[] = []
+  for (const item of content as readonly unknown[]) {
+    if (typeof item !== 'object' || item === null) continue
+    const entry = item as Record<string, unknown>
+    if (entry.type === 'content') {
+      const block = entry.content
+      if (typeof block !== 'object' || block === null) continue
+      const inner = block as Record<string, unknown>
+      if (inner.type === 'text') {
+        if (typeof inner.text === 'string' && inner.text.length > 0) texts.push(inner.text)
+      } else {
+        const placeholder = contentPlaceholder(inner)
+        if (placeholder !== undefined) texts.push(placeholder)
+      }
+    } else if (entry.type === 'diff') {
+      if (typeof entry.path !== 'string' || entry.path.length === 0) continue
+      diffs.push({
+        path: entry.path,
+        oldText: typeof entry.oldText === 'string' ? entry.oldText : null,
+        newText: typeof entry.newText === 'string' ? entry.newText : '',
+      })
+    } else if (entry.type === 'terminal') {
+      if (typeof entry.terminalId === 'string' && entry.terminalId.length > 0 && !terminalIds.includes(entry.terminalId)) {
+        terminalIds.push(entry.terminalId)
+      }
+    }
+  }
+  return {
+    ...texts.length > 0 ? { output: texts.join('\n') } : {},
+    ...diffs.length > 0 ? { diffs } : {},
+    ...terminalIds.length > 0 ? { terminalIds } : {},
+  }
+}
+
+/** First-line failure summary from result text or structured raw output. */
+function failureSummary(output: string | undefined, rawOutput: unknown): string | undefined {
+  if (output !== undefined) {
+    const line = firstSummaryLine(output)
+    if (line !== undefined) return line
+  }
+  if (typeof rawOutput === 'string') return firstSummaryLine(rawOutput)
+  if (rawOutput === undefined || rawOutput === null) return undefined
+  if (typeof rawOutput === 'object' && !Array.isArray(rawOutput)) {
+    const record = rawOutput as Record<string, unknown>
+    for (const key of ['error', 'message', 'stderr', 'output', 'text', 'reason', 'detail']) {
+      const candidate = record[key]
+      const nested = key === 'error' && typeof candidate === 'object' && candidate !== null
+        ? Reflect.get(candidate, 'message')
+        : undefined
+      const text = typeof candidate === 'string' ? candidate : typeof nested === 'string' ? nested : undefined
+      const line = text === undefined ? undefined : firstSummaryLine(text)
+      if (line !== undefined) return line
+    }
+  }
+  try {
+    const serialized = JSON.stringify(rawOutput)
+    return serialized === undefined ? undefined : firstSummaryLine(serialized)
+  } catch {
+    return undefined
+  }
+}
+
+/** Apply explicit fields of one ACP tool call or update onto its accumulated state; omitted fields keep their prior value. */
+function accumulateToolCall(state: AcpToolCallState, update: ToolCallUpdate): void {
+  if (typeof update.title === 'string' && update.title.length > 0) state.title = update.title
+  if (typeof update.kind === 'string' && update.kind.length > 0) state.kind = update.kind
+  if (typeof update.name === 'string' && update.name.trim().length > 0) state.name = update.name
+  if (update.status !== undefined && update.status !== null) state.status = update.status
+  if (update.rawInput !== undefined) state.rawInput = update.rawInput
+  if (update.rawOutput !== undefined) state.rawOutput = update.rawOutput
+  if (Array.isArray(update.content)) state.content = update.content
+  if (Array.isArray(update.locations)) state.locations = update.locations
+}
+
+/** Build the current complete detail snapshot from accumulated call state, omitting absent facts. */
+function toolDetailOf(state: AcpToolCallState, status: HarnessEngineToolStatus): HarnessEngineToolDetail | undefined {
+  const content = contentFacts(state.content)
+  const rawOutput = state.rawOutput === null ? undefined : state.rawOutput
+  const detail: { -readonly [K in keyof HarnessEngineToolDetail]?: HarnessEngineToolDetail[K] } = {}
+  if (state.name !== undefined) detail.name = state.name
+  if (state.rawInput !== undefined && state.rawInput !== null) detail.input = state.rawInput
+  if (content.output !== undefined) detail.output = content.output
+  if (rawOutput !== undefined) {
+    detail.rawOutput = rawOutput
+    const exitCode = exitCodeOf(rawOutput)
+    if (exitCode !== undefined) detail.exitCode = exitCode
+    const signal = signalOf(rawOutput)
+    if (signal !== undefined) detail.signal = signal
+  }
+  if (content.diffs !== undefined) detail.diffs = content.diffs
+  if (state.locations !== undefined) {
+    const locations: HarnessEngineToolLocation[] = []
+    for (const location of state.locations) {
+      if (typeof location?.path !== 'string' || location.path.length === 0) continue
+      locations.push({
+        path: location.path,
+        ...typeof location.line === 'number' && Number.isFinite(location.line) ? { line: location.line } : {},
+      })
+    }
+    if (locations.length > 0) detail.locations = locations
+  }
+  const base = state.title ?? state.kind
+  const terminal = content.terminalIds === undefined ? undefined : `终端 ${content.terminalIds.join(', ')}`
+  const description = base !== undefined && terminal !== undefined ? `${base} · ${terminal}` : base ?? terminal
+  if (description !== undefined) detail.description = description
+  if (status === 'failed') {
+    const error = failureSummary(content.output, rawOutput)
+    if (error !== undefined) detail.error = error
+  }
+  return Object.keys(detail).length > 0 ? detail : undefined
+}
+
 /**
  * Forward one session update of the active turn as an engine event.
  * @param update - the ACP session update.
@@ -373,25 +631,60 @@ export function forwardUpdate(update: SessionUpdate, request: HarnessEngineTurnR
     case 'agent_thought_chunk':
       if (update.content.type === 'text') request.emit({ kind: 'reasoning', text: update.content.text })
       return
-    case 'tool_call':
+    case 'tool_call': {
+      const tracker = toolCallTrackerOf(request)
+      if (tracker.terminal.has(update.toolCallId)) return
+      const state: AcpToolCallState = tracker.calls.get(update.toolCallId) ?? {}
+      accumulateToolCall(state, update)
+      const status = update.status ?? 'pending'
+      state.status = status
+      const detail = toolDetailOf(state, status)
       request.emit({
         kind: 'tool',
         callId: update.toolCallId,
         title: update.title,
         ...update.kind === undefined ? {} : { toolKind: update.kind },
-        status: update.status ?? 'pending',
+        status,
+        ...detail === undefined ? {} : { detail },
       })
+      if (status === 'completed' || status === 'failed') {
+        tracker.calls.delete(update.toolCallId)
+        tracker.terminal.add(update.toolCallId)
+      } else {
+        tracker.calls.set(update.toolCallId, state)
+      }
       return
-    case 'tool_call_update':
-      if ((update.status ?? undefined) === undefined && (update.title ?? undefined) === undefined) return
+    }
+    case 'tool_call_update': {
+      const tracker = toolCallTrackerOf(request)
+      // A closed call stays closed for this turn: late or repeated terminal updates emit nothing and never downgrade it.
+      if (tracker.terminal.has(update.toolCallId)) return
+      const changed = update.status != null || update.title != null || update.name != null || update.kind != null
+        || (update.content !== undefined && update.content !== null)
+        || (update.locations !== undefined && update.locations !== null)
+        || update.rawInput !== undefined || update.rawOutput !== undefined
+      if (!changed) return
+      const state: AcpToolCallState = tracker.calls.get(update.toolCallId) ?? {}
+      accumulateToolCall(state, update)
+      const status = update.status ?? state.status ?? 'in_progress'
+      state.status = status
+      const detail = toolDetailOf(state, status)
       request.emit({
         kind: 'tool',
         callId: update.toolCallId,
         title: update.title ?? '',
         ...update.kind === undefined || update.kind === null ? {} : { toolKind: update.kind },
-        status: update.status ?? 'in_progress',
+        status,
+        ...detail === undefined ? {} : { detail },
       })
+      if (status === 'completed' || status === 'failed') {
+        tracker.calls.delete(update.toolCallId)
+        tracker.terminal.add(update.toolCallId)
+      } else {
+        tracker.calls.set(update.toolCallId, state)
+      }
       return
+    }
     // Plans, commands, modes, configuration, usage, compaction, and replayed user chunks are not turn output.
     default:
       return
@@ -520,6 +813,8 @@ export async function openAcpConversation(
         return Promise.resolve()
       }
       if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        // A closed call ignores late updates in the event stream too, so an execute update cannot re-add it as a child.
+        if (turn !== undefined && isToolCallTerminal(turn.request, update.toolCallId)) return Promise.resolve()
         if (update.status === 'completed' || update.status === 'failed') executions.delete(update.toolCallId)
         else if (turn !== undefined && update.kind === 'execute') executions.add(update.toolCallId)
       }
@@ -694,7 +989,7 @@ export async function openAcpConversation(
     let effortPlan: { id: string; value: string } | undefined
     if (options?.model !== undefined) {
       const value = variant ?? request.model
-      const issue = advertisedIssue(advertised, options.model, value)
+      const issue = advertisedIssue(advertised, options.model, value, spec.isCatalogModel)
       if (issue !== undefined) selectionError(`model: ${issue}`)
       modelPlan = { id: options.model, value }
     } else if (spec.discoverModel) {
@@ -704,8 +999,13 @@ export async function openAcpConversation(
     }
     if (request.reasoningEffort !== undefined && variant === undefined) {
       if (options?.effort !== undefined) {
-        const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort)
-        if (issue !== undefined) selectionError(`effort: ${issue}`)
+        // A model config option can change the thought vocabulary: ZCode advertises low/high/max in session/new and
+        // only after switching to GLM-5.4 replaces them with disabled/enabled. Validate against the snapshot echoed by
+        // the target model selection (below) instead of the initial model's choices.
+        if (modelPlan === undefined) {
+          const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort)
+          if (issue !== undefined) selectionError(`effort: ${issue}`)
+        }
         effortPlan = { id: options.effort, value: request.reasoningEffort }
       } else if (!effortViaArgv) {
         selectionError(`no effort selector or matching model variant was advertised for "${request.reasoningEffort}"`)
@@ -734,6 +1034,8 @@ export async function openAcpConversation(
       advertisedOptions = result.configOptions
       receiveModes(result.configOptions)
       if (effortPlan !== undefined) {
+        const offeredEffortIssue = advertisedIssue(advertisedOptions, effortPlan.id, effortPlan.value)
+        if (offeredEffortIssue !== undefined) selectionError(`effort: ${offeredEffortIssue}`)
         const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
           sessionId: current, configId: effortPlan.id, value: effortPlan.value,
         }), `effort selection (${effortPlan.value})`)
@@ -757,6 +1059,13 @@ export async function openAcpConversation(
     }
     if (completedPlan !== null) {
       recordModelReceipt({ ...baseReceipt, completed: completedPlan })
+    }
+    // ZCode-style adapters publish the complete model directory only after the session is materialized and the model
+    // selection has been echoed. Report that final snapshot, never the incomplete session/new advertisement.
+    if (spec.modelsFromAcpConfigOptions === true && Array.isArray(advertisedOptions)) {
+      try { spec.onModels?.({ configOptions: advertisedOptions }) } catch (error: unknown) {
+        spec.warn(`${spec.displayName} model catalog observer failed`, error)
+      }
     }
   } catch (error: unknown) {
     try {
@@ -898,6 +1207,7 @@ export async function openAcpConversation(
       } finally {
         active = undefined
         executions.clear()
+        clearToolCallState(turn)
         if (timer !== undefined) clearTimeout(timer)
         if (listening) turn.signal.removeEventListener('abort', onAbort)
       }
