@@ -10,8 +10,15 @@
  * - `MOCK_MODEL_ECHO`, `MOCK_EFFORT_ECHO`, `MOCK_SET_EMPTY`, `MOCK_MODEL_RESET_ON_EFFORT`, `MOCK_RESUME_CONFIG` — receipt fault injection.
  *
  * A prompt containing `needs-permission` asks for permission before answering and reports the decision; a prompt
- * containing `hang` waits for `session/cancel`. Every answer reports the turn number, the session history, and the
- * model and effort that the client set through configuration options or the `-m` / `--reasoning-effort` arguments.
+ * containing `hang` streams one tool call and narration, then waits for `session/cancel` (a prompt also containing
+ * `ignore` never answers that cancel, so the client's grace timer decides); `hang-tool-done` finishes its tool first
+ * and streams narration after it before waiting for `session/cancel`. A prompt of `truncated` streams prose and
+ * settles with stop reason `max_tokens`. A prompt of `narrative` replays a real ZCode turn shape: a thought,
+ * narration around tool calls, a messageId boundary, a failing tool, and the trailing summary. Settlement faults:
+ * `fail-stop` streams a thought and narration, then stops with `max_turn_requests`; `prompt-error` streams the same
+ * and fails the request; `die` streams the same and exits without answering. Every answer reports the turn number,
+ * the session history, and the model and effort that the client set through configuration options or the
+ * `-m` / `--reasoning-effort` arguments.
  *
  * Not a spec: the tests launch it with `process.execPath`, which strips its types.
  * @module
@@ -134,6 +141,8 @@ function requireAuth(): void {
 }
 
 let resolveCancel: (() => void) | undefined
+/** Set by a `hang` prompt that ignores `session/cancel` until the client's grace timer closes the process. */
+let ignoreCancel = false
 
 async function prompt(sessionId: string, text: string, client: AgentContext): Promise<string> {
   const history = [...readHistory(sessionId), text]
@@ -164,6 +173,42 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
     await client.notify(methods.client.session.update, {
       sessionId, update: { sessionUpdate: 'usage_update', used: 300, size: 8000 },
     })
+  }
+  if (text === 'truncated') {
+    // Two streamed increments of one answer, then the turn settles truncated: the open run is the answer.
+    const truncUpdate = (update: Record<string, unknown>): Promise<unknown> =>
+      client.notify(methods.client.session.update, { sessionId, update: update as SessionUpdate })
+    await truncUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '写到一半的' } })
+    await truncUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '回答被截断' } })
+    return 'max_tokens'
+  }
+  if (text === 'narrative') {
+    const narrate = (update: Record<string, unknown>): Promise<unknown> =>
+      client.notify(methods.client.session.update, { sessionId, update: update as SessionUpdate })
+    // Real ZCode turn shape: a thought, narration before each tool call, a messageId boundary that starts a
+    // new message without a tool between, a failing tool, and the trailing summary the turn settles with.
+    await narrate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '我想先看看文件' } })
+    await narrate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '我先查看一下目录结构。' } })
+    await narrate({ sessionUpdate: 'tool_call', toolCallId: 'narr-list', title: 'List files', kind: 'read', status: 'in_progress', name: 'list_files', rawInput: { path: '.' } })
+    await narrate({ sessionUpdate: 'tool_call_update', toolCallId: 'narr-list', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'a.ts\nb.ts\nc.ts' } }] })
+    await narrate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '目录里有 3 个文件。' }, messageId: 'm1' })
+    await narrate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '接下来检查配置。' }, messageId: 'm2' })
+    await narrate({ sessionUpdate: 'tool_call', toolCallId: 'narr-config', title: 'Read config', kind: 'read', status: 'in_progress', name: 'read_file', rawInput: { path: 'config.json' } })
+    await narrate({ sessionUpdate: 'tool_call_update', toolCallId: 'narr-config', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'ENOENT: config.json' } }], rawOutput: { exitCode: 1 } })
+    await narrate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '读取失败，我总结一下：配置缺失。' } })
+    return 'end_turn'
+  }
+  if (text === 'fail-stop' || text === 'prompt-error' || text === 'die') {
+    // A thought and an open narration run, then a failed turn without any further protocol interrupt.
+    const faultUpdate = (update: Record<string, unknown>): Promise<unknown> =>
+      client.notify(methods.client.session.update, { sessionId, update: update as SessionUpdate })
+    await faultUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '失败前的思考' } })
+    await faultUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '失败前的旁白' } })
+    if (text === 'fail-stop') return 'max_turn_requests'
+    if (text === 'prompt-error') throw RequestError.internalError(undefined, 'mock prompt failure')
+    // The agent exits without answering its prompt, after the notifications were flushed to the pipe.
+    setTimeout(() => { process.exit(0) }, 30)
+    return await new Promise<string>(() => {})
   }
   if (text === 'tool-details') {
     const toolUpdate = (update: Record<string, unknown>): Promise<unknown> =>
@@ -224,17 +269,40 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
     sessionId,
     update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } },
   })
-  if (text === 'usage' || text === 'compacted') {
+  if (text === 'usage' || text === 'compacted' || text === 'usage-200k' || text === 'compacted-200k') {
+    const used = text.startsWith('usage') ? 48000 : 8000
+    const size = text.endsWith('-200k') ? 200_000 : 96_000
     await client.notify(methods.client.session.update, {
-      sessionId, update: { sessionUpdate: 'usage_update', used: text === 'usage' ? 48000 : 8000, size: 96000 },
+      sessionId, update: { sessionUpdate: 'usage_update', used, size },
     })
+  }
+  if (text === 'hang-tool-done') {
+    // A tool that already finished, narration after it, then a cancel before the next tool or answer.
+    const doneUpdate = (update: Record<string, unknown>): Promise<unknown> =>
+      client.notify(methods.client.session.update, { sessionId, update: update as SessionUpdate })
+    await doneUpdate({ sessionUpdate: 'tool_call', toolCallId: 'finished', title: 'Finished tool', kind: 'execute', status: 'in_progress' })
+    await doneUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'finished', status: 'completed', rawOutput: { exitCode: 0 } })
+    ignoreCancel = false
+    const cancelled = new Promise<void>((resolve) => { resolveCancel = resolve })
+    await doneUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '工具已完成，正在整理结果…' } })
+    await cancelled
+    return 'cancelled'
   }
   if (text.includes('hang')) {
     await client.notify(methods.client.session.update, {
       sessionId,
       update: { sessionUpdate: 'tool_call', toolCallId: 'shell', title: 'Shell', kind: 'execute', status: 'in_progress' },
     })
-    await new Promise<void>((resolve) => { resolveCancel = resolve })
+    // Register the cancel waiter before the narration is written, so a cancel racing the tool announcement is never lost.
+    ignoreCancel = text.includes('ignore')
+    const cancelled = new Promise<void>((resolve) => { resolveCancel = resolve })
+    await client.notify(methods.client.session.update, {
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '正在运行命令，等待取消…' } },
+    })
+    // Narration is on the wire now; a test that closes the conversation instead of cancelling waits for this marker.
+    writeFileSync(join(stateDir, 'hanging.log'), `${process.pid}\n`)
+    await cancelled
     return 'cancelled'
   }
   await client.notify(methods.client.session.update, {
@@ -359,12 +427,12 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
       }
     }
     return {
-      stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled',
+      stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' | 'max_turn_requests',
       ...text === 'plan' ? { usage } : {},
     }
   })
   .onNotification(methods.agent.session.cancel, () => {
-    resolveCancel?.()
+    if (!ignoreCancel) resolveCancel?.()
     return Promise.resolve()
   })
   .connect(ndJsonStream(

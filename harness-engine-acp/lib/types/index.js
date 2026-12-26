@@ -15,6 +15,8 @@ export const name = 'harness-engine-acp';
 export const inject = ['harness', 'subprocess'];
 /** Deprecated gateway model excluded unless a config explicitly overrides the list. */
 const DEFAULT_UNAVAILABLE_MODELS = ['gemini-4-argon'];
+/** ZCode CLI initializes contextWindow to this value before it resolves model metadata. */
+const ZCODE_INITIAL_CONTEXT_WINDOW = 200_000;
 const permissionMode = z.union(['allow', 'ask', 'reject']);
 const Model = z.object({
     id: z.string().min(1).required().description('Model id the engine accepts.'),
@@ -222,7 +224,16 @@ export function apply(ctx, config) {
         permission: { presets: permission.presets, fallback: permission.fallback },
         idleTimeoutMs: resolved.idleTimeoutMs,
         ...resolved.approvalTimeoutMs === undefined ? {} : { approvalTimeoutMs: resolved.approvalTimeoutMs },
-        open: request => openAcpConversation(spec, request),
+        open: request => {
+            // ZCode can forward its initial size even after model selection. The host has already
+            // resolved the selected model's window, including any user override, for this request.
+            const context = resolved.engine === 'zcode' ? request.agent.session.requestContext() : undefined;
+            if (context?.provider === request.provider && context.model === request.model
+                && context.contextWindow !== undefined && context.contextWindow !== ZCODE_INITIAL_CONTEXT_WINDOW) {
+                return openAcpConversation({ ...spec, placeholderContextWindow: ZCODE_INITIAL_CONTEXT_WINDOW }, request);
+            }
+            return openAcpConversation(spec, request);
+        },
     });
     if (catalogFile !== undefined || autoCatalog)
         watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes);

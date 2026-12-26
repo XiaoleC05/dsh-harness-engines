@@ -7,6 +7,67 @@ import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION, client, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import { HarnessError } from "@deepseek-ai/dsh-error";
 import { z as z$1 } from "zod";
+//#region lib/types/narrative.js
+/**
+* Protocol-order narrative segmentation of one ACP turn: ACP streams prose without a phase marker, so real
+* thoughts, progress narration, and the final answer are told apart by what the protocol does around them —
+* never by their text content.
+* @module
+*/
+/**
+* Segments the prose updates of one turn. Message chunks buffer into the one open message run, and a run
+* closes — and is classified — only when the protocol interrupts it:
+*
+* - a tool call or tool update emitted after it proves the run was progress narration (`commentary`);
+* - a different explicit `messageId` proves the agent started a new message (`commentary`);
+* - the turn settling with the run still open makes it the trailing answer (`answer`).
+*
+* `agent_thought_chunk` never buffers and never splits a run: thoughts are reasoning wherever they appear,
+* and a final answer may interleave text and thought blocks.
+*/
+var AcpTurnNarrative = class {
+	run = [];
+	runId;
+	/** A thought streams immediately; an empty chunk emits nothing. */
+	thought(text) {
+		return text.length === 0 ? [] : [{
+			channel: "reasoning",
+			text
+		}];
+	}
+	/**
+	* Buffer one message chunk; when the chunk starts a new message, the interrupted run closes first and is
+	* returned as commentary.
+	* @param text - the chunk text; an empty chunk buffers nothing.
+	* @param messageId - the chunk's `messageId`, when the agent sends one.
+	*/
+	message(text, messageId) {
+		if (text.length === 0) return [];
+		const closed = this.runId !== void 0 && messageId != null && messageId !== this.runId ? [this.closeRun("commentary")] : [];
+		this.run.push(text);
+		if (messageId != null) this.runId = messageId;
+		return closed;
+	}
+	/** The open run was followed by a tool event, so it was narration; the run is closed either way. */
+	toolInterrupt() {
+		return this.run.length === 0 ? [] : [this.closeRun("commentary")];
+	}
+	/** The turn settled with this run still open, so it is the trailing answer, whatever the stop reason was. */
+	settle() {
+		return this.run.length === 0 ? [] : [this.closeRun("answer")];
+	}
+	/** Join the buffered chunks of the open run into one segment and start an empty run. */
+	closeRun(channel) {
+		const segment = {
+			channel,
+			text: this.run.join("")
+		};
+		this.run = [];
+		this.runId = void 0;
+		return segment;
+	}
+};
+//#endregion
 //#region lib/types/conversation.js
 /**
 * One Session's persistent ACP conversation: a long-lived agent process, one ACP session created or resumed when the
@@ -283,6 +344,48 @@ function clearToolCallState(request) {
 function isToolCallTerminal(request, toolCallId) {
 	return toolCallTrackers.get(request)?.terminal.has(toolCallId) === true;
 }
+/** Per-turn narrative segmentation; a settled turn drops its tracker with the tool call state. */
+const narratives = /* @__PURE__ */ new WeakMap();
+/** The narrative segmentation of one active turn, created on first prose. */
+function narrativeOf(request) {
+	let narrative = narratives.get(request);
+	if (narrative === void 0) {
+		narrative = new AcpTurnNarrative();
+		narratives.set(request, narrative);
+	}
+	return narrative;
+}
+/**
+* Flush any prose that straggled in after settlement as answer text — turn output is never dropped — and
+* drop the turn's narrative segmentation.
+* @param request - the finished turn.
+*/
+function clearNarrativeState(request) {
+	emitNarrative(request, narrativeOf(request).settle());
+	narratives.delete(request);
+}
+/**
+* Project one narrative segment onto the host contract. Narration and the answer both stay native `text`
+* blocks, classified by `phase`: `commentary` marks progress narration, `answer` marks the trailing final
+* answer. Commentary is never re-emitted as reasoning; only real `agent_thought_chunk` prose is reasoning.
+* @param segment - one classified prose segment.
+* @returns the host event.
+*/
+function narrativeEvent(segment) {
+	if (segment.channel === "reasoning") return {
+		kind: "reasoning",
+		text: segment.text
+	};
+	return {
+		kind: "text",
+		text: segment.text,
+		phase: segment.channel
+	};
+}
+/** Emit classified prose segments onto the turn in order. */
+function emitNarrative(request, segments) {
+	for (const segment of segments) request.emit(narrativeEvent(segment));
+}
 /** Wrapper keys under which structured engine output nests its exit facts. */
 const OUTPUT_WRAPPERS = [
 	"result",
@@ -476,22 +579,20 @@ function toolDetailOf(state, status) {
 }
 /**
 * Forward one session update of the active turn as an engine event.
+*
+* Prose is classified by protocol order, never by content: message chunks buffer into the turn's one open
+* message run (`AcpTurnNarrative`) and become the answer only when the turn settles with the run still open.
+* Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order.
 * @param update - the ACP session update.
 * @param request - the active turn.
 */
 function forwardUpdate(update, request) {
 	switch (update.sessionUpdate) {
 		case "agent_message_chunk":
-			if (update.content.type === "text") request.emit({
-				kind: "text",
-				text: update.content.text
-			});
+			if (update.content.type === "text") emitNarrative(request, narrativeOf(request).message(update.content.text, update.messageId));
 			return;
 		case "agent_thought_chunk":
-			if (update.content.type === "text") request.emit({
-				kind: "reasoning",
-				text: update.content.text
-			});
+			if (update.content.type === "text") emitNarrative(request, narrativeOf(request).thought(update.content.text));
 			return;
 		case "tool_call": {
 			const tracker = toolCallTrackerOf(request);
@@ -501,6 +602,7 @@ function forwardUpdate(update, request) {
 			const status = update.status ?? "pending";
 			state.status = status;
 			const detail = toolDetailOf(state, status);
+			emitNarrative(request, narrativeOf(request).toolInterrupt());
 			request.emit({
 				kind: "tool",
 				callId: update.toolCallId,
@@ -524,6 +626,7 @@ function forwardUpdate(update, request) {
 			const status = update.status ?? state.status ?? "in_progress";
 			state.status = status;
 			const detail = toolDetailOf(state, status);
+			emitNarrative(request, narrativeOf(request).toolInterrupt());
 			request.emit({
 				kind: "tool",
 				callId: update.toolCallId,
@@ -647,10 +750,13 @@ async function openAcpConversation(spec, request) {
 			receiveModes(update.configOptions);
 		}
 		if (update.sessionUpdate === "usage_update") {
-			if (Number.isSafeInteger(update.used) && update.used >= 0 && Number.isSafeInteger(update.size) && update.size > 0) occupancy = {
-				used: update.used,
-				size: update.size
-			};
+			if (Number.isSafeInteger(update.used) && update.used >= 0 && Number.isSafeInteger(update.size) && update.size > 0) {
+				const size = update.size === spec.placeholderContextWindow ? occupancy?.size : update.size;
+				occupancy = {
+					used: update.used,
+					size
+				};
+			}
 			const cost = update.cost;
 			if (cost?.currency === "USD" && Number.isFinite(cost.amount) && cost.amount >= 0) {
 				if (turn && sessionCost !== void 0 && cost.amount >= sessionCost) turn.costUsd = (turn.costUsd ?? 0) + (cost.amount - sessionCost);
@@ -1088,6 +1194,7 @@ async function openAcpConversation(spec, request) {
 					closed.then(() => ({ kind: "closed" })),
 					cancelled.promise.then(() => ({ kind: "cancel-timeout" }))
 				]);
+				emitNarrative(turn, narrativeOf(turn).settle());
 				switch (settled.kind) {
 					case "response": {
 						const reading = promptUsageReading(settled.response);
@@ -1138,6 +1245,7 @@ async function openAcpConversation(spec, request) {
 				active = void 0;
 				executions.clear();
 				clearToolCallState(turn);
+				clearNarrativeState(turn);
 				if (timer !== void 0) clearTimeout(timer);
 				if (listening) turn.signal.removeEventListener("abort", onAbort);
 			}
@@ -1613,6 +1721,8 @@ const name = "harness-engine-acp";
 const inject = ["harness", "subprocess"];
 /** Deprecated gateway model excluded unless a config explicitly overrides the list. */
 const DEFAULT_UNAVAILABLE_MODELS = ["gemini-4-argon"];
+/** ZCode CLI initializes contextWindow to this value before it resolves model metadata. */
+const ZCODE_INITIAL_CONTEXT_WINDOW = 2e5;
 const permissionMode = z.union([
 	"allow",
 	"ask",
@@ -1832,7 +1942,14 @@ function apply(ctx, config) {
 		},
 		idleTimeoutMs: resolved.idleTimeoutMs,
 		...resolved.approvalTimeoutMs === void 0 ? {} : { approvalTimeoutMs: resolved.approvalTimeoutMs },
-		open: (request) => openAcpConversation(spec, request)
+		open: (request) => {
+			const context = resolved.engine === "zcode" ? request.agent.session.requestContext() : void 0;
+			if (context?.provider === request.provider && context.model === request.model && context.contextWindow !== void 0 && context.contextWindow !== ZCODE_INITIAL_CONTEXT_WINDOW) return openAcpConversation({
+				...spec,
+				placeholderContextWindow: ZCODE_INITIAL_CONTEXT_WINDOW
+			}, request);
+			return openAcpConversation(spec, request);
+		}
 	});
 	if (catalogFile !== void 0 || autoCatalog) watchCatalog(ctx, resolved.engine, () => catalogFile, refreshCatalogFile, autoCatalog, routes);
 	if (resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true) {

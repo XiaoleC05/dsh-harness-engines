@@ -29,6 +29,7 @@ import { z } from 'zod'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
   HarnessEngineConversation,
+  HarnessEngineEvent,
   HarnessEngineOpenRequest,
   HarnessEngineToolDetail,
   HarnessEngineToolDiff,
@@ -38,6 +39,7 @@ import type {
   HarnessEngineTurnRequest,
 } from 'dsh-harness'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
+import { AcpTurnNarrative, type AcpNarrativeSegment } from './narrative.ts'
 
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
@@ -85,6 +87,8 @@ export interface AcpConversationSpec {
   readonly onModels?: (models: unknown) => void
   /** Submit the final startup `configOptions` snapshot to `onModels` for agents that advertise models only as a model config option. */
   readonly modelsFromAcpConfigOptions?: boolean
+  /** A projection seed that carries usage but does not supersede the model or a confirmed live limit. */
+  readonly placeholderContextWindow?: number
   /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */
   readonly isCatalogModel?: (value: string) => boolean
   /** Authentication method used when the agent answers `auth_required`. */
@@ -421,6 +425,46 @@ function isToolCallTerminal(request: HarnessEngineTurnRequest, toolCallId: strin
   return toolCallTrackers.get(request)?.terminal.has(toolCallId) === true
 }
 
+/** Per-turn narrative segmentation; a settled turn drops its tracker with the tool call state. */
+const narratives = new WeakMap<HarnessEngineTurnRequest, AcpTurnNarrative>()
+
+/** The narrative segmentation of one active turn, created on first prose. */
+function narrativeOf(request: HarnessEngineTurnRequest): AcpTurnNarrative {
+  let narrative = narratives.get(request)
+  if (narrative === undefined) {
+    narrative = new AcpTurnNarrative()
+    narratives.set(request, narrative)
+  }
+  return narrative
+}
+
+/**
+ * Flush any prose that straggled in after settlement as answer text — turn output is never dropped — and
+ * drop the turn's narrative segmentation.
+ * @param request - the finished turn.
+ */
+export function clearNarrativeState(request: HarnessEngineTurnRequest): void {
+  emitNarrative(request, narrativeOf(request).settle())
+  narratives.delete(request)
+}
+
+/**
+ * Project one narrative segment onto the host contract. Narration and the answer both stay native `text`
+ * blocks, classified by `phase`: `commentary` marks progress narration, `answer` marks the trailing final
+ * answer. Commentary is never re-emitted as reasoning; only real `agent_thought_chunk` prose is reasoning.
+ * @param segment - one classified prose segment.
+ * @returns the host event.
+ */
+function narrativeEvent(segment: AcpNarrativeSegment): HarnessEngineEvent {
+  if (segment.channel === 'reasoning') return { kind: 'reasoning', text: segment.text }
+  return { kind: 'text', text: segment.text, phase: segment.channel }
+}
+
+/** Emit classified prose segments onto the turn in order. */
+function emitNarrative(request: HarnessEngineTurnRequest, segments: readonly AcpNarrativeSegment[]): void {
+  for (const segment of segments) request.emit(narrativeEvent(segment))
+}
+
 /** Wrapper keys under which structured engine output nests its exit facts. */
 const OUTPUT_WRAPPERS = ['result', 'metadata', 'meta', '_meta', 'details', 'structuredContent', 'structured_content'] as const
 
@@ -620,16 +664,20 @@ function toolDetailOf(state: AcpToolCallState, status: HarnessEngineToolStatus):
 
 /**
  * Forward one session update of the active turn as an engine event.
+ *
+ * Prose is classified by protocol order, never by content: message chunks buffer into the turn's one open
+ * message run (`AcpTurnNarrative`) and become the answer only when the turn settles with the run still open.
+ * Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order.
  * @param update - the ACP session update.
  * @param request - the active turn.
  */
 export function forwardUpdate(update: SessionUpdate, request: HarnessEngineTurnRequest): void {
   switch (update.sessionUpdate) {
     case 'agent_message_chunk':
-      if (update.content.type === 'text') request.emit({ kind: 'text', text: update.content.text })
+      if (update.content.type === 'text') emitNarrative(request, narrativeOf(request).message(update.content.text, update.messageId))
       return
     case 'agent_thought_chunk':
-      if (update.content.type === 'text') request.emit({ kind: 'reasoning', text: update.content.text })
+      if (update.content.type === 'text') emitNarrative(request, narrativeOf(request).thought(update.content.text))
       return
     case 'tool_call': {
       const tracker = toolCallTrackerOf(request)
@@ -639,6 +687,9 @@ export function forwardUpdate(update: SessionUpdate, request: HarnessEngineTurnR
       const status = update.status ?? 'pending'
       state.status = status
       const detail = toolDetailOf(state, status)
+      // Prose buffered before a starting tool call was progress narration; flush it first so the emitted
+      // order keeps the protocol order. A late update for a closed call returns above and flushes nothing.
+      emitNarrative(request, narrativeOf(request).toolInterrupt())
       request.emit({
         kind: 'tool',
         callId: update.toolCallId,
@@ -669,6 +720,8 @@ export function forwardUpdate(update: SessionUpdate, request: HarnessEngineTurnR
       const status = update.status ?? state.status ?? 'in_progress'
       state.status = status
       const detail = toolDetailOf(state, status)
+      // Prose buffered before a live tool state was progress narration; flush it first, before the tool event.
+      emitNarrative(request, narrativeOf(request).toolInterrupt())
       request.emit({
         kind: 'tool',
         callId: update.toolCallId,
@@ -755,7 +808,7 @@ export async function openAcpConversation(
       modeConfig = undefined
     }
   }
-  let occupancy: { used: number; size: number } | undefined
+  let occupancy: { used: number; size: number | undefined } | undefined
   // Agents that never send usage_update still report the prompt side with the settled response.
   let lastPromptUsed: number | undefined
   /** Whether the agent advertised image content in `session/prompt`. */
@@ -801,7 +854,8 @@ export async function openAcpConversation(
         // ACP reports an absolute reading. A compaction can reduce it between turns.
         if (Number.isSafeInteger(update.used) && update.used >= 0
           && Number.isSafeInteger(update.size) && update.size > 0) {
-          occupancy = { used: update.used, size: update.size }
+          const size = update.size === spec.placeholderContextWindow ? occupancy?.size : update.size
+          occupancy = { used: update.used, size }
         }
         const cost = update.cost
         if (cost?.currency === 'USD' && Number.isFinite(cost.amount) && cost.amount >= 0) {
@@ -1167,6 +1221,9 @@ export async function openAcpConversation(
           closed.then(() => ({ kind: 'closed' as const })),
           cancelled.promise.then(() => ({ kind: 'cancel-timeout' as const })),
         ])
+        // The prompt settled, so the message run still open now is the trailing answer, whatever the stop
+        // reason was; earlier runs were already flushed as narration when tools or new messages interrupted them.
+        emitNarrative(turn, narrativeOf(turn).settle())
         switch (settled.kind) {
           case 'response': {
             const reading = promptUsageReading(settled.response)
@@ -1208,6 +1265,7 @@ export async function openAcpConversation(
         active = undefined
         executions.clear()
         clearToolCallState(turn)
+        clearNarrativeState(turn)
         if (timer !== undefined) clearTimeout(timer)
         if (listening) turn.signal.removeEventListener('abort', onAbort)
       }

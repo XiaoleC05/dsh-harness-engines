@@ -13,6 +13,7 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import HarnessService from '../../harness/src/index.ts'
+import type { HarnessEngineEvent, HarnessEngineTurnRequest } from '../../harness/src/types.ts'
 import { createUserMessage, type Message, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -243,6 +244,43 @@ describe('harness ACP engine', () => {
     expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 8000, contextWindow: 96000 })
     const messages = (await agent.session.readEvents()).filter(event => event.type === 'assistant/message')
     expect(messages.at(-1)?.data.usage).toBeUndefined()
+  })
+
+  it.each([
+    { engine: 'zcode', configured: 1_000_000, expected: 1_000_000 },
+    { engine: 'zcode', configured: 512_000, expected: 512_000 },
+    { engine: 'zcode', configured: undefined, expected: 200_000 },
+    { engine: 'mock', configured: 1_000_000, expected: 200_000 },
+  ])('resolves $engine capacity for a new session with $configured configured and 200K reported', async ({ engine, configured, expected }) => {
+    const model = 'zcode-bigmodel\\glm-5.3-flash'
+    const { ctx, create } = await rig({
+      model,
+      env: { MOCK_MODELS: model },
+      engine: { engine, routes: { mock: { displayName: 'Mock ACP', models: [
+        { id: model, ...configured === undefined ? {} : { contextWindow: configured } },
+      ] } } },
+    })
+    const { agent } = await create('acp-context-window')
+    await send(agent, 'usage-200k')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 48_000, contextWindow: expected })
+    expect(agent.session.requestContext()?.contextWindow).toBe(expected)
+    await send(agent, 'compacted-200k')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 8_000, contextWindow: expected })
+    expect(agent.session.requestContext()?.contextWindow).toBe(expected)
+    if (configured === expected) {
+      const events = (await agent.session.readEvents()).filter(event => event.type === 'request/context')
+      expect(events.map(event => event.data.contextWindow)).not.toContain(200_000)
+    }
+  })
+
+  it('keeps a confirmed ZCode window when a later compaction reports the initial 200K size', async () => {
+    const { ctx, create } = await rig({ engine: { engine: 'zcode' } })
+    const { agent } = await create('acp-zcode-resized')
+    await send(agent, 'usage')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 48_000, contextWindow: 96_000 })
+    await send(agent, 'compacted-200k')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 8_000, contextWindow: 96_000 })
+    expect(agent.session.requestContext()?.contextWindow).toBe(96_000)
   })
 
   it('publishes Grok metadata usage for one call but only bills a multi-call aggregate', async () => {
@@ -1506,6 +1544,260 @@ describe('harness ACP engine', () => {
     expect(starts()).toHaveLength(1)
   })
 
+  it('keeps the narration buffered behind a running tool when the turn is cancelled', { timeout: TIMEOUT }, async () => {
+    const { ctx, state, create } = await rig()
+    const { agent } = await create('acp-cancel-narration')
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hang now' }], source: { kind: 'user' } }))
+    const status = () => ctx.harness.processStatus(agent.id)
+    const deadline = Date.now() + TIMEOUT / 2
+    while (!promptReached(state, 'hang now') || status()?.children !== 1) {
+      if (Date.now() > deadline) throw new Error('mock agent never reached the hanging tool call')
+      await sleep(20)
+    }
+    // The shell tool is running and the adapter has buffered its trailing narration as the open message run.
+    agent.cancel({ kind: 'user' })
+    await agent.whenIdle()
+    expect(status()).toMatchObject({ busy: false, children: 0 })
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'aborted' } })
+
+    interface PersistedAssistant { readonly interrupted?: boolean; readonly turn?: number; readonly step?: number; readonly message?: { readonly content?: readonly { readonly type: string; readonly text?: string }[] } }
+    const snapshot = async () => {
+      const log = await agent.session.readEvents()
+      const replies = log.filter(event => event.type === 'assistant/message').map(event => event.data as unknown as PersistedAssistant)
+        // Synthetic call ads for engine tool cards carry only tool-call blocks; they are not assistant prose.
+        .filter(data => (data.message?.content ?? []).some(block => block.type !== 'tool-call'))
+      return { log, replies }
+    }
+    const { log, replies } = await snapshot()
+    // The narration reached the adapter only after the cancel request, while the shell tool was still running.
+    // It must be kept in the durable log as an interrupted assistant tail, never stranded in an unopened step.
+    const blocks = replies.flatMap(reply => reply.message?.content ?? [])
+    expect(blocks.filter(block => block.type === 'text').map(block => block.text).join('')).toBe('正在运行命令，等待取消…')
+    expect(blocks.filter(block => block.type === 'reasoning').map(block => block.text)).toEqual(['thinking'])
+    expect(replies.length).toBeGreaterThan(0)
+    expect(replies.every(reply => reply.interrupted === true)).toBe(true)
+    // Exactly once, inside the aborted turn's own step, and nothing assistant-like after turn/end.
+    const turnEnd = log.map(event => event.type).lastIndexOf('turn/end')
+    expect(turnEnd).toBeGreaterThan(-1)
+    expect(log.slice(turnEnd + 1).some(event => event.type === 'assistant/message' || event.type === 'step/start')).toBe(false)
+    for (const reply of replies) {
+      const at = log.findIndex(event => event.type === 'assistant/message' && (event.data as unknown as PersistedAssistant) === reply)
+      expect(at).toBeGreaterThan(-1)
+      expect(at).toBeLessThan(turnEnd)
+    }
+    // The in-flight shell tool was closed by the host as a failed result, while the adapter never fabricated a terminal state.
+    const calls = log.filter(event => event.type === 'tool/call').map(event => ({
+      callId: (event.data as unknown as { callId: string }).callId,
+      args: JSON.parse((event.data as unknown as { arguments: string }).arguments) as { action?: string },
+    }))
+    const shell = calls.find(call => call.args.action === 'Shell')
+    expect(shell).toBeDefined()
+    const results = log.filter(event => event.type === 'tool/result').map(event => event.data as unknown as { message?: { toolCallId?: string; isError?: boolean } })
+    expect(results.find(result => result.message?.toolCallId === shell?.callId)?.message?.isError).toBe(true)
+    // No late duplicate or replay of the trailing run after the turn settled.
+    await sleep(120)
+    const later = await snapshot()
+    expect(later.log.length).toBe(log.length)
+    expect(later.replies).toEqual(replies)
+  })
+
+  it('keeps the narration that followed a completed tool when the turn is cancelled before the next event', { timeout: TIMEOUT }, async () => {
+    const { agent } = await (await rig()).create('acp-cancel-after-tool')
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'hang-tool-done' }], source: { kind: 'user' } }))
+    const deadline = Date.now() + TIMEOUT / 2
+    // Wait until the finished tool reached the host log; the mock then writes its narration before answering cancel.
+    const toolReached = async () => (await agent.session.readEvents()).some(event => event.type === 'tool/call'
+      && ((event.data as unknown as { arguments?: string }).arguments ?? '').includes('Finished tool'))
+    while (!(await toolReached())) {
+      if (Date.now() > deadline) throw new Error('mock agent never finished its tool call')
+      await sleep(20)
+    }
+    agent.cancel({ kind: 'user' })
+    await agent.whenIdle()
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'aborted' } })
+    interface PersistedAssistant { readonly interrupted?: boolean; readonly message?: { readonly content?: readonly { readonly type: string; readonly text?: string }[] } }
+    const replies = (await agent.session.readEvents()).filter(event => event.type === 'assistant/message')
+      .map(event => event.data as unknown as PersistedAssistant)
+      .filter(data => (data.message?.content ?? []).some(block => block.type !== 'tool-call'))
+    // The narration came after the tool had already completed: it was still the open answer run when the turn was cancelled.
+    const text = replies.flatMap(reply => reply.message?.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('')
+    expect(text).toBe('工具已完成，正在整理结果…')
+    expect(replies.length).toBeGreaterThan(0)
+    expect(replies.every(reply => reply.interrupted === true)).toBe(true)
+  })
+
+  it('separates real thoughts, progress narration, and the trailing answer across tool calls', { timeout: TIMEOUT }, async () => {
+    const { create } = await rig()
+    const { agent } = await create('acp-narrative')
+    await send(agent, 'narrative')
+    // The host turns each narration run into its own native step, so one engine turn yields several
+    // assistant messages: the thought with its narration, the mid-turn narration, then the answer.
+    const messages = assistants(agent)
+    expect(messages).toHaveLength(3)
+    expect(textOf(messages[0], 'reasoning')).toBe('我想先看看文件')
+    expect(textOf(messages[0])).toBe('我先查看一下目录结构。')
+    expect(textOf(messages[1], 'reasoning')).toBe('')
+    expect(textOf(messages[1])).toBe('目录里有 3 个文件。接下来检查配置。')
+    // Only the summary that was still open at settle time is the final body, after the failed tool.
+    expect(textOf(messages.at(-1))).toBe('读取失败，我总结一下：配置缺失。')
+  })
+
+  it('settles the prose open at truncation as the answer and reports max tokens', { timeout: TIMEOUT }, async () => {
+    const { create } = await rig()
+    const { agent } = await create('acp-truncated')
+    await send(agent, 'truncated')
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'max-tokens' } })
+    // Both streamed increments merge into the one answer the truncated turn settles with.
+    expect(textOf(assistants(agent).at(-1))).toBe('写到一半的回答被截断')
+  })
+
+  it('forwards a narrated turn with every run classified in protocol order', { timeout: TIMEOUT }, async () => {
+    const conversation = await directConversation(directory('dsh-acp-direct-narrative-'))
+    try {
+      const events: HarnessEngineEvent[] = []
+      const outcome = await conversation.turn(turnOf(events, ['narrative'], new AbortController().signal))
+      expect(outcome).toEqual({ kind: 'completed' })
+      expect(events.map(event => event.kind)).toEqual(['reasoning', 'text', 'tool', 'tool', 'text', 'text', 'tool', 'tool', 'text'])
+      expect(events[0]).toEqual({ kind: 'reasoning', text: '我想先看看文件' })
+      expect(events[1]).toEqual({ kind: 'text', text: '我先查看一下目录结构。', phase: 'commentary' })
+      expect(events[4]).toEqual({ kind: 'text', text: '目录里有 3 个文件。', phase: 'commentary' })
+      expect(events[5]).toEqual({ kind: 'text', text: '接下来检查配置。', phase: 'commentary' })
+      expect(events[7]).toMatchObject({ kind: 'tool', callId: 'narr-config', status: 'failed', detail: { exitCode: 1, error: 'ENOENT: config.json' } })
+      // The settle flush runs after the last chunk was buffered, so the trailing answer is complete, not raced.
+      expect(events.at(-1)).toEqual({ kind: 'text', text: '读取失败，我总结一下：配置缺失。', phase: 'answer' })
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('flushes the narration open at a cancellation as trailing answer prose', { timeout: TIMEOUT }, async () => {
+    const conversation = await directConversation(directory('dsh-acp-direct-cancel-'))
+    try {
+      const events: HarnessEngineEvent[] = []
+      const signal = new AbortController()
+      const settled = conversation.turn(turnOf(events, ['hang'], signal.signal))
+      const deadline = Date.now() + TIMEOUT / 2
+      while (!events.some(event => event.kind === 'tool' && event.callId === 'shell')) {
+        if (Date.now() > deadline) throw new Error('mock agent never reached the hanging tool call')
+        await sleep(20)
+      }
+      signal.abort()
+      expect(await settled).toEqual({ kind: 'cancelled' })
+      // Protocol order is kept end to end: completed observations, the real thought as reasoning, the live shell
+      // call still in progress, and only then the narration buffered behind it, flushed as trailing answer prose.
+      expect(events.map(event => event.kind === 'tool' ? `tool:${event.callId}:${event.status}` : `${event.kind}:${event.text}`)).toEqual([
+        'tool:read-1:in_progress',
+        'tool:read-1:completed',
+        'reasoning:thinking',
+        'tool:shell:in_progress',
+        'text:正在运行命令，等待取消…',
+      ])
+      expect(events.at(-1)).toEqual({ kind: 'text', text: '正在运行命令，等待取消…', phase: 'answer' })
+      // The cancelled turn never invents a terminal state for the tool the agent left in progress.
+      expect(events.filter(event => event.kind === 'tool' && event.callId === 'shell')).toHaveLength(1)
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('flushes received thoughts and narration before returning failed on a failed stop reason', { timeout: TIMEOUT }, async () => {
+    const conversation = await directConversation(directory('dsh-acp-direct-fail-stop-'))
+    try {
+      const events: HarnessEngineEvent[] = []
+      const outcome = await conversation.turn(turnOf(events, ['fail-stop'], new AbortController().signal))
+      expect(outcome).toMatchObject({ kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED' })
+      expect(outcome.kind === 'failed' ? outcome.message : '').toContain('request limit')
+      expect(events).toEqual([
+        { kind: 'reasoning', text: '失败前的思考' },
+        { kind: 'text', text: '失败前的旁白', phase: 'answer' },
+      ])
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('flushes received thoughts and narration before returning failed on a prompt error', { timeout: TIMEOUT }, async () => {
+    const conversation = await directConversation(directory('dsh-acp-direct-prompt-error-'))
+    try {
+      const events: HarnessEngineEvent[] = []
+      const outcome = await conversation.turn(turnOf(events, ['prompt-error'], new AbortController().signal))
+      expect(outcome).toMatchObject({ kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED' })
+      expect(outcome.kind === 'failed' ? outcome.message : '').toContain('failed the turn')
+      expect(events).toEqual([
+        { kind: 'reasoning', text: '失败前的思考' },
+        { kind: 'text', text: '失败前的旁白', phase: 'answer' },
+      ])
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('flushes received thoughts and narration before returning failed when the agent exits during the turn', { timeout: TIMEOUT }, async () => {
+    const conversation = await directConversation(directory('dsh-acp-direct-closed-'))
+    try {
+      const events: HarnessEngineEvent[] = []
+      const outcome = await conversation.turn(turnOf(events, ['die'], new AbortController().signal))
+      expect(outcome).toMatchObject({ kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED' })
+      // The lost connection surfaces either as the rejected prompt request or as the process exiting mid-turn.
+      expect(outcome.kind === 'failed' ? outcome.message : '').toMatch(/failed the turn: (?:ACP connection closed|Mock ACP .* during the turn\.)$/)
+      expect(events).toEqual([
+        { kind: 'reasoning', text: '失败前的思考' },
+        { kind: 'text', text: '失败前的旁白', phase: 'answer' },
+      ])
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('flushes the buffered narration before the grace timeout closes an agent that ignores cancellation', { timeout: TIMEOUT }, async () => {
+    const conversation = await directConversation(directory('dsh-acp-direct-cancel-timeout-'), { cancelGraceMs: 150 })
+    try {
+      const events: HarnessEngineEvent[] = []
+      const signal = new AbortController()
+      const settled = conversation.turn(turnOf(events, ['hang-ignore'], signal.signal))
+      const deadline = Date.now() + TIMEOUT / 2
+      while (!events.some(event => event.kind === 'tool' && event.callId === 'shell')) {
+        if (Date.now() > deadline) throw new Error('mock agent never reached the hanging tool call')
+        await sleep(20)
+      }
+      signal.abort()
+      expect(await settled).toEqual({ kind: 'cancelled' })
+      expect(events.map(event => event.kind)).toEqual(['tool', 'tool', 'reasoning', 'tool', 'text'])
+      expect(events.at(-1)).toEqual({ kind: 'text', text: '正在运行命令，等待取消…', phase: 'answer' })
+      expect(events.filter(event => event.kind === 'tool' && event.callId === 'shell')).toMatchObject([{ status: 'in_progress' }])
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('flushes the buffered narration before returning failed when the conversation closes mid-turn', { timeout: TIMEOUT }, async () => {
+    const dir = directory('dsh-acp-direct-close-')
+    const conversation = await directConversation(dir)
+    try {
+      const events: HarnessEngineEvent[] = []
+      const settled = conversation.turn(turnOf(events, ['hang'], new AbortController().signal))
+      const deadline = Date.now() + TIMEOUT / 2
+      // The mock marks the moment its narration reached the wire; give the client a beat to receive it before closing.
+      while (!existsSync(join(dir, 'hanging.log'))) {
+        if (Date.now() > deadline) throw new Error('mock agent never wrote its hanging narration')
+        await sleep(10)
+      }
+      await sleep(60)
+      await conversation.close()
+      const outcome = await settled
+      expect(outcome).toMatchObject({ kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED' })
+      expect(events.map(event => event.kind === 'tool' ? `tool:${event.callId}:${event.status}` : `${event.kind}:${event.text}`)).toEqual([
+        'tool:read-1:in_progress',
+        'tool:read-1:completed',
+        'reasoning:thinking',
+        'tool:shell:in_progress',
+        'text:正在运行命令，等待取消…',
+      ])
+      expect(events.at(-1)).toEqual({ kind: 'text', text: '正在运行命令，等待取消…', phase: 'answer' })
+    } finally {
+      await conversation.close()
+    }
+  })
   it('stops every agent process when the engine plugin unloads', { timeout: TIMEOUT }, async () => {
     const { engine, create, starts } = await rig()
     const { agent } = await create('acp-unload')
@@ -1533,6 +1825,46 @@ function alive(pid: number): boolean {
     // ESRCH: the process is gone.
     return false
   }
+}
+
+/** One conversation against the mock agent process, without the full harness rig, for turn-level assertions. */
+async function directConversation(state: string, overrides: Partial<AcpConversationSpec> = {}): Promise<ReturnType<typeof openAcpConversation>> {
+  const ctx = new Context()
+  contexts.push(ctx)
+  await ctx.plugin(LocalSubprocessRuntime)
+  const runtime = (ctx as unknown as { subprocess: { spawn: AcpConversationSpec['spawn'] } }).subprocess
+  return openAcpConversation({
+    displayName: 'Mock ACP',
+    command: process.execPath,
+    args: [mockAgent, '--mock-state', state],
+    configOptions: { model: 'model' },
+    resume: ['resume', 'load'],
+    startTimeoutMs: 30_000,
+    cancelGraceMs: 10_000,
+    disposeEofGraceMs: 6_000,
+    disposeGraceMs: 3_000,
+    spawn: request => runtime.spawn(request),
+    warn: () => {},
+    ...overrides,
+  }, {
+    provider: 'mock',
+    model: 'm1',
+    cwd: state,
+    env: {},
+    signal: new AbortController().signal,
+  } as never)
+}
+
+/** One engine turn request that records every forwarded event in order. */
+function turnOf(events: HarnessEngineEvent[], text: readonly string[], signal: AbortSignal): HarnessEngineTurnRequest {
+  return {
+    text: [...text],
+    images: [],
+    signal,
+    delivered: () => {},
+    emit: event => { events.push(event) },
+    decide: async () => 'allow' as const,
+  } as HarnessEngineTurnRequest
 }
 
 describe('harness ACP engine helpers', () => {

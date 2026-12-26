@@ -7,6 +7,7 @@ import { Readable, Writable } from 'node:stream';
 import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION, } from '@agentclientprotocol/sdk';
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { z } from 'zod';
+import { AcpTurnNarrative } from "./narrative.js";
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
  * `dsh-harness` at runtime; installed hosts load that plugin by file path.
@@ -290,6 +291,43 @@ export function clearToolCallState(request) {
 function isToolCallTerminal(request, toolCallId) {
     return toolCallTrackers.get(request)?.terminal.has(toolCallId) === true;
 }
+/** Per-turn narrative segmentation; a settled turn drops its tracker with the tool call state. */
+const narratives = new WeakMap();
+/** The narrative segmentation of one active turn, created on first prose. */
+function narrativeOf(request) {
+    let narrative = narratives.get(request);
+    if (narrative === undefined) {
+        narrative = new AcpTurnNarrative();
+        narratives.set(request, narrative);
+    }
+    return narrative;
+}
+/**
+ * Flush any prose that straggled in after settlement as answer text — turn output is never dropped — and
+ * drop the turn's narrative segmentation.
+ * @param request - the finished turn.
+ */
+export function clearNarrativeState(request) {
+    emitNarrative(request, narrativeOf(request).settle());
+    narratives.delete(request);
+}
+/**
+ * Project one narrative segment onto the host contract. Narration and the answer both stay native `text`
+ * blocks, classified by `phase`: `commentary` marks progress narration, `answer` marks the trailing final
+ * answer. Commentary is never re-emitted as reasoning; only real `agent_thought_chunk` prose is reasoning.
+ * @param segment - one classified prose segment.
+ * @returns the host event.
+ */
+function narrativeEvent(segment) {
+    if (segment.channel === 'reasoning')
+        return { kind: 'reasoning', text: segment.text };
+    return { kind: 'text', text: segment.text, phase: segment.channel };
+}
+/** Emit classified prose segments onto the turn in order. */
+function emitNarrative(request, segments) {
+    for (const segment of segments)
+        request.emit(narrativeEvent(segment));
+}
 /** Wrapper keys under which structured engine output nests its exit facts. */
 const OUTPUT_WRAPPERS = ['result', 'metadata', 'meta', '_meta', 'details', 'structuredContent', 'structured_content'];
 /** Find the first value `pick` accepts in structured raw output, including JSON-encoded strings and common wrapper objects. */
@@ -516,6 +554,10 @@ function toolDetailOf(state, status) {
 }
 /**
  * Forward one session update of the active turn as an engine event.
+ *
+ * Prose is classified by protocol order, never by content: message chunks buffer into the turn's one open
+ * message run (`AcpTurnNarrative`) and become the answer only when the turn settles with the run still open.
+ * Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order.
  * @param update - the ACP session update.
  * @param request - the active turn.
  */
@@ -523,11 +565,11 @@ export function forwardUpdate(update, request) {
     switch (update.sessionUpdate) {
         case 'agent_message_chunk':
             if (update.content.type === 'text')
-                request.emit({ kind: 'text', text: update.content.text });
+                emitNarrative(request, narrativeOf(request).message(update.content.text, update.messageId));
             return;
         case 'agent_thought_chunk':
             if (update.content.type === 'text')
-                request.emit({ kind: 'reasoning', text: update.content.text });
+                emitNarrative(request, narrativeOf(request).thought(update.content.text));
             return;
         case 'tool_call': {
             const tracker = toolCallTrackerOf(request);
@@ -538,6 +580,9 @@ export function forwardUpdate(update, request) {
             const status = update.status ?? 'pending';
             state.status = status;
             const detail = toolDetailOf(state, status);
+            // Prose buffered before a starting tool call was progress narration; flush it first so the emitted
+            // order keeps the protocol order. A late update for a closed call returns above and flushes nothing.
+            emitNarrative(request, narrativeOf(request).toolInterrupt());
             request.emit({
                 kind: 'tool',
                 callId: update.toolCallId,
@@ -571,6 +616,8 @@ export function forwardUpdate(update, request) {
             const status = update.status ?? state.status ?? 'in_progress';
             state.status = status;
             const detail = toolDetailOf(state, status);
+            // Prose buffered before a live tool state was progress narration; flush it first, before the tool event.
+            emitNarrative(request, narrativeOf(request).toolInterrupt());
             request.emit({
                 kind: 'tool',
                 callId: update.toolCallId,
@@ -708,7 +755,8 @@ export async function openAcpConversation(spec, request) {
             // ACP reports an absolute reading. A compaction can reduce it between turns.
             if (Number.isSafeInteger(update.used) && update.used >= 0
                 && Number.isSafeInteger(update.size) && update.size > 0) {
-                occupancy = { used: update.used, size: update.size };
+                const size = update.size === spec.placeholderContextWindow ? occupancy?.size : update.size;
+                occupancy = { used: update.used, size };
             }
             const cost = update.cost;
             if (cost?.currency === 'USD' && Number.isFinite(cost.amount) && cost.amount >= 0) {
@@ -1109,6 +1157,9 @@ export async function openAcpConversation(spec, request) {
                     closed.then(() => ({ kind: 'closed' })),
                     cancelled.promise.then(() => ({ kind: 'cancel-timeout' })),
                 ]);
+                // The prompt settled, so the message run still open now is the trailing answer, whatever the stop
+                // reason was; earlier runs were already flushed as narration when tools or new messages interrupted them.
+                emitNarrative(turn, narrativeOf(turn).settle());
                 switch (settled.kind) {
                     case 'response': {
                         const reading = promptUsageReading(settled.response);
@@ -1154,6 +1205,7 @@ export async function openAcpConversation(spec, request) {
                 active = undefined;
                 executions.clear();
                 clearToolCallState(turn);
+                clearNarrativeState(turn);
                 if (timer !== undefined)
                     clearTimeout(timer);
                 if (listening)

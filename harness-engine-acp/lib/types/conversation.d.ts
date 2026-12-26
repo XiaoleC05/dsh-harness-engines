@@ -31,6 +31,8 @@ export interface AcpConversationSpec {
     readonly onModels?: (models: unknown) => void;
     /** Submit the final startup `configOptions` snapshot to `onModels` for agents that advertise models only as a model config option. */
     readonly modelsFromAcpConfigOptions?: boolean;
+    /** A projection seed that carries usage but does not supersede the model or a confirmed live limit. */
+    readonly placeholderContextWindow?: number;
     /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */
     readonly isCatalogModel?: (value: string) => boolean;
     /** Authentication method used when the agent answers `auth_required`. */
@@ -125,7 +127,17 @@ export declare function stopOutcome(reason: StopReason, displayName: string): Ha
  */
 export declare function clearToolCallState(request: HarnessEngineTurnRequest): void;
 /**
+ * Flush any prose that straggled in after settlement as answer text — turn output is never dropped — and
+ * drop the turn's narrative segmentation.
+ * @param request - the finished turn.
+ */
+export declare function clearNarrativeState(request: HarnessEngineTurnRequest): void;
+/**
  * Forward one session update of the active turn as an engine event.
+ *
+ * Prose is classified by protocol order, never by content: message chunks buffer into the turn's one open
+ * message run (`AcpTurnNarrative`) and become the answer only when the turn settles with the run still open.
+ * Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order.
  * @param update - the ACP session update.
  * @param request - the active turn.
  */
