@@ -4,7 +4,7 @@
 
 ## 结论
 
-已用桌面 profile 中实际安装的候选二进制，在独立 headless 进程中通过真实外部引擎 ZCode（ACP）完成多组在线回合，其中四类主要结果：最小回复 `PONG`；ZCode 原生终端调用加旁白后以独立原生步骤交付 `BETA`；主机 MCP bridge 启用并以默认全量工具暴露时得到 `PONG`；以及真实 `read` 工具经主机 MCP bridge 读取探针文件、在独立第 2 步返回 `MCP_READ_OK_7f3a`。这补上了此前只有离线 rig/模拟进程证据的空白。**它不是安装后桌面 GUI 的可视验收**：Electron 渲染、原生折叠外观、右键、取消按钮、右侧面板跳转与只读 child composer 仍未在候选上人工或截图验证。Codex、Claude、Pi 的在线服务也未在本次补验。
+已用桌面 profile 中实际安装的候选二进制，在独立 headless 进程中通过真实外部引擎 ZCode（ACP）完成多组在线回合，其中四类主要结果：最小回复 `PONG`；ZCode 原生终端调用加旁白后以独立原生步骤交付 `BETA`；主机 MCP bridge 启用并以默认全量工具暴露时得到 `PONG`；以及真实 `read` 工具经主机 MCP bridge 读取探针文件、在独立第 2 步返回 `MCP_READ_OK_7f3a`。另以真实 Codex app-server 与真实 Claude Code CLI 各完成一次单步无工具在线 `PONG`，会话绑定与各自 usage 已核对。这补上了此前只有离线 rig/模拟进程证据的空白。**它不是安装后桌面 GUI 的可视验收**：Electron 渲染、原生折叠外观、右键、取消按钮、右侧面板跳转与只读 child composer 仍未在候选上人工或截图验证。Pi 在线与 Codex/Claude 的真实多步、工具、子代理和取消流程未在本次补验。
 
 ## 隔离方式与证据边界
 
@@ -66,11 +66,30 @@ dsh.cmd --profile headless-runtime --patch <zcode-overlay-54.yml> --json --permi
 
 **更正初版补验判断。** 最初两次 `mcp.enabled:true` 探测（`multistep.jsonl`/`multistep2.jsonl`）均在约 22 秒选择模型阶段退出 1：外部报 `Internal error`，诊断见 backend reader exited。随后间隔若干次成功外部调用再测，空列表、`read` 白名单、默认全量列表与两次真实 `read` 调用均成功。这组对照不支持“MCP 注入必然导致启动失败”的初判；更像外部 ZCode backend 的间歇启动失败，根因未定，间歇性本身仍是运行风险。不能把早先两次记为稳定产品缺陷，也不能宣称启动永不失败。
 
+### 4. 真实 Codex 与 Claude 单步在线回复
+
+同一安装候选与隔离 profile，另建独立 session；仅把临时 overlay 的 harness 会话默认指向 bundle 中已配置的对应引擎和静态模型，`mcp.enabled:false`，不覆盖引擎实现：
+
+```powershell
+# codex-overlay.yml: provider codex / model gpt-6.1-sol
+dsh.cmd --profile headless-runtime --patch <codex-overlay.yml> --json --permission-mode read-only "Reply with exactly PONG. Do not use tools."
+# claude-overlay.yml: provider claude-code / model claude-fable-5-2
+dsh.cmd --profile headless-runtime --patch <claude-overlay.yml> --json --permission-mode read-only "Reply with exactly PONG. Do not use tools."
+```
+
+|引擎|退出与耗时|session|原生输出与 usage|绑定核对|
+|---|---|---|---|---|
+|Codex（真实 `codex app-server --stdio`）|exit 0，11392 ms|`session-77ef8d13-780b-40c0-835f-49be2707cb66`|`turn_start → step_start(1) → text:"PONG" → step_end(1) → turn_end(completed) → final:"PONG"`；输入 5241、输出 6、缓存读 12544、总 17791|临时 session 缓存 `binding.engine=codex`、`provider=codex`、`model=gpt-6.1-sol`，lock/lastUsed 同值|
+|Claude（真实 Claude Code CLI）|exit 0，8721 ms|`session-c5d71020-670d-483c-94fa-2537eb5438e9`|同一最小事件序列，`final.text="PONG"`；输入 2、输出 332、缓存写 28824、总 29158|同缓存 `binding.engine=claude-code`、`provider=claude-code`、`model=claude-fable-5-2`，lock/lastUsed 同值|
+
+原始日志 SHA-256：`codex-live.jsonl` = `97658eea12bb79133ecf4bdb619f2da7137359e34119e494237a62f1275b603a`（720 bytes）；`claude-live.jsonl` = `0154ef6f35b6d8f0a51b32736df7961c34b5e5cd712331f7ad6ef5ff09b5abad`（699 bytes）。两次探针的诊断 stderr 均同时出现 ZCode ACP 非致命 auth 警告；所选引擎由各自 session 的 binding 与截然不同的真实 usage 形态核对，仍只证明这两次最小在线响应，不把未运行的高级过程投影记作通过。
+
 ## 环境调整与未闭合项
 
 1. **全新临时 profile 没有用户已保存的模型偏好。** ZCode 当时实时广播的模型值为 `account:bigmodel-individual-coding-plan\GLM-5.3`、`account:bigmodel-individual-coding-plan\GLM-5.3-Flash`、`zcode-bigmodel\glm-5.4`；bundle 静态默认 `zcode-bigmodel\glm-5.3-flash` 不在其中，原样启动由适配器拒绝。探针通过 `--patch` 显式提供实时广播的模型建立路由默认与会话默认，未修改 bundle 默认。coding-plan 路由的一次尝试由外部返回 `provider_not_configured` 认证失败；内置 `glm-5.4` 成功。该现象是本次环境/配置约束，不据此断言真实桌面 profile 的已保存偏好失效。
 2. **MCP bridge 启用已补验通过，但外部 backend 间歇启动失败仍待观察。** 初测两次启用失败已在第 3 节更正：恢复模块后的默认全量暴露与真实主机 `read` 调用均成功。早先失败只在模型选择阶段、尚未执行工具；根因未定，不外推为桌面回归，也不把已完成调用解读为启动稳定性证明。
-3. **未重启运行中的桌面进程。** 该进程是本会话自身宿主，且同一桌面有并行用户活动；README 也说明更新安装产物后须重启桌面才能加载。Windows 拒绝前台激活，未继续向用户会话输入。因此桌面 GUI 五类可视行为仍未验证，未把 headless 证据外推为可视化验收。
+3. **Pi 与其他高级在线流程未补验。** 本轮未新增 Pi 在线调用；Codex/Claude 只验证真实单步 `PONG`，未在线验证真实 Codex commentary/final 分段或嵌套子线程、Claude forwarded subagent 或同 task_id 恢复、真实取消与尾段、任何引擎的 GUI 子会话导航。
+4. **未重启运行中的桌面进程。** 该进程是本会话自身宿主，且同一桌面有并行用户活动；README 也说明更新安装产物后须重启桌面才能加载。Windows 拒绝前台激活，未继续向用户会话输入。因此桌面 GUI 五类可视行为仍未验证，未把 headless 证据外推为可视化验收。
 
 ## 后续真实桌面验收清单
 
