@@ -1,6 +1,15 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.3.0-alpha.34`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.4.0-alpha.1`；版本标题需与 `package.json` 和 tag 精确一致。
+
+## Unreleased
+
+## 0.4.0-alpha.1 — 2026-12-26
+
+- 修复 Grok Build 菜单中 Grok 4.7 的上下文只显示 256K 的问题。本机 Grok Build 2.0.21 的真实 ACP `models.availableModels` 元数据区分启动档位与最大支持档位：Composer 2.5 的 `totalContextTokens` 为 200000，`default`（Grok Build Auto）为 256000 且未公布其他档位；Grok 4.7 的 `totalContextTokens` 为 256000、`contextWindows` 为 `[256000, 500000]`。现在 `harness-bundle` 的静态模型目录为 Grok 4.7 声明 `contextWindow: 500000`，并同步 bundle 窗口回归与 ACP 可选真实 Grok 冒烟的目录输入；Auto 256000 与 Composer 2.5 200000 保持不变。ACP 2.0.21 只暴露 `model`、`reasoning_effort`、`fast`，不提供 `/context-window` 设置，目录值表示最大支持窗口；运行时若 CLI 上报 `usage_update.size`，ACP 适配器仍以该实际活动窗口计量，不被静态上限覆盖。未改 Grok 用户配置、认证或凭据。bundle 套件 12 passed；ACP 普通套件 68 passed / 4 skipped（72），全套 382 passed / 7 skipped（389）；`git diff --check` 通过。中英文 ACP README 同步说明。
+- 修复 ZCode 的 GLM 模型上下文窗口缺失而回落 200K：`harness-bundle` 的 ZCode 默认回退行 `zcode-bigmodel\glm-5.3-flash` 声明 `contextWindow: 1000000`，`dsh-harness-engine-acp` 将默认策略行的 `contextWindow` 继承给 `configOptions` 实时目录中的其他未知行（与输入模态策略一致；effort 仍只按各模型实测/静态声明）。本机配置的四个模型 `glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.3-flashx-legal`、`glm-5.4` 均按 1,000,000 token 窗口进入 DSH 菜单；静态回退仍只有 `glm-5.3-flash`，不会混入 Coding Plan/模板模型，也不改动用户配置。新增 bundle 窗口断言、ACP 策略继承单元测试和真实适配器四行 1M 断言；ACP 普通套件 68 passed / 4 skipped（72），真实 ACP 套件 70 passed / 2 skipped（72），bundle 12 passed，全套 382 passed / 7 skipped（389）。中英文 README 同步。
+- 修复外部 Codex 会话的中间思考/进度过程只能作为正文固定展开：适配器按 `item/started` 的 `phase: commentary` 与 `itemId` 将流式中间增量归入原生 `reasoning` 块，由 DSH 显示为可折叠的「思考」行；最终答复仍为正文，完成事件不重复追加。新增对应 mock 回归；Codex 套件 31 passed / 1 skipped（32），全套 381 passed / 7 skipped（388）。中英文 README 同步。
+- ZCode 模型目录与 cc-switch 实时同步：`harness-engine-zcode` 开启 `modelsFromAcpConfigOptions: true`，并设置 `modelCatalogSelectionFile: '~/.zcode/v2/provider_config.json'`（同时由 `modelCatalogWatchFile` 监听）。只显示 cc-switch enabled `providerRules` 中按 `modelOrder`/`personalModelIds` 列出的供应商模型，按 cc-switch 顺序并以模型 ID 命名；当前本机为 `glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.3-flashx-legal`、`glm-5.4`，不显示 Coding Plan 或模板内置大写 `GLM-5.3`/`GLM-5.3-Flash`。cc-switch 增删模型、重排或切换 ZCode 供应商后自动重探并发出 `llm/models-updated`；探针依次以每个启用配置模型为种子逐个探测，移除旧首行也能刷新，并为每个模型行学习各自的实测思考档位（本机三个 GLM-5.3 变体为 low/high/max、默认 max，`glm-5.4` 为 disabled/enabled、默认 enabled）；每个探测周期结束一次性发布完整目录，全部配置模型探测完成前不发布中间目录也不修正已保存的默认 effort；档位变化重探后刷新并修正失效的默认 effort；适配器确认不再提供档位时清空旧词表与失效的默认 effort。真实会话先切换目标模型再按该模型回显的 thought 档位校验 effort（GLM-5.4 的 enabled/disabled 可启动，GLM-5.3 flash 的 enabled 被拒）；选择文件驱动的探测周期一律只暂存、完成才发布（含周期开始时配置无效/缺失/空、探测中途才写成有效配置的情况）；中途配置变化丢弃旧暂存并立即按新配置重探，除 fs.watch 外每秒比较配置原文以自愈漏事件/原子替换/半写恢复。静态回退改为非 Coding Plan 的 `zcode-bigmodel\glm-5.3-flash`（无 effort 声明）；显式清空模型列表保留上次有效目录（冷启动用静态回退），不破坏 DSH roster；日志仅记录错误码。中英文 README 与补丁测试同步更新。ACP 普通套件 67 passed / 4 skipped（71）；bundle 套件 12 passed；启用真实适配器的 ACP 套件 69 passed / 2 skipped（71），真实冒烟读到 cc-switch 的 4 个模型且四行均带各自实测档位（GLM-5.3 三个变体 low/high/max 默认 max，`glm-5.4` disabled/enabled 默认 enabled），真实无 prompt 启动 GLM-5.4 enabled/disabled 均回显成功、flash+enabled 被拒；全套 380 passed / 7 skipped（387）。
 
 ## 0.3.0-alpha.34 — 2026-12-19
 

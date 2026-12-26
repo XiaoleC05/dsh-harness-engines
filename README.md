@@ -2,7 +2,7 @@
 
 在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）、Grok Build（ACP）、OpenCode（ACP）、Oh My Pi（ACP）、Kimi Code（ACP）、MiniMax Code（ACP）或 ZCode（ACP 适配器），并在首轮后锁定引擎和模型。
 
-> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.3.0-alpha.34（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
+> 兼容 DSH 0.3.0-rc.3 · 发布版本 0.4.0-alpha.1（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
 |---|---|---|
@@ -15,13 +15,13 @@
 
 ## 安装与升级
 
-本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.3.0-alpha.34`，必须同时带齐六个资产：
+本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.4.0-alpha.1`，必须同时带齐六个资产：
 
-- `dsh-harness-bundle-0.3.0-alpha.34.tgz`
-- `dsh-harness-0.3.0-alpha.34.tgz`
-- `dsh-harness-engine-acp-0.3.0-alpha.34.tgz`、`dsh-harness-engine-claude-0.3.0-alpha.34.tgz`、`dsh-harness-engine-codex-0.3.0-alpha.34.tgz`、`dsh-harness-engine-pi-0.3.0-alpha.34.tgz`
+- `dsh-harness-bundle-0.4.0-alpha.1.tgz`
+- `dsh-harness-0.4.0-alpha.1.tgz`
+- `dsh-harness-engine-acp-0.4.0-alpha.1.tgz`、`dsh-harness-engine-claude-0.4.0-alpha.1.tgz`、`dsh-harness-engine-codex-0.4.0-alpha.1.tgz`、`dsh-harness-engine-pi-0.4.0-alpha.1.tgz`
 
-六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.3.0-alpha.34；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
+六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.4.0-alpha.1；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
 
 六个包均声明 `engines.dsh: ^0.3.0-rc.3`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。手动打包或升级已有桌面 profile 时使用下方的桌面安装与维护命令；发布工具参数见 [docs/RELEASE.md](../../docs/RELEASE.md)。
 
@@ -86,7 +86,7 @@ Oh My Pi 通过 `omp --mode acp --approval-mode always-ask` 接入（OMP 19.7.1�
 
 MiniMax Code 通过 `node D:/01_DevTools/dsh-engine-clis/minimax-code/node_modules/@minimax-ai/code/cli.js acp` 接入（0.8.9，不经过 `mcode.cmd`）；`configOptions` 映射 `model` 与 `thinkingEffort`；模型目录在启动时及 `~/.minimax/config.yaml` 变化后，从 ACP `session/new` 的 `models.availableModels` 重新探测（`modelsFromAcp: true`、`modelCatalogWatchFile`）；只要目录中出现 `custom_provider:*`（CC Switch 自定义供应商），就只保留这些条目，不混入 MiniMax 内置模型。静态配置的 4 个 CC Switch `custom_provider:mini-max-payg` 模型作为探测完成前/失败时的回退；默认优先用 ACP `currentModelId`，被过滤时按同名自定义模型回退（当前为 `custom_provider:mini-max-payg/MiniMax-M3.1-Flash`），DSH 已保存的默认模型若失效也会迁移到该同名自定义模型。CC Switch 自定义模型在 ACP 中不广告 `thinkingEffort`（选中后该 configOption 消失），因此不提供推理强度选项；若 DSH 会话仍保留旧的 effort 值，模型目录刷新时会从该会话选择中清除它，随后按模型默认强度运行。握手不要求 `authMethods`，默认模型真实 prompt 返回 `end_turn`；`resume: [load]`、其他模型/thinking 组合尚未逐一实测。`permissionMode`（default/auto/bypassPermissions）是 MiniMax 自己的 configOption，不由 DSH 权限预设控制：当前本机 config 设为 default(Ask)，但工作区内写入仍自动完成、未发权限请求，需要上游开放控制或改用其它限制；`contextWindow` configOption 未映射；模型窗口取 ACP `_meta.minimax-code/model.contextLimit`。安装/登录命令：`npm install -g @minimax-ai/code`、`mcode --version`、`mcode login`。
 
-ZCode 用 Node 直接运行第三方 Apache-2.0 ACP 适配器 `acp-extension-zcode` 0.91.0（不是 ZCode 官方 ACP），由适配器驱动从 ZCode 4.0.0 桌面安装包抽出的独立 headless CLI（`zcode.cjs` 0.18.0）与配套 config provider 文件；使用独立的 `zcode-cli` 目录，无需安装 ZCode 桌面程序或 TUI。bundle 的 `harness-engine-zcode` 行将 `model` 和 `thought` 映射为 ACP 配置项（默认模型 `account:bigmodel-individual-coding-plan\GLM-5.3`，effort 为 low/high/max，默认 max），route env 提供 `ZCODE_BIN`（`zcode-cli/glm/zcode.cjs`）、`ZCODE_NODE`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`（`zcode-cli/config/provider/zcode-builtin.json`）。需另行安装 `npm install -g acp-extension-zcode` 并用 `zcode login` 登录（会话已有 credentials 时可自动复用）；登录后的 prompt、权限与模型可用性尚未验证。
+ZCode 用 Node 直接运行第三方 Apache-2.0 ACP 适配器 `acp-extension-zcode` 0.91.0（不是 ZCode 官方 ACP），由适配器驱动从 ZCode 4.0.0 桌面安装包抽出的独立 headless CLI（`zcode.cjs` 0.18.0）与配套 config provider 文件；使用独立的 `zcode-cli` 目录，无需安装 ZCode 桌面程序或 TUI。bundle 的 `harness-engine-zcode` 行将 `model` 和 `thought` 映射为 ACP 配置项，route env 提供 `ZCODE_BIN`（`zcode-cli/glm/zcode.cjs`）、`ZCODE_NODE`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`（`zcode-cli/config/provider/zcode-builtin.json`）。模型目录从 ACP `configOptions.model` 实时读取，并用 `modelCatalogSelectionFile` + `modelCatalogWatchFile` 跟随 cc-switch 写入的 `~/.zcode/v2/provider_config.json`：只显示该文件 enabled `providerRules` 中按 `modelOrder`/`personalModelIds` 列出的供应商模型，名称直接用模型 ID，不显示 Coding Plan 或适配器模板内置项；cc-switch 增删、重排模型或切换供应商后自动重探并刷新菜单。当前本机与 cc-switch 一致为 `glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.3-flashx-legal`、`glm-5.4`；引擎逐个探测 cc-switch 配置模型，每个模型行都提供自己的实测思考档位（本机三个 GLM-5.3 变体为 low/high/max、默认 max，`glm-5.4` 为 disabled/enabled、默认 enabled），并随重探刷新；静态回退为非 Coding Plan 的 `zcode-bigmodel\glm-5.3-flash`。该默认回退行声明 `contextWindow: 1000000`，ACP 将其作为默认策略继承给实时目录中的其他模型行，因此本机 `glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.3-flashx-legal`、`glm-5.4` 均按 1,000,000 token 窗口显示（智谱官方标称 GLM-5.3 系列支持 1M；ZCode 内置规则对 `glm-5.3.*` 与本机 `provider_config.json` 对 `glm-5.4` 也均声明 1M），不再回落 200K。需另行安装 `npm install -g acp-extension-zcode` 并用 `zcode login` 登录（会话已有 credentials 时可自动复用）；登录后的 prompt、权限与模型可用性尚未验证。
 
 ## 引擎控制台与对话界面
 
