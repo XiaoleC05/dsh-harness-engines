@@ -8,7 +8,8 @@ import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { SubprocessHandle, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm/types'
 import type {
-  HarnessEngineCapabilities, HarnessEngineConversation, HarnessEngineOpenRequest, HarnessEngineTurnOutcome, HarnessEngineTurnRequest,
+  HarnessEngineCapabilities, HarnessEngineConversation, HarnessEngineOpenRequest, HarnessEngineToolDetail,
+  HarnessEngineToolDiff, HarnessEngineToolLocation, HarnessEngineTurnOutcome, HarnessEngineTurnRequest,
 } from 'dsh-harness'
 
 export interface PiConversationSpec {
@@ -56,6 +57,304 @@ function failure(error: unknown): HarnessEngineTurnOutcome {
   return { kind: 'failed', code: 'HARNESS_ENGINE_TURN_FAILED', message: 'Pi could not complete this turn. Check the selected model and Pi configuration.' }
 }
 
+
+/** Cached start facts of one running Pi tool call, keyed by toolCallId. */
+interface PiToolCall {
+  readonly name: string
+  readonly input?: unknown
+}
+
+interface PiResultFacts {
+  readonly output?: string
+  readonly rawOutput?: unknown
+  readonly details?: Row
+  readonly result?: Row
+  readonly structured?: Row
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function textBlocks(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined
+  const texts: string[] = []
+  for (const block of content) {
+    if (typeof block === 'string') texts.push(block)
+    else {
+      const part = object(block)
+      if (part?.type === 'text' && typeof part.text === 'string') texts.push(part.text)
+    }
+  }
+  return texts.length > 0 ? texts.join('\n') : undefined
+}
+
+function structuredFields(result: Row): Row | undefined {
+  const fields: Row = {}
+  let found = false
+  for (const [key, value] of Object.entries(result)) {
+    if (key === 'content' || value === undefined) continue
+    fields[key] = value
+    found = true
+  }
+  return found ? fields : undefined
+}
+
+/** Read visible text and structured facts from a Pi tool result or partialResult. */
+function resultFacts(value: unknown, partial: boolean): PiResultFacts {
+  if (typeof value === 'string') return { output: value }
+  const result = object(value)
+  if (result === undefined) return value === undefined || value === null ? {} : { rawOutput: value }
+  const output = textBlocks(result.content)
+  const details = object(result.details)
+  const structured = object(result.structuredContent)
+  // Partial snapshots keep only their own details payload; completed results without details
+  // fall back to the remaining structured fields, so nothing is invented for the engine.
+  const rawOutput = result.details !== undefined ? result.details : partial ? undefined : structuredFields(result)
+  return {
+    ...output === undefined ? {} : { output },
+    ...rawOutput === undefined ? {} : { rawOutput },
+    ...details === undefined ? {} : { details },
+    ...structured === undefined ? {} : { structured },
+    result,
+  }
+}
+
+function numberField(record: Row | undefined, keys: readonly string[]): number | undefined {
+  if (record === undefined) return undefined
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return undefined
+}
+
+interface PiPatchFile {
+  oldPath?: string | undefined
+  newPath?: string | undefined
+  oldLines: string[]
+  newLines: string[]
+  hunks: number
+}
+
+function patchPath(line: string): string | undefined {
+  let value = line.replace(/\t.*$/u, '').trim()
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1)
+  return value.length > 0 ? value : undefined
+}
+
+/**
+ * Parse a standard unified patch into per-file hunk content. Pi's `edit` details carry a numbered
+ * display `diff` beside a unified `patch`; only hunks with `@@` headers produce diffs.
+ */
+function parseUnifiedPatch(text: string, fallbackPath?: string): HarnessEngineToolDiff[] {
+  const files: PiPatchFile[] = []
+  let current: PiPatchFile | undefined
+  let oldRemain = 0
+  let newRemain = 0
+  const start = (): PiPatchFile => {
+    const file: PiPatchFile = { oldLines: [], newLines: [], hunks: 0 }
+    files.push(file)
+    return file
+  }
+  for (const line of text.split(/\r?\n/u)) {
+    if (oldRemain > 0 || newRemain > 0) {
+      if (line.startsWith('\\')) continue
+      const marker = line[0]
+      if (marker === '-' && oldRemain > 0) {
+        current!.oldLines.push(line.slice(1)); oldRemain--
+        continue
+      }
+      if (marker === '+' && newRemain > 0) {
+        current!.newLines.push(line.slice(1)); newRemain--
+        continue
+      }
+      if ((marker === ' ' || line === '') && oldRemain > 0 && newRemain > 0) {
+        const content = line.slice(1)
+        current!.oldLines.push(content); current!.newLines.push(content)
+        oldRemain--; newRemain--
+        continue
+      }
+      // A truncated or malformed hunk ends here; let the header checks below inspect the line.
+      oldRemain = 0; newRemain = 0
+    }
+    if (line.startsWith('@@ ')) {
+      const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u.exec(line)
+      if (header === null) continue
+      current ??= start()
+      current.hunks++
+      oldRemain = header[2] === undefined ? 1 : Number(header[2])
+      newRemain = header[4] === undefined ? 1 : Number(header[4])
+    } else if (line.startsWith('diff --git ')) {
+      current = undefined
+    } else if (line.startsWith('--- ')) {
+      if (current === undefined || current.oldPath !== undefined || current.newPath !== undefined || current.hunks > 0) current = start()
+      current.oldPath = patchPath(line.slice(4))
+    } else if (line.startsWith('+++ ')) {
+      current ??= start()
+      current.newPath = patchPath(line.slice(4))
+    }
+  }
+  const diffs: HarnessEngineToolDiff[] = []
+  for (const file of files) {
+    if (file.hunks === 0) continue
+    let oldPath = file.oldPath
+    let newPath = file.newPath
+    if (oldPath?.startsWith('a/') && newPath?.startsWith('b/') && oldPath.slice(2) === newPath.slice(2)) {
+      oldPath = oldPath.slice(2)
+      newPath = newPath.slice(2)
+    }
+    const created = oldPath === '/dev/null'
+    const deleted = newPath === '/dev/null'
+    const path = deleted ? oldPath : newPath ?? oldPath ?? fallbackPath
+    if (path === undefined || path === '' || path === '/dev/null') continue
+    diffs.push({ path, oldText: created ? null : file.oldLines.join('\n'), newText: deleted ? '' : file.newLines.join('\n') })
+  }
+  return diffs
+}
+
+function appendChange(diffs: HarnessEngineToolDiff[], value: unknown, fallbackPath?: string): void {
+  const entry = object(value)
+  if (entry === undefined) return
+  const path = nonEmptyString(entry.path) ?? fallbackPath
+  if (path !== undefined && typeof entry.newText === 'string') {
+    diffs.push({ path, oldText: typeof entry.oldText === 'string' ? entry.oldText : null, newText: entry.newText })
+    return
+  }
+  for (const key of ['patch', 'diff'] as const) {
+    const patch = entry[key]
+    if (typeof patch !== 'string' || !patch) continue
+    const parsed = parseUnifiedPatch(patch, path)
+    if (parsed.length > 0) { diffs.push(...parsed); return }
+  }
+  if (Array.isArray(entry.changes)) for (const nested of entry.changes) appendChange(diffs, nested, path)
+  if (Array.isArray(entry.diffs)) for (const nested of entry.diffs) appendChange(diffs, nested, path)
+}
+
+/** Extract only file changes Pi actually attached to `result.details`; unknown payloads yield none. */
+function collectDiffs(details: Row): HarnessEngineToolDiff[] | undefined {
+  const diffs: HarnessEngineToolDiff[] = []
+  const fallback = nonEmptyString(details.path)
+  if (Array.isArray(details.diffs)) for (const item of details.diffs) appendChange(diffs, item, fallback)
+  if (Array.isArray(details.changes)) for (const item of details.changes) appendChange(diffs, item, fallback)
+  else {
+    const changes = object(details.changes)
+    if (changes !== undefined) for (const [path, item] of Object.entries(changes)) appendChange(diffs, item, path)
+  }
+  if (fallback !== undefined && typeof details.newText === 'string' && diffs.length === 0) {
+    diffs.push({ path: fallback, oldText: typeof details.oldText === 'string' ? details.oldText : null, newText: details.newText })
+  }
+  // `patch` is a unified diff in Pi's edit details; `diff` is its numbered display form (no hunks).
+  for (const key of ['patch', 'diff'] as const) {
+    const patch = details[key]
+    if (typeof patch !== 'string' || !patch) continue
+    const parsed = parseUnifiedPatch(patch, fallback)
+    if (parsed.length > 0) { diffs.push(...parsed); break }
+  }
+  const unique = new Map<string, HarnessEngineToolDiff>()
+  for (const diff of diffs) unique.set(JSON.stringify([diff.path, diff.oldText, diff.newText]), diff)
+  return unique.size > 0 ? [...unique.values()] : undefined
+}
+
+function collectLocations(details: Row, diffs: readonly HarnessEngineToolDiff[] | undefined): HarnessEngineToolLocation[] | undefined {
+  const locations: HarnessEngineToolLocation[] = []
+  if (Array.isArray(details.locations)) {
+    for (const value of details.locations) {
+      const entry = object(value)
+      const path = nonEmptyString(entry?.path)
+      if (entry === undefined || path === undefined) continue
+      const line = numberField(entry, ['line'])
+      locations.push({ path, ...line === undefined ? {} : { line } })
+    }
+  }
+  const path = nonEmptyString(details.path)
+  if (locations.length === 0 && path !== undefined) {
+    const line = numberField(details, ['line', 'firstChangedLine'])
+    locations.push({ path, ...line === undefined ? {} : { line } })
+  }
+  // Pi's edit details name the first changed line; only the patch header tells which file it is.
+  if (locations.length === 0) {
+    const first = diffs?.[0]
+    const line = numberField(details, ['firstChangedLine'])
+    if (first !== undefined && line !== undefined) locations.push({ path: first.path, line })
+  }
+  return locations.length > 0 ? locations : undefined
+}
+
+function summarizeError(text: string): string | undefined {
+  const line = text.split(/\r?\n/u).map(part => part.trim()).find(Boolean)
+  if (line === undefined) return undefined
+  return line.length > 500 ? `${line.slice(0, 500)}…` : line
+}
+
+function errorOf(facts: PiResultFacts): string | undefined {
+  for (const record of [facts.details, facts.structured, facts.result]) {
+    if (record === undefined) continue
+    for (const key of ['error', 'errorMessage']) {
+      const text = nonEmptyString(record[key])
+      const summary = text === undefined ? undefined : summarizeError(text)
+      if (summary !== undefined) return summary
+    }
+  }
+  return facts.output === undefined ? undefined : summarizeError(facts.output)
+}
+
+function exitCodeOf(facts: PiResultFacts): number | undefined {
+  for (const record of [facts.details, facts.structured, facts.result]) {
+    const value = numberField(record, ['exitCode', 'exit_code'])
+    if (value !== undefined) return value
+  }
+  return undefined
+}
+
+function signalOf(facts: PiResultFacts): string | undefined {
+  for (const record of [facts.details, facts.structured, facts.result]) {
+    const signal = nonEmptyString(record?.signal)
+    if (signal !== undefined) return signal
+  }
+  return undefined
+}
+
+function toolNameOf(row: Row): string | undefined {
+  return nonEmptyString(row.toolName)
+}
+
+function startDetail(name: string, args: unknown): HarnessEngineToolDetail {
+  return { name, ...args === undefined ? {} : { input: args } }
+}
+
+function updateDetail(call: PiToolCall, row: Row): HarnessEngineToolDetail {
+  const facts = resultFacts(row.partialResult, true)
+  const input = call.input !== undefined ? call.input : row.args
+  return {
+    name: call.name,
+    ...input === undefined ? {} : { input },
+    ...facts.output === undefined ? {} : { output: facts.output },
+    ...facts.rawOutput === undefined ? {} : { rawOutput: facts.rawOutput },
+  }
+}
+
+function endDetail(call: PiToolCall | undefined, row: Row, failed: boolean): HarnessEngineToolDetail {
+  const name = call?.name ?? toolNameOf(row) ?? 'tool'
+  const input = call?.input !== undefined ? call.input : row.args
+  const facts = resultFacts(row.result, false)
+  const diffs = facts.details === undefined ? undefined : collectDiffs(facts.details)
+  const locations = facts.details === undefined ? undefined : collectLocations(facts.details, diffs)
+  const exitCode = exitCodeOf(facts)
+  const signal = signalOf(facts)
+  const error = failed ? errorOf(facts) : undefined
+  return {
+    name,
+    ...input === undefined ? {} : { input },
+    ...facts.output === undefined ? {} : { output: facts.output },
+    ...facts.rawOutput === undefined ? {} : { rawOutput: facts.rawOutput },
+    ...exitCode === undefined ? {} : { exitCode },
+    ...signal === undefined ? {} : { signal },
+    ...diffs === undefined ? {} : { diffs },
+    ...locations === undefined ? {} : { locations },
+    ...error === undefined ? {} : { error },
+  }
+}
 // Pi tools run in the CLI. A tool_call extension is the pre-execution hook,
 // unlike tool_execution_start, which is an observation only. The handshake
 // below refuses to send prompts when the extension has not registered.
@@ -280,6 +579,7 @@ class PiSession implements HarnessEngineConversation {
   private active: Turn | undefined
   private disposal: Promise<void> | undefined
   private readonly commands = new Set<string>()
+  private readonly toolCalls = new Map<string, PiToolCall>()
   private permissionsReady = false
   private readonly pending = new Map<string, PromiseWithResolvers<Row | undefined>>()
   private buffer = ''
@@ -326,6 +626,7 @@ class PiSession implements HarnessEngineConversation {
 
   private end(): void {
     this.ended = true
+    this.toolCalls.clear()
     for (const reply of this.pending.values()) reply.reject(new Error('Pi RPC disconnected'))
     this.active?.done.resolve(failure(undefined))
   }
@@ -413,6 +714,7 @@ class PiSession implements HarnessEngineConversation {
       try { this.write({ type: 'abort' }) } catch { this.child.terminate() }
     }
     try {
+      this.toolCalls.clear()
       this.active = turn
       request.signal.addEventListener('abort', interrupt, { once: true })
       this.write({ ...prompt(request), id: turn.id })
@@ -427,6 +729,7 @@ class PiSession implements HarnessEngineConversation {
       if (timer !== undefined) clearTimeout(timer)
       request.signal.removeEventListener('abort', interrupt)
       this.commands.clear()
+      this.toolCalls.clear()
       this.active = undefined
     }
   }
@@ -486,13 +789,28 @@ class PiSession implements HarnessEngineConversation {
       }
     }
     if (row.type === 'message_end' && message?.role === 'assistant') this.assistant(turn, message)
-    if ((row.type === 'tool_execution_start' || row.type === 'tool_execution_end') && typeof row.toolCallId === 'string') {
-      const start = row.type === 'tool_execution_start'
-      const name = typeof row.toolName === 'string' ? row.toolName : 'tool'
-      if (!start) this.commands.delete(row.toolCallId)
-      else if (name === 'bash') this.commands.add(row.toolCallId)
-      turn.request.emit({ kind: 'tool', callId: row.toolCallId, title: name,
-        status: start ? 'in_progress' : row.isError ? 'failed' : 'completed' })
+    if (typeof row.toolCallId === 'string' && (row.type === 'tool_execution_start' || row.type === 'tool_execution_update' || row.type === 'tool_execution_end')) {
+      const callId = row.toolCallId
+      if (row.type === 'tool_execution_start') {
+        const name = toolNameOf(row) ?? 'tool'
+        const input = row.args
+        this.toolCalls.set(callId, input === undefined ? { name } : { name, input })
+        if (name === 'bash') this.commands.add(callId)
+        turn.request.emit({ kind: 'tool', callId, title: name, status: 'in_progress', detail: startDetail(name, input) })
+      } else if (row.type === 'tool_execution_update') {
+        // Updates without a partial result or for a call that never started (or already ended) carry no usable state.
+        const call = this.toolCalls.get(callId)
+        if (call !== undefined && row.partialResult !== undefined) {
+          turn.request.emit({ kind: 'tool', callId, title: call.name, status: 'in_progress', detail: updateDetail(call, row) })
+        }
+      } else {
+        const call = this.toolCalls.get(callId)
+        this.toolCalls.delete(callId)
+        this.commands.delete(callId)
+        const failed = Boolean(row.isError)
+        turn.request.emit({ kind: 'tool', callId, title: call?.name ?? toolNameOf(row) ?? 'tool',
+          status: failed ? 'failed' : 'completed', detail: endDetail(call, row, failed) })
+      }
     }
     // agent_end precedes possible retries and compaction. Only agent_settled
     // is the terminal event for the entire RPC prompt.

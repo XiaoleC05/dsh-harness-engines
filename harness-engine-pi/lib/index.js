@@ -150,6 +150,304 @@ function failure(error) {
 		message: "Pi could not complete this turn. Check the selected model and Pi configuration."
 	};
 }
+function nonEmptyString(value) {
+	return typeof value === "string" && value.length > 0 ? value : void 0;
+}
+function textBlocks(content) {
+	if (!Array.isArray(content)) return void 0;
+	const texts = [];
+	for (const block of content) if (typeof block === "string") texts.push(block);
+	else {
+		const part = object(block);
+		if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
+	}
+	return texts.length > 0 ? texts.join("\n") : void 0;
+}
+function structuredFields(result) {
+	const fields = {};
+	let found = false;
+	for (const [key, value] of Object.entries(result)) {
+		if (key === "content" || value === void 0) continue;
+		fields[key] = value;
+		found = true;
+	}
+	return found ? fields : void 0;
+}
+/** Read visible text and structured facts from a Pi tool result or partialResult. */
+function resultFacts(value, partial) {
+	if (typeof value === "string") return { output: value };
+	const result = object(value);
+	if (result === void 0) return value === void 0 || value === null ? {} : { rawOutput: value };
+	const output = textBlocks(result.content);
+	const details = object(result.details);
+	const structured = object(result.structuredContent);
+	const rawOutput = result.details !== void 0 ? result.details : partial ? void 0 : structuredFields(result);
+	return {
+		...output === void 0 ? {} : { output },
+		...rawOutput === void 0 ? {} : { rawOutput },
+		...details === void 0 ? {} : { details },
+		...structured === void 0 ? {} : { structured },
+		result
+	};
+}
+function numberField(record, keys) {
+	if (record === void 0) return void 0;
+	for (const key of keys) {
+		const value = record[key];
+		if (typeof value === "number" && Number.isFinite(value)) return value;
+	}
+}
+function patchPath(line) {
+	let value = line.replace(/\t.*$/u, "").trim();
+	if (value.length >= 2 && value.startsWith("\"") && value.endsWith("\"")) value = value.slice(1, -1);
+	return value.length > 0 ? value : void 0;
+}
+/**
+* Parse a standard unified patch into per-file hunk content. Pi's `edit` details carry a numbered
+* display `diff` beside a unified `patch`; only hunks with `@@` headers produce diffs.
+*/
+function parseUnifiedPatch(text, fallbackPath) {
+	const files = [];
+	let current;
+	let oldRemain = 0;
+	let newRemain = 0;
+	const start = () => {
+		const file = {
+			oldLines: [],
+			newLines: [],
+			hunks: 0
+		};
+		files.push(file);
+		return file;
+	};
+	for (const line of text.split(/\r?\n/u)) {
+		if (oldRemain > 0 || newRemain > 0) {
+			if (line.startsWith("\\")) continue;
+			const marker = line[0];
+			if (marker === "-" && oldRemain > 0) {
+				current.oldLines.push(line.slice(1));
+				oldRemain--;
+				continue;
+			}
+			if (marker === "+" && newRemain > 0) {
+				current.newLines.push(line.slice(1));
+				newRemain--;
+				continue;
+			}
+			if ((marker === " " || line === "") && oldRemain > 0 && newRemain > 0) {
+				const content = line.slice(1);
+				current.oldLines.push(content);
+				current.newLines.push(content);
+				oldRemain--;
+				newRemain--;
+				continue;
+			}
+			oldRemain = 0;
+			newRemain = 0;
+		}
+		if (line.startsWith("@@ ")) {
+			const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u.exec(line);
+			if (header === null) continue;
+			current ??= start();
+			current.hunks++;
+			oldRemain = header[2] === void 0 ? 1 : Number(header[2]);
+			newRemain = header[4] === void 0 ? 1 : Number(header[4]);
+		} else if (line.startsWith("diff --git ")) current = void 0;
+		else if (line.startsWith("--- ")) {
+			if (current === void 0 || current.oldPath !== void 0 || current.newPath !== void 0 || current.hunks > 0) current = start();
+			current.oldPath = patchPath(line.slice(4));
+		} else if (line.startsWith("+++ ")) {
+			current ??= start();
+			current.newPath = patchPath(line.slice(4));
+		}
+	}
+	const diffs = [];
+	for (const file of files) {
+		if (file.hunks === 0) continue;
+		let oldPath = file.oldPath;
+		let newPath = file.newPath;
+		if (oldPath?.startsWith("a/") && newPath?.startsWith("b/") && oldPath.slice(2) === newPath.slice(2)) {
+			oldPath = oldPath.slice(2);
+			newPath = newPath.slice(2);
+		}
+		const created = oldPath === "/dev/null";
+		const deleted = newPath === "/dev/null";
+		const path = deleted ? oldPath : newPath ?? oldPath ?? fallbackPath;
+		if (path === void 0 || path === "" || path === "/dev/null") continue;
+		diffs.push({
+			path,
+			oldText: created ? null : file.oldLines.join("\n"),
+			newText: deleted ? "" : file.newLines.join("\n")
+		});
+	}
+	return diffs;
+}
+function appendChange(diffs, value, fallbackPath) {
+	const entry = object(value);
+	if (entry === void 0) return;
+	const path = nonEmptyString(entry.path) ?? fallbackPath;
+	if (path !== void 0 && typeof entry.newText === "string") {
+		diffs.push({
+			path,
+			oldText: typeof entry.oldText === "string" ? entry.oldText : null,
+			newText: entry.newText
+		});
+		return;
+	}
+	for (const key of ["patch", "diff"]) {
+		const patch = entry[key];
+		if (typeof patch !== "string" || !patch) continue;
+		const parsed = parseUnifiedPatch(patch, path);
+		if (parsed.length > 0) {
+			diffs.push(...parsed);
+			return;
+		}
+	}
+	if (Array.isArray(entry.changes)) for (const nested of entry.changes) appendChange(diffs, nested, path);
+	if (Array.isArray(entry.diffs)) for (const nested of entry.diffs) appendChange(diffs, nested, path);
+}
+/** Extract only file changes Pi actually attached to `result.details`; unknown payloads yield none. */
+function collectDiffs(details) {
+	const diffs = [];
+	const fallback = nonEmptyString(details.path);
+	if (Array.isArray(details.diffs)) for (const item of details.diffs) appendChange(diffs, item, fallback);
+	if (Array.isArray(details.changes)) for (const item of details.changes) appendChange(diffs, item, fallback);
+	else {
+		const changes = object(details.changes);
+		if (changes !== void 0) for (const [path, item] of Object.entries(changes)) appendChange(diffs, item, path);
+	}
+	if (fallback !== void 0 && typeof details.newText === "string" && diffs.length === 0) diffs.push({
+		path: fallback,
+		oldText: typeof details.oldText === "string" ? details.oldText : null,
+		newText: details.newText
+	});
+	for (const key of ["patch", "diff"]) {
+		const patch = details[key];
+		if (typeof patch !== "string" || !patch) continue;
+		const parsed = parseUnifiedPatch(patch, fallback);
+		if (parsed.length > 0) {
+			diffs.push(...parsed);
+			break;
+		}
+	}
+	const unique = /* @__PURE__ */ new Map();
+	for (const diff of diffs) unique.set(JSON.stringify([
+		diff.path,
+		diff.oldText,
+		diff.newText
+	]), diff);
+	return unique.size > 0 ? [...unique.values()] : void 0;
+}
+function collectLocations(details, diffs) {
+	const locations = [];
+	if (Array.isArray(details.locations)) for (const value of details.locations) {
+		const entry = object(value);
+		const path = nonEmptyString(entry?.path);
+		if (entry === void 0 || path === void 0) continue;
+		const line = numberField(entry, ["line"]);
+		locations.push({
+			path,
+			...line === void 0 ? {} : { line }
+		});
+	}
+	const path = nonEmptyString(details.path);
+	if (locations.length === 0 && path !== void 0) {
+		const line = numberField(details, ["line", "firstChangedLine"]);
+		locations.push({
+			path,
+			...line === void 0 ? {} : { line }
+		});
+	}
+	if (locations.length === 0) {
+		const first = diffs?.[0];
+		const line = numberField(details, ["firstChangedLine"]);
+		if (first !== void 0 && line !== void 0) locations.push({
+			path: first.path,
+			line
+		});
+	}
+	return locations.length > 0 ? locations : void 0;
+}
+function summarizeError(text) {
+	const line = text.split(/\r?\n/u).map((part) => part.trim()).find(Boolean);
+	if (line === void 0) return void 0;
+	return line.length > 500 ? `${line.slice(0, 500)}…` : line;
+}
+function errorOf(facts) {
+	for (const record of [
+		facts.details,
+		facts.structured,
+		facts.result
+	]) {
+		if (record === void 0) continue;
+		for (const key of ["error", "errorMessage"]) {
+			const text = nonEmptyString(record[key]);
+			const summary = text === void 0 ? void 0 : summarizeError(text);
+			if (summary !== void 0) return summary;
+		}
+	}
+	return facts.output === void 0 ? void 0 : summarizeError(facts.output);
+}
+function exitCodeOf(facts) {
+	for (const record of [
+		facts.details,
+		facts.structured,
+		facts.result
+	]) {
+		const value = numberField(record, ["exitCode", "exit_code"]);
+		if (value !== void 0) return value;
+	}
+}
+function signalOf(facts) {
+	for (const record of [
+		facts.details,
+		facts.structured,
+		facts.result
+	]) {
+		const signal = nonEmptyString(record?.signal);
+		if (signal !== void 0) return signal;
+	}
+}
+function toolNameOf(row) {
+	return nonEmptyString(row.toolName);
+}
+function startDetail(name, args) {
+	return {
+		name,
+		...args === void 0 ? {} : { input: args }
+	};
+}
+function updateDetail(call, row) {
+	const facts = resultFacts(row.partialResult, true);
+	const input = call.input !== void 0 ? call.input : row.args;
+	return {
+		name: call.name,
+		...input === void 0 ? {} : { input },
+		...facts.output === void 0 ? {} : { output: facts.output },
+		...facts.rawOutput === void 0 ? {} : { rawOutput: facts.rawOutput }
+	};
+}
+function endDetail(call, row, failed) {
+	const name = call?.name ?? toolNameOf(row) ?? "tool";
+	const input = call?.input !== void 0 ? call.input : row.args;
+	const facts = resultFacts(row.result, false);
+	const diffs = facts.details === void 0 ? void 0 : collectDiffs(facts.details);
+	const locations = facts.details === void 0 ? void 0 : collectLocations(facts.details, diffs);
+	const exitCode = exitCodeOf(facts);
+	const signal = signalOf(facts);
+	const error = failed ? errorOf(facts) : void 0;
+	return {
+		name,
+		...input === void 0 ? {} : { input },
+		...facts.output === void 0 ? {} : { output: facts.output },
+		...facts.rawOutput === void 0 ? {} : { rawOutput: facts.rawOutput },
+		...exitCode === void 0 ? {} : { exitCode },
+		...signal === void 0 ? {} : { signal },
+		...diffs === void 0 ? {} : { diffs },
+		...locations === void 0 ? {} : { locations },
+		...error === void 0 ? {} : { error }
+	};
+}
 function capabilitiesOf(request) {
 	return request.capabilities;
 }
@@ -358,6 +656,7 @@ var PiSession = class {
 	active;
 	disposal;
 	commands = /* @__PURE__ */ new Set();
+	toolCalls = /* @__PURE__ */ new Map();
 	permissionsReady = false;
 	pending = /* @__PURE__ */ new Map();
 	buffer = "";
@@ -400,6 +699,7 @@ var PiSession = class {
 	}
 	end() {
 		this.ended = true;
+		this.toolCalls.clear();
 		for (const reply of this.pending.values()) reply.reject(/* @__PURE__ */ new Error("Pi RPC disconnected"));
 		this.active?.done.resolve(failure(void 0));
 	}
@@ -490,6 +790,7 @@ var PiSession = class {
 			}
 		};
 		try {
+			this.toolCalls.clear();
 			this.active = turn;
 			request.signal.addEventListener("abort", interrupt, { once: true });
 			this.write({
@@ -507,6 +808,7 @@ var PiSession = class {
 			if (timer !== void 0) clearTimeout(timer);
 			request.signal.removeEventListener("abort", interrupt);
 			this.commands.clear();
+			this.toolCalls.clear();
 			this.active = void 0;
 		}
 	}
@@ -567,17 +869,45 @@ var PiSession = class {
 			}
 		}
 		if (row.type === "message_end" && message?.role === "assistant") this.assistant(turn, message);
-		if ((row.type === "tool_execution_start" || row.type === "tool_execution_end") && typeof row.toolCallId === "string") {
-			const start = row.type === "tool_execution_start";
-			const name = typeof row.toolName === "string" ? row.toolName : "tool";
-			if (!start) this.commands.delete(row.toolCallId);
-			else if (name === "bash") this.commands.add(row.toolCallId);
-			turn.request.emit({
-				kind: "tool",
-				callId: row.toolCallId,
-				title: name,
-				status: start ? "in_progress" : row.isError ? "failed" : "completed"
-			});
+		if (typeof row.toolCallId === "string" && (row.type === "tool_execution_start" || row.type === "tool_execution_update" || row.type === "tool_execution_end")) {
+			const callId = row.toolCallId;
+			if (row.type === "tool_execution_start") {
+				const name = toolNameOf(row) ?? "tool";
+				const input = row.args;
+				this.toolCalls.set(callId, input === void 0 ? { name } : {
+					name,
+					input
+				});
+				if (name === "bash") this.commands.add(callId);
+				turn.request.emit({
+					kind: "tool",
+					callId,
+					title: name,
+					status: "in_progress",
+					detail: startDetail(name, input)
+				});
+			} else if (row.type === "tool_execution_update") {
+				const call = this.toolCalls.get(callId);
+				if (call !== void 0 && row.partialResult !== void 0) turn.request.emit({
+					kind: "tool",
+					callId,
+					title: call.name,
+					status: "in_progress",
+					detail: updateDetail(call, row)
+				});
+			} else {
+				const call = this.toolCalls.get(callId);
+				this.toolCalls.delete(callId);
+				this.commands.delete(callId);
+				const failed = Boolean(row.isError);
+				turn.request.emit({
+					kind: "tool",
+					callId,
+					title: call?.name ?? toolNameOf(row) ?? "tool",
+					status: failed ? "failed" : "completed",
+					detail: endDetail(call, row, failed)
+				});
+			}
 		}
 		if (row.type === "agent_settled") {
 			if (turn.usageComplete && turn.usageSeen) turn.request.emit({
