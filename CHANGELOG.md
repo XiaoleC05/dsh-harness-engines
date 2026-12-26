@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+## 0.5.0-alpha.1 — 2026-12-26
+
+- **原生多步过程架构（v2）**：`dsh-harness` 新增内部 `engine-stream` 与 `subagent-sessions` 桥接层。适配器证明内部模型请求边界后，宿主按真实请求写入原生 `step/start → assistant/message → step/end`，工具卡与 result 归属实际步骤，最终答复独立交付；不再把一个外部回合的思考、旁白和工具预先拼成单一文本回复。中间正文/推理在所属步骤内按协议顺序保留，折叠外观由 DSH 原生过程步骤呈现；`phase` 用于分段，不新增持久化块类型。取消时保留宿主已落盘前缀与适配器在 abort 前生成的尾段：已完成的工具后旁白、运行中工具旁旁白都不会因新步骤未被拉取而丢失；内容以 `interrupted:true` 在同一 turn/step、`step/end`/`turn/end` 之前持久化，宿主已写前缀时可能为宿主前缀加补写后缀两条 interrupted 消息，文本各出现一次。空闲/路由关闭先有界等待适配器 close 并保留监听，后台子会话会合拢日志，不再永久留下开放 turn。
+- **真实只读子代理会话**：Codex 嵌套线程与 Claude 顶层 Agent/Task 的 prompt、思考、正文、工具卡/结果和终态写入确定性子会话 UUID 对应的真实原生 Session；父会话只保存引用/粗粒度状态，过程面板对已知真实子会话提供原生跳转，不能映射为原生会话的引擎保留真实展开而不伪造入口。Codex 隐藏命令、查询、MCP 名、路径和输出，只向父状态暴露「执行命令」「搜索网页」等固定粗类别；Claude 子正文与参数只走子频道。结束的 completed flight 可在同一 child Session 中开启新原生 turn（Codex resume/followup、Claude 同 task_id 恢复），保留一个 descriptor/catalog 项，过滤旧 flight 迟到事件；永久 closed/failed/stopped 子线程不复活。
+- **`harness-engine-codex`**：按协议明确的 `commentary` / `final_answer` 分段；可见 commentary 现在是原生过程步骤中的正文，不再采用 alpha.1 将 commentary 映射为折叠 reasoning 的做法。嵌套子线程并行隔离、状态/token 元数据与父私有日志隔离；真实 child 日志覆盖工具命令原文，但父摘要已脱敏。已知限制：app-server 0.180 不提供逐请求边界通知，连续仅工具请求可能合并到同一 DSH step，不能证明时不猜拆；无新 prompt 的同子线程续跑可能沿用上一文本段；未连接真实 Codex 服务做在线验证。
+- **`harness-engine-claude`**：协议 thinking 保持推理，正文按真实 stop/tool 边界分为过程旁白或最终答复；新增默认 `--forward-subagent-text` 与 `initialize.forwardSubagentText:true`（旧 CLI 不支持时启动失败）。连续仅工具请求通过强边界各成原生 step；修复完成通知抢跑、同 `task_id` 恢复丢新 prompt/旧 flight 污染、最终正文重复写入、后台子代理关闭未收尾。已知限制：只消费带 `parent_tool_use_id` 的完整转发消息，早到子文本尚未缓冲，嵌套子代理的内层未建立独立子会话；任意已转发子文本会抑制启动/通知中的异构最终报告，真实 2.1.351 是否总同时转发最终正文未付费验证。
+- **`harness-engine-acp`**：新增按协议顺序的叙述状态机，思考不伪造成正文，旁白在工具/新消息边界切段，取消、宽限超时、错误与进程退出前释放已生成前缀；取消后迟到分片不重复落盘。最终回答与部分过程正文仍缓冲到边界或结算，不是逐 token 实时流。ACP 通用协议没有结构化子代理会话频道，不伪造子代理跳转。另纳入 ZCode 初始 200K 占位 `usage_update.size` 不覆盖已选模型配置容量的用量修正（中英文 README 同步）。`harness-engine-pi` 保持 0.4.0-alpha.2 的健壮性修复，无新增子会话通道。
+- **验证与边界**：`npm run build` 全六包通过；全套测试 39 files passed / 6 skipped，603 passed / 7 skipped（610，约 69s）；分包 harness 347、ACP 99 passed/4 skipped、Claude 56 passed/1 skipped、Codex 67 passed/1 skipped。两轮独立只读验收结论均为 PASS_WITH_MINOR（原 blockers 关闭，剩余为下述披露限制）。构建/自动测试使用本地宿主工作区 rc.2；已对生产桌面 rc.5 宿主源码静态核对取消结算顺序，但未在 rc.5 运行时重跑，也未做真实付费 Codex/Claude/ACP 会话与桌面 GUI 全流程验收。真实用户 steer 与引擎最终步几乎同时到达的竞态未新增真实 rig 回归；子会话句柄保留至引擎卸载。细节与 A1–A12 契约见 `specs/parity-v2-contract.md`。
+
 ## 0.4.0-alpha.2 — 2026-12-26
 
 - `harness-engine-pi` 健壮性与原生工具详情对齐：工具事件携带 `toolKind`；失败工具不再展示未应用的 diff；`prompt` 返回 `disposition: "handled"` 时正确结束而不等待不会到来的 `agent_settled`。`parentToolCallId` 嵌套工具调用仍是普通工具卡而非子代理。Pi 协议无子会话事件流，不伪造子代理跳转。回归：Pi 包 22 passed / 1 skipped（opt-in live）；本版为小型补丁版本，不包含仍在开发的 v2 过程/子代理架构。
