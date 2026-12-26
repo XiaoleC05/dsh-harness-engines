@@ -46,6 +46,7 @@ function mock(tools: string[] = [], ready = true, mcp = false, nativeMcp = false
       send({ ...reply, data: { tokens: { total: 9000 }, contextUsage: { tokens: 87, contextWindow: 128_000 } } })
     } else if (cmd.type === 'prompt') {
       if (cmd.message === 'reject') send({ ...reply, success: false, error: 'No API key found' })
+      else if (cmd.message === 'handled') send({ ...reply, data: { disposition: 'handled' } })
       else send(reply)
     } else if (cmd.type === 'steer' || cmd.type === 'compact') {
       send(reply)
@@ -200,6 +201,23 @@ it('rejects credential failures before advancing the delivery cursor, then accep
   await session.close()
 })
 
+it('settles a prompt Pi handled without a run and keeps the next turn working', async () => {
+  const { open, spec, turn, send } = mock()
+  const session = await openPiConversation(spec, open)
+  // Pi answers a handled prompt with only a disposition; agent_settled never follows it.
+  expect(await session.turn({ ...turn, text: ['handled'] })).toEqual({ kind: 'completed' })
+  expect(turn.delivered).toHaveBeenCalledOnce()
+  expect(session.externalSessionId).toBe('pi-123')
+  // Independent extension work after the settled turn must not disturb the next prompt.
+  send({ type: 'agent_settled' })
+  const next = session.turn(turn)
+  send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop', usage: { input: 5, output: 1, cacheRead: 0, cacheWrite: 0 } } })
+  send({ type: 'agent_settled' })
+  expect(await next).toEqual({ kind: 'completed' })
+  expect(turn.delivered).toHaveBeenCalledTimes(2)
+  await session.close()
+})
+
 it('resumes the exact Pi session and fails closed on a mismatched id or model', async () => {
   const { open, spec, argv } = mock()
   const session = await openPiConversation(spec, { ...open, resume: { externalSessionId: 'pi-123' } })
@@ -238,12 +256,12 @@ it('emits Pi tool start args, partial outputs, and final result details', async 
   const args = { command: 'echo hello' }
   send({ type: 'tool_execution_start', toolCallId: 'cmd', toolName: 'bash', args })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'cmd', title: 'bash', status: 'in_progress',
+    kind: 'tool', callId: 'cmd', title: 'bash', toolKind: 'execute', status: 'in_progress',
     detail: { name: 'bash', input: args },
   })
   send({ type: 'tool_execution_update', toolCallId: 'cmd', toolName: 'bash', args, partialResult: { content: [{ type: 'text', text: 'hel' }] } })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'cmd', title: 'bash', status: 'in_progress',
+    kind: 'tool', callId: 'cmd', title: 'bash', toolKind: 'execute', status: 'in_progress',
     detail: { name: 'bash', input: args, output: 'hel' },
   })
   // Each update reports the snapshot Pi sent so far, text blocks only, plus its partial details.
@@ -252,13 +270,13 @@ it('emits Pi tool start args, partial outputs, and final result details', async 
     details: { truncation: { truncated: false } },
   } })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'cmd', title: 'bash', status: 'in_progress',
+    kind: 'tool', callId: 'cmd', title: 'bash', toolKind: 'execute', status: 'in_progress',
     detail: { name: 'bash', input: args, output: 'hello', rawOutput: { truncation: { truncated: false } } },
   })
   send({ type: 'tool_execution_end', toolCallId: 'cmd', toolName: 'bash', isError: false,
     result: { content: [{ type: 'text', text: 'hello' }, { type: 'text', text: 'world' }], details: { exitCode: 0, truncated: false } } })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'cmd', title: 'bash', status: 'completed',
+    kind: 'tool', callId: 'cmd', title: 'bash', toolKind: 'execute', status: 'completed',
     detail: { name: 'bash', input: args, output: 'hello\nworld', rawOutput: { exitCode: 0, truncated: false }, exitCode: 0 },
   })
   expect(toolEvents().findIndex(event => event.callId === 'cmd' && event.status !== 'in_progress'))
@@ -271,7 +289,7 @@ it('emits Pi tool start args, partial outputs, and final result details', async 
     result: { content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in src/a.ts.' }],
       details: { diff: '+1 new', patch, firstChangedLine: 2 } } })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'edit-1', title: 'edit', status: 'completed',
+    kind: 'tool', callId: 'edit-1', title: 'edit', toolKind: 'edit', status: 'completed',
     detail: { name: 'edit', input: editArgs, output: 'Successfully replaced 1 block(s) in src/a.ts.',
       rawOutput: { diff: '+1 new', patch, firstChangedLine: 2 },
       diffs: [{ path: 'src/a.ts', oldText: 'keep\nold\ntail', newText: 'keep\nnew\ntail' }],
@@ -282,16 +300,26 @@ it('emits Pi tool start args, partial outputs, and final result details', async 
   send({ type: 'tool_execution_end', toolCallId: 'edit-2', isError: true,
     result: { content: [{ type: 'text', text: 'Could not find oldText\nSecond line' }], details: { firstChangedLine: 4 } } })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'edit-2', title: 'edit', status: 'failed',
+    kind: 'tool', callId: 'edit-2', title: 'edit', toolKind: 'edit', status: 'failed',
     detail: { name: 'edit', input: { path: 'src/b.ts', edits: [] },
       output: 'Could not find oldText\nSecond line', rawOutput: { firstChangedLine: 4 }, error: 'Could not find oldText' },
+  })
+  // A failed edit never applied its request, so a carried patch yields no diffs or changed-line locations.
+  send({ type: 'tool_execution_start', toolCallId: 'edit-3', toolName: 'edit', args: { path: 'src/c.ts', edits: [{ oldText: 'x', newText: 'y' }] } })
+  const failedPatch = ['--- src/c.ts', '+++ src/c.ts', '@@ -1,1 +1,1 @@', '-x', '+y'].join('\n')
+  send({ type: 'tool_execution_end', toolCallId: 'edit-3', isError: true,
+    result: { content: [{ type: 'text', text: 'oldText not found' }], details: { patch: failedPatch, firstChangedLine: 1 } } })
+  expect(toolEvents().at(-1)).toEqual({
+    kind: 'tool', callId: 'edit-3', title: 'edit', toolKind: 'edit', status: 'failed',
+    detail: { name: 'edit', input: { path: 'src/c.ts', edits: [{ oldText: 'x', newText: 'y' }] },
+      output: 'oldText not found', rawOutput: { patch: failedPatch, firstChangedLine: 1 }, error: 'oldText not found' },
   })
   // A structured result without details keeps its non-content fields, and exit_code still maps to exitCode.
   send({ type: 'tool_execution_start', toolCallId: 'cmd-2', toolName: 'bash', args: { command: 'exit 2' } })
   send({ type: 'tool_execution_end', toolCallId: 'cmd-2', toolName: 'bash', isError: true,
     result: { content: [{ type: 'text', text: 'boom' }], structuredContent: { output: 'boom', exit_code: 2 } } })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'cmd-2', title: 'bash', status: 'failed',
+    kind: 'tool', callId: 'cmd-2', title: 'bash', toolKind: 'execute', status: 'failed',
     detail: { name: 'bash', input: { command: 'exit 2' }, output: 'boom',
       rawOutput: { structuredContent: { output: 'boom', exit_code: 2 } }, exitCode: 2, error: 'boom' },
   })
@@ -299,7 +327,7 @@ it('emits Pi tool start args, partial outputs, and final result details', async 
   send({ type: 'tool_execution_start', toolCallId: 'raw', toolName: 'custom', args: { x: 1 } })
   send({ type: 'tool_execution_end', toolCallId: 'raw', toolName: 'custom', isError: false, result: 'plain result' })
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'raw', title: 'custom', status: 'completed',
+    kind: 'tool', callId: 'raw', title: 'custom', toolKind: 'tool', status: 'completed',
     detail: { name: 'custom', input: { x: 1 }, output: 'plain result' },
   })
   send({ type: 'tool_execution_start', toolCallId: 'raw-2', toolName: 'bash', args: { command: 'exit 3' } })
@@ -307,6 +335,12 @@ it('emits Pi tool start args, partial outputs, and final result details', async 
     result: { content: [{ type: 'text', text: 'failed' }], details: { exit_code: 3 } } })
   expect(toolEvents().at(-1)?.detail).toEqual({
     name: 'bash', input: { command: 'exit 3' }, output: 'failed', rawOutput: { exit_code: 3 }, exitCode: 3, error: 'failed',
+  })
+  // Nested calls another tool made through ctx.executeTool carry parentToolCallId and stay ordinary tool calls.
+  send({ type: 'tool_execution_start', toolCallId: 'nested-1', toolName: 'ls', args: { path: '.' }, parentToolCallId: 'outer' })
+  expect(toolEvents().at(-1)).toEqual({
+    kind: 'tool', callId: 'nested-1', title: 'ls', toolKind: 'read', status: 'in_progress',
+    detail: { name: 'ls', input: { path: '.' } },
   })
   send({ type: 'agent_settled' })
   expect(await pending).toEqual({ kind: 'completed' })
@@ -327,6 +361,7 @@ it('isolates concurrent Pi tool details by call id and drops stale updates', asy
     { name: 'read', input: { path: 'A.md' }, output: 'partial A' },
     { name: 'bash', input: { command: 'sleep 1' }, output: 'partial B' },
   ])
+  expect(toolEvents().slice(-2).map(event => event.toolKind)).toEqual(['read', 'execute'])
   // An update without partialResult reports nothing new and leaves the in-flight state alone.
   const before = toolEvents().length
   send({ type: 'tool_execution_update', toolCallId: 'bash-1', toolName: 'bash', args: { command: 'sleep 1' } })
@@ -335,7 +370,7 @@ it('isolates concurrent Pi tool details by call id and drops stale updates', asy
     result: { content: [{ type: 'text', text: 'A done' }], details: { locations: [{ path: 'A.md', line: 3 }] } } })
   expect(session.childCount).toBe(1)
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'read-1', title: 'read', status: 'completed',
+    kind: 'tool', callId: 'read-1', title: 'read', toolKind: 'read', status: 'completed',
     detail: { name: 'read', input: { path: 'A.md' }, output: 'A done',
       rawOutput: { locations: [{ path: 'A.md', line: 3 }] }, locations: [{ path: 'A.md', line: 3 }] },
   })
@@ -345,7 +380,7 @@ it('isolates concurrent Pi tool details by call id and drops stale updates', asy
   send({ type: 'tool_execution_end', toolCallId: 'bash-1', toolName: 'bash', isError: false, result: { content: [{ type: 'text', text: 'B done' }] } })
   expect(session.childCount).toBe(0)
   expect(toolEvents().at(-1)).toEqual({
-    kind: 'tool', callId: 'bash-1', title: 'bash', status: 'completed',
+    kind: 'tool', callId: 'bash-1', title: 'bash', toolKind: 'execute', status: 'completed',
     detail: { name: 'bash', input: { command: 'sleep 1' }, output: 'B done' },
   })
   // A late update for a settled call is ignored instead of reopening the card.
@@ -359,9 +394,9 @@ it('isolates concurrent Pi tool details by call id and drops stale updates', asy
   send({ type: 'tool_execution_update', toolCallId: 'ghost', toolName: 'grep', partialResult: { content: [{ type: 'text', text: 'stale' }] } })
   expect(toolEvents()).toHaveLength(settled)
   send({ type: 'tool_execution_start', toolCallId: 'no-args', toolName: 'ls' })
-  expect(toolEvents().at(-1)).toEqual({ kind: 'tool', callId: 'no-args', title: 'ls', status: 'in_progress', detail: { name: 'ls' } })
+  expect(toolEvents().at(-1)).toEqual({ kind: 'tool', callId: 'no-args', title: 'ls', toolKind: 'read', status: 'in_progress', detail: { name: 'ls' } })
   send({ type: 'tool_execution_end', toolCallId: 'no-args', toolName: 'ls', isError: false, result: { content: [] } })
-  expect(toolEvents().at(-1)).toEqual({ kind: 'tool', callId: 'no-args', title: 'ls', status: 'completed', detail: { name: 'ls' } })
+  expect(toolEvents().at(-1)).toEqual({ kind: 'tool', callId: 'no-args', title: 'ls', toolKind: 'read', status: 'completed', detail: { name: 'ls' } })
   send({ type: 'agent_settled' })
   expect(await next).toEqual({ kind: 'completed' })
   await session.close()

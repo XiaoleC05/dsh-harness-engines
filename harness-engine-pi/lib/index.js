@@ -411,6 +411,20 @@ function signalOf(facts) {
 function toolNameOf(row) {
 	return nonEmptyString(row.toolName);
 }
+/** Pi tool name to a card category, mirroring the other adapters; unknown names stay generic. */
+function toolKindOf(name) {
+	if (name.startsWith("mcp__")) return "mcp";
+	switch (name) {
+		case "read":
+		case "find":
+		case "ls": return "read";
+		case "grep": return "search";
+		case "edit":
+		case "write": return "edit";
+		case "bash": return "execute";
+		default: return "tool";
+	}
+}
 function startDetail(name, args) {
 	return {
 		name,
@@ -431,7 +445,7 @@ function endDetail(call, row, failed) {
 	const name = call?.name ?? toolNameOf(row) ?? "tool";
 	const input = call?.input !== void 0 ? call.input : row.args;
 	const facts = resultFacts(row.result, false);
-	const diffs = facts.details === void 0 ? void 0 : collectDiffs(facts.details);
+	const diffs = failed || facts.details === void 0 ? void 0 : collectDiffs(facts.details);
 	const locations = facts.details === void 0 ? void 0 : collectLocations(facts.details, diffs);
 	const exitCode = exitCodeOf(facts);
 	const signal = signalOf(facts);
@@ -643,6 +657,13 @@ function prompt(request) {
 		...images.length && { images }
 	};
 }
+/**
+* Pi's RPC event stream (AgentSessionEvent, verified against the installed SDK) has no subagent,
+* sub-session, or subtask records: the only nesting is `parentToolCallId` on tool_execution_*
+* events of calls another tool made through `ctx.executeTool()`, which stay in this one
+* conversation. So there is no readable child conversation to report and `subagents` stays
+* unset — nested calls surface as ordinary tool calls instead of invented agent rows.
+*/
 var PiSession = class {
 	spec;
 	child;
@@ -831,6 +852,7 @@ var PiSession = class {
 					turn.accepted = true;
 					this.externalSessionId = this.sessionId;
 					turn.request.delivered();
+					if (object(row.data)?.disposition === "handled") turn.done.resolve(turn.outcome);
 				}
 			} else {
 				const pending = this.pending.get(row.id);
@@ -883,6 +905,7 @@ var PiSession = class {
 					kind: "tool",
 					callId,
 					title: name,
+					toolKind: toolKindOf(name),
 					status: "in_progress",
 					detail: startDetail(name, input)
 				});
@@ -892,6 +915,7 @@ var PiSession = class {
 					kind: "tool",
 					callId,
 					title: call.name,
+					toolKind: toolKindOf(call.name),
 					status: "in_progress",
 					detail: updateDetail(call, row)
 				});
@@ -900,10 +924,12 @@ var PiSession = class {
 				this.toolCalls.delete(callId);
 				this.commands.delete(callId);
 				const failed = Boolean(row.isError);
+				const name = call?.name ?? toolNameOf(row) ?? "tool";
 				turn.request.emit({
 					kind: "tool",
 					callId,
-					title: call?.name ?? toolNameOf(row) ?? "tool",
+					title: name,
+					toolKind: toolKindOf(name),
 					status: failed ? "failed" : "completed",
 					detail: endDetail(call, row, failed)
 				});

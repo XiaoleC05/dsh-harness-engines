@@ -319,6 +319,21 @@ function toolNameOf(row: Row): string | undefined {
   return nonEmptyString(row.toolName)
 }
 
+/** Pi tool name to a card category, mirroring the other adapters; unknown names stay generic. */
+function toolKindOf(name: string): string {
+  if (name.startsWith('mcp__')) return 'mcp'
+  switch (name) {
+    case 'read':
+    case 'find':
+    case 'ls': return 'read'
+    case 'grep': return 'search'
+    case 'edit':
+    case 'write': return 'edit'
+    case 'bash': return 'execute'
+    default: return 'tool'
+  }
+}
+
 function startDetail(name: string, args: unknown): HarnessEngineToolDetail {
   return { name, ...args === undefined ? {} : { input: args } }
 }
@@ -338,7 +353,8 @@ function endDetail(call: PiToolCall | undefined, row: Row, failed: boolean): Har
   const name = call?.name ?? toolNameOf(row) ?? 'tool'
   const input = call?.input !== undefined ? call.input : row.args
   const facts = resultFacts(row.result, false)
-  const diffs = facts.details === undefined ? undefined : collectDiffs(facts.details)
+  // A failed edit never applied its request, so a carried patch must not present as an applied change.
+  const diffs = failed || facts.details === undefined ? undefined : collectDiffs(facts.details)
   const locations = facts.details === undefined ? undefined : collectLocations(facts.details, diffs)
   const exitCode = exitCodeOf(facts)
   const signal = signalOf(facts)
@@ -570,6 +586,13 @@ function prompt(request: HarnessEngineTurnRequest): Row {
   return { type: 'prompt', message: text.join('\n'), ...images.length && { images } }
 }
 
+/**
+ * Pi's RPC event stream (AgentSessionEvent, verified against the installed SDK) has no subagent,
+ * sub-session, or subtask records: the only nesting is `parentToolCallId` on tool_execution_*
+ * events of calls another tool made through `ctx.executeTool()`, which stay in this one
+ * conversation. So there is no readable child conversation to report and `subagents` stays
+ * unset — nested calls surface as ordinary tool calls instead of invented agent rows.
+ */
 class PiSession implements HarnessEngineConversation {
   externalSessionId = ''
   contextUsed: number | undefined
@@ -755,6 +778,8 @@ class PiSession implements HarnessEngineConversation {
           turn.accepted = true
           this.externalSessionId = this.sessionId
           turn.request.delivered()
+          // A handled prompt starts no run, so agent_settled never fires; settle the turn here instead.
+          if (object(row.data)?.disposition === 'handled') turn.done.resolve(turn.outcome)
         }
       } else {
         const pending = this.pending.get(row.id)
@@ -796,19 +821,20 @@ class PiSession implements HarnessEngineConversation {
         const input = row.args
         this.toolCalls.set(callId, input === undefined ? { name } : { name, input })
         if (name === 'bash') this.commands.add(callId)
-        turn.request.emit({ kind: 'tool', callId, title: name, status: 'in_progress', detail: startDetail(name, input) })
+        turn.request.emit({ kind: 'tool', callId, title: name, toolKind: toolKindOf(name), status: 'in_progress', detail: startDetail(name, input) })
       } else if (row.type === 'tool_execution_update') {
         // Updates without a partial result or for a call that never started (or already ended) carry no usable state.
         const call = this.toolCalls.get(callId)
         if (call !== undefined && row.partialResult !== undefined) {
-          turn.request.emit({ kind: 'tool', callId, title: call.name, status: 'in_progress', detail: updateDetail(call, row) })
+          turn.request.emit({ kind: 'tool', callId, title: call.name, toolKind: toolKindOf(call.name), status: 'in_progress', detail: updateDetail(call, row) })
         }
       } else {
         const call = this.toolCalls.get(callId)
         this.toolCalls.delete(callId)
         this.commands.delete(callId)
         const failed = Boolean(row.isError)
-        turn.request.emit({ kind: 'tool', callId, title: call?.name ?? toolNameOf(row) ?? 'tool',
+        const name = call?.name ?? toolNameOf(row) ?? 'tool'
+        turn.request.emit({ kind: 'tool', callId, title: name, toolKind: toolKindOf(name),
           status: failed ? 'failed' : 'completed', detail: endDetail(call, row, failed) })
       }
     }
