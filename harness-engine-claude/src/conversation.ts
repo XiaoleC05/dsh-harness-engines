@@ -24,6 +24,7 @@ import type {
   HarnessEngineTurnOutcome,
   HarnessEngineTurnRequest,
   HarnessSubagent as Subagent,
+  HarnessSubagentSessionEvent,
 } from 'dsh-harness'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 
@@ -91,6 +92,52 @@ interface ActiveTurn {
   readonly streamBlocks: Set<string>
   /** Streamed tool_use blocks whose input is still arriving as input_json_delta, by stream index. */
   readonly streamTools: Map<number, StreamedTool>
+  /**
+   * Narration held until it may leave in order: either because its message's phase is still being
+   * proven by the protocol, or because a tool call it follows is still unsettled. The host closes a
+   * step at text after tools and fails its open cards, so words Claude wrote around a call wait for
+   * that call's result; cancellation and failure release every held word before the turn settles.
+   */
+  readonly held: HeldNarration[]
+  /** The parent model message whose text is currently being classified, when any. */
+  message?: MessageState
+}
+
+/** Proven semantic role of parent text: intermediate narration or the trailing final answer. */
+type TextPhase = 'commentary' | 'answer'
+
+/** One ordered piece of parent narrative, emitted once released. */
+interface HeldNarration {
+  readonly kind: 'text' | 'reasoning'
+  text: string
+  /** Proven phase of a text fragment; absent while unproven or when the turn was interrupted first. */
+  phase?: TextPhase
+  readonly blockers: ReadonlySet<string>
+  /** Unproven text stays held; reasoning and classified text are resolved immediately. */
+  resolved: boolean
+}
+
+/**
+ * Classification of one parent model message by Claude's block order. A message that carries a
+ * tool_use block is intermediate commentary; a complete message without one is the trailing answer
+ * unless a later model message proves it was narration after all.
+ */
+interface MessageState {
+  id: string | undefined
+  /** stream: opened by message_start; loose: stream deltas without message_start; snapshot: a complete assistant snapshot. */
+  kind: 'stream' | 'loose' | 'snapshot'
+  /** True between a streamed message_start and its message_stop. */
+  streaming: boolean
+  /** Set once a loose message consumed its assistant snapshot. */
+  sealed: boolean
+  toolUse: boolean
+  phase?: TextPhase
+  /** stop_reason of the streamed message_delta, when reported. */
+  stopReason?: string
+  /** Whether the strong closed-step boundary for this message's tool request was already emitted. */
+  boundarySent?: boolean
+  /** Held text fragments of this message awaiting proof of their phase. */
+  readonly pending: HeldNarration[]
 }
 
 interface ActiveTool {
@@ -129,7 +176,12 @@ export function claudeArgv(
   mcpConfigFile?: string,
   isolated = false,
 ): string[] {
-  const args = [...spec.args, '--model', model]
+  // Claude Code sends foreground subagent text/thinking only when asked; the adapter's own default
+  // makes it request them as parent_tool_use_id messages. A profile that already passes the flag
+  // keeps its own argument, and every user argument stays in place.
+  const args = [...spec.args]
+  if (!args.includes('--forward-subagent-text')) args.push('--forward-subagent-text')
+  args.push('--model', model)
   if (effort !== undefined) args.push('--effort', effort)
   if (resume !== undefined) args.push('--resume', resume)
   // A file keeps a long prompt off the command line, which Windows caps at about 32k characters.
@@ -282,6 +334,8 @@ const DIFF_CLIP = 12_000
 const DIFF_LIMIT = 20
 const ERROR_CLIP = 500
 const DESCRIPTION_CLIP = 500
+/** Adapter-side bound for a child's prompt or final reply; the child log clips further. */
+const CHILD_TEXT_CLIP = 64_000
 
 function clipped(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}…[已截断 ${text.length - max} 字符]`
@@ -687,6 +741,20 @@ interface AgentTask {
   tokens?: number
   parentId?: string
   lastActivity?: string
+  /** The child's task text, held until its stable identity is known; it never enters the parent. */
+  pendingPrompt?: string
+  /** Whether the read-only child log already received its `start` event. */
+  announced?: boolean
+  /** This flight forwarded the child's own text over the sidechain; launch/notification text must not repeat it. */
+  forwardedText?: boolean
+  /** This flight already emitted a fallback final answer from its launch result or notification. */
+  answered?: boolean
+  /** The launching tool_result arrived; background completion notifications are final from here on. */
+  launchResolved?: boolean
+  /** A terminal notification arrived before its launching tool_result; the flight ends after that result or at teardown. */
+  pendingTerminal?: 'completed' | 'failed' | 'stopped'
+  /** The child's own tool calls still awaiting results, keyed by their tool_use id. */
+  readonly childTools: Map<string, ActiveTool>
 }
 
 const RECENT_LIMIT = 8
@@ -700,11 +768,13 @@ function finished(status: Subagent['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'stopped'
 }
 
-/** Claude reports a tool use before assigning a task id. Only safe routing metadata,
- * display name, status, and timing leave this tracker; prompts, descriptions, summaries,
- * and results are never read into it. */
+/** Claude reports a tool use before assigning a task id. The tracker owns the subagent identity:
+ * status metadata feeds the parent panel, while prompts, reasoning, words, and tool activity of a
+ * child travel only to its read-only child session, never into parent events, cards, or logs. */
 class ClaudeSubagents {
   private readonly tasks = new Map<string, AgentTask>()
+
+  constructor(private readonly sink: (event: HarnessSubagentSessionEvent) => void) {}
 
   snapshot(): Subagent[] {
     const active: Subagent[] = []
@@ -738,9 +808,16 @@ class ClaudeSubagents {
   }
 
   private finish(id: string, task: AgentTask, status: 'completed' | 'failed' | 'stopped'): void {
+    if (finished(task.status)) return
     task.status = status
     task.finishedAt = Date.now()
     delete task.lastActivity
+    delete task.pendingTerminal
+    this.fire(task, id, {
+      kind: 'end', subagentId: id, status,
+      finishedAt: task.finishedAt,
+      ...task.tokens === undefined ? {} : { tokens: task.tokens },
+    })
     this.tasks.delete(id)
     this.tasks.set(id, task)
     if (this.tasks.size > RECENT_LIMIT) {
@@ -749,17 +826,64 @@ class ClaudeSubagents {
     }
   }
 
+  /** Emit a fallback final answer once per flight, and never beside text the child already forwarded. */
+  private answer(id: string, task: AgentTask, text: string): void {
+    if (text.length === 0 || task.forwardedText === true || task.answered === true) return
+    task.answered = true
+    this.fire(task, id, { kind: 'text', subagentId: id, text: clipped(text, CHILD_TEXT_CLIP), phase: 'answer' })
+  }
+
   endTurn(): void {
-    for (const [id, task] of this.tasks) {
+    for (const [id, task] of [...this.tasks]) {
       if (finished(task.status)) continue
+      // A terminal notification already proved how this flight ended; only its launch result was pending.
+      if (task.pendingTerminal !== undefined) {
+        this.finish(id, task, task.pendingTerminal)
+        continue
+      }
       const unconfirmed = task.status === 'starting' && id === task.call
+      // Background tasks survive a turn boundary; they are closed when the process is disposed or gone.
       if (!task.background || unconfirmed) this.finish(id, task, 'stopped')
+    }
+  }
+
+  /** Close every still-active flight when the process is released or gone: proven terminals keep their status. */
+  close(): void {
+    for (const [id, task] of [...this.tasks]) {
+      if (finished(task.status)) continue
+      this.finish(id, task, task.pendingTerminal ?? 'stopped')
     }
   }
 
   private byCall(call: string): [string, AgentTask] | undefined {
     for (const entry of this.tasks) if (entry[1].call === call) return entry
     return undefined
+  }
+
+  /** The task keyed by an engine task id, or still by its launching tool call. */
+  private locate(call: string): [string, AgentTask] | undefined {
+    const direct = this.tasks.get(call)
+    if (direct !== undefined) return [call, direct]
+    return this.byCall(call)
+  }
+
+  /** Emit one child event, announcing `start` and the held prompt before the first content. */
+  private fire(task: AgentTask, id: string, event: HarnessSubagentSessionEvent): void {
+    if (!task.announced) {
+      task.announced = true
+      this.sink({
+        kind: 'start', subagentId: id, startedAt: task.startedAt,
+        ...task.name === undefined ? {} : { name: task.name },
+        ...task.role === undefined ? {} : { role: task.role },
+        ...task.model === undefined ? {} : { model: task.model },
+      })
+    }
+    if (event.kind !== 'prompt' && task.pendingPrompt !== undefined) {
+      const prompt = task.pendingPrompt
+      delete task.pendingPrompt
+      this.sink({ kind: 'prompt', subagentId: id, text: prompt })
+    }
+    this.sink(event)
   }
 
   /** Read only safe metadata fields (role, model, usage, activity label) from a lifecycle message. */
@@ -786,34 +910,113 @@ class ClaudeSubagents {
     if (duration !== undefined && duration >= 0) task.reportedDurationMs = duration
   }
 
+  /** One of the child's own messages (`parent_tool_use_id` set): words, reasoning, and tool calls
+   * flow only to its read-only child session; the serving model and activity label stay as the
+   * parent-visible metadata. Nothing from the sidechain reaches the parent body. */
+  sidechain(call: string | undefined, message: Record<string, unknown>): void {
+    if (call === undefined) return
+    const located = this.locate(call)
+    if (located === undefined) return
+    const [id, task] = located
+    // Late sidechain traffic of an ended flight never reopens or pollutes a later flight.
+    if (finished(task.status)) return
+    const assistant = objectOf(message.message)
+    const model = modelName(assistant?.model)
+    if (model !== undefined) task.model = model
+    const content = assistant?.content
+    if (!Array.isArray(content)) return
+    for (const block of content) {
+      const item = objectOf(block)
+      if (item === undefined) continue
+      if (item.type === 'text') {
+        const text = textOf(item.text)
+        if (text !== undefined) {
+          task.forwardedText = true
+          this.fire(task, id, { kind: 'text', subagentId: id, text: clipped(text, CHILD_TEXT_CLIP) })
+        }
+      } else if (item.type === 'thinking' || item.type === 'reasoning') {
+        const text = textOf(item.thinking) ?? textOf(item.text)
+        if (text !== undefined) this.fire(task, id, { kind: 'reasoning', subagentId: id, text: clipped(text, CHILD_TEXT_CLIP) })
+      } else if (item.type === 'tool_use') {
+        const callId = textOf(item.id)
+        if (callId === undefined) continue
+        const name = textOf(item.name) ?? 'tool'
+        const activity = activityLabel(name)
+        if (activity !== undefined) task.lastActivity = activity
+        const { tool, detail } = toolStart(name, item.input)
+        task.childTools.set(callId, tool)
+        this.fire(task, id, {
+          kind: 'tool', subagentId: id, callId, status: 'in_progress',
+          title: tool.title, toolKind: tool.toolKind, detail,
+        })
+      }
+    }
+  }
+
+  /** One of the child's own tool results; only a call whose tool_use was seen settles a card. */
+  sidechainResult(call: string | undefined, message: Record<string, unknown>): void {
+    if (call === undefined) return
+    const located = this.locate(call)
+    if (located === undefined) return
+    const [id, task] = located
+    if (finished(task.status)) return
+    const content = objectOf(message.message)?.content
+    if (!Array.isArray(content)) return
+    const blocks = content
+      .map(block => objectOf(block))
+      .filter((item): item is Record<string, unknown> => item?.type === 'tool_result' && typeof item.tool_use_id === 'string')
+    const structured = blocks.length === 1 ? objectOf(message.tool_use_result) : undefined
+    for (const item of blocks) {
+      const callId = item.tool_use_id as string
+      const tool = task.childTools.get(callId)
+      if (tool === undefined) continue
+      task.childTools.delete(callId)
+      const failed = item.is_error === true
+      this.fire(task, id, {
+        kind: 'tool', subagentId: id, callId, status: failed ? 'failed' : 'completed',
+        title: tool.title, toolKind: tool.toolKind,
+        detail: toolResultDetail(tool, item, structured),
+      })
+    }
+  }
+
   start(call: string, input: Record<string, unknown> | undefined): void {
     const name = agentName(input?.name) ?? agentName(input?.subagent_type)
     const role = agentName(input?.subagent_type) ?? agentName(input?.agent_type)
     const model = modelName(input?.model)
     const reported = typeof input?.run_in_background === 'boolean' ? input.run_in_background : undefined
     const existing = this.byCall(call)
-    if (existing) {
+    if (existing && !finished(existing[1].status)) {
       if (name) existing[1].name = name
       if (existing[1].role === undefined && role !== undefined) existing[1].role = role
       if (existing[1].model === undefined && model !== undefined) existing[1].model = model
       if (reported !== undefined) { existing[1].background = reported; existing[1].reportedBackground = reported }
       return
     }
+    // The child's task text waits for its stable identity; it travels only to the child's own log.
+    const prompt = clipped(textOf(input?.prompt) ?? textOf(input?.description) ?? '', CHILD_TEXT_CLIP)
     this.tasks.set(call, {
       call, name, background: reported === true, status: 'starting', startedAt: Date.now(),
+      childTools: new Map(),
+      ...prompt.length > 0 ? { pendingPrompt: prompt } : {},
       ...role === undefined ? {} : { role },
       ...model === undefined ? {} : { model },
       ...reported === undefined ? {} : { reportedBackground: reported },
     })
   }
 
-  result(call: string, failed: boolean, result: Record<string, unknown> | undefined): void {
-    const entry = this.byCall(call)
+  /** Settle one child's launching call. `answer` is the child's final report text, when settled. */
+  result(call: string, failed: boolean, result: Record<string, unknown> | undefined, answer = ''): void {
+    const entry = this.locate(call)
     if (!entry || finished(entry[1].status)) return
     const [id, task] = entry
     this.usage(task, result)
-    if (failed) this.finish(id, task, 'failed')
-    else if (result?.status === 'async_launched') {
+    task.launchResolved = true
+    if (failed) {
+      this.finish(id, task, 'failed')
+      return
+    }
+    if (result?.status === 'async_launched') {
       task.background = true
       task.reportedBackground = true
       task.status = 'running'
@@ -822,17 +1025,24 @@ class ClaudeSubagents {
         this.tasks.delete(id)
         this.tasks.set(agentId, task)
       }
-    } else if (result?.status === 'completed' || !task.background) {
-      this.finish(id, task, 'completed')
-    } else if (task.status === 'starting') {
-      task.status = 'running'
+      return
     }
+    if (task.pendingTerminal !== undefined || result?.status === 'completed' || !task.background) {
+      // A terminal notification that arrived before this launching result only settles here. Its status
+      // wins over the launch's generic success, and the launch text is the fallback final report.
+      const status = task.pendingTerminal ?? 'completed'
+      if (status === 'completed') this.answer(id, task, answer)
+      this.finish(id, task, status)
+      return
+    }
+    if (task.status === 'starting') task.status = 'running'
   }
 
   system(id: string, message: Record<string, unknown>): void {
     const call = textOf(message.tool_use_id)
     const prior = call === undefined ? undefined : this.byCall(call)
-    const task = this.tasks.get(id) ?? prior?.[1]
+    const existing = this.tasks.get(id)
+    const known = existing ?? prior?.[1]
     if (message.ambient === true || message.skip_transcript === true) {
       if (prior) this.tasks.delete(prior[0])
       this.tasks.delete(id)
@@ -840,10 +1050,43 @@ class ClaudeSubagents {
     }
     if (message.subtype === 'task_started' || message.subtype === 'task_progress') {
       const name = agentName(message.subagent_type)
-      if (message.task_type !== 'local_agent' && (message.task_type !== undefined || (!task && !name))) return
-      if (message.subtype === 'task_progress' && (!task || finished(task.status))) return
-      const entry: AgentTask = task ?? {
-        call: undefined, name: undefined, background: true, status: 'running', startedAt: Date.now(),
+      if (message.task_type !== 'local_agent' && (message.task_type !== undefined || (!known && !name))) return
+      if (message.subtype === 'task_progress' && (!known || finished(known.status))) return
+      let entry: AgentTask
+      if (message.subtype === 'task_started') {
+        // A launching call seen in the parent's assistant message owns this run's fresh state
+        // (prompt, flags, child tools). A finished entry with the same stable task id is only history.
+        const launching = prior !== undefined && prior[1] !== existing && !finished(prior[1].status) ? prior[1] : undefined
+        if (launching !== undefined) {
+          entry = launching
+          if (existing !== undefined) {
+            if (!finished(existing.status)) this.finish(id, existing, 'stopped')
+            if (entry.name === undefined && existing.name !== undefined) entry.name = existing.name
+            if (entry.role === undefined && existing.role !== undefined) entry.role = existing.role
+            if (entry.model === undefined && existing.model !== undefined) entry.model = existing.model
+            if (entry.parentId === undefined && existing.parentId !== undefined) entry.parentId = existing.parentId
+          }
+        } else if (existing !== undefined && !finished(existing.status)) {
+          // Repeated start/progress for the flight already running under this id.
+          entry = existing
+        } else {
+          // No fresh launching call (an engine-started or externally resumed task): new run state,
+          // carrying only the stable identity metadata of its previous flight.
+          entry = {
+            call: undefined, name: undefined, background: true, status: 'running',
+            startedAt: Date.now(), childTools: new Map(),
+          }
+          const identity = existing ?? prior?.[1]
+          if (identity !== undefined) {
+            if (identity.name !== undefined) entry.name = identity.name
+            if (identity.role !== undefined) entry.role = identity.role
+            if (identity.model !== undefined) entry.model = identity.model
+            if (identity.parentId !== undefined) entry.parentId = identity.parentId
+          }
+        }
+      } else {
+        // task_progress only annotates a known running flight.
+        entry = existing !== undefined && !finished(existing.status) ? existing : prior![1]
       }
       if (call !== undefined) entry.call = call
       if (entry.name === undefined && name !== undefined) entry.name = name
@@ -854,10 +1097,18 @@ class ClaudeSubagents {
       entry.status = 'running'
       this.meta(entry, message)
       this.usage(entry, message)
-      if (prior && prior[0] !== id) this.tasks.delete(prior[0])
+      if (prior !== undefined && prior[0] !== id && prior[1] === entry) this.tasks.delete(prior[0])
       this.tasks.set(id, entry)
+      // The task id is the stable child identity: release the held prompt under it, which also
+      // emits this flight's `start` on the same child session for a resumed run.
+      if (message.subtype === 'task_started' && entry.pendingPrompt !== undefined) {
+        const prompt = entry.pendingPrompt
+        delete entry.pendingPrompt
+        this.fire(entry, id, { kind: 'prompt', subagentId: id, text: prompt })
+      }
       return
     }
+    const task = existing ?? prior?.[1]
     if (!task || finished(task.status)) return
     const patch = message.subtype === 'task_updated' ? objectOf(message.patch) : undefined
     const flag = typeof patch?.is_backgrounded === 'boolean' ? patch.is_backgrounded
@@ -868,11 +1119,27 @@ class ClaudeSubagents {
     this.usage(task, patch)
     this.usage(task, message)
     const status = message.subtype === 'task_notification' ? message.status : patch?.status
-    if (prior && prior[0] !== id) {
+    if (prior && prior[0] !== id && prior[1] === task) {
       this.tasks.delete(prior[0])
       this.tasks.set(id, task)
     }
-    if (status === 'completed' || status === 'failed' || status === 'stopped') this.finish(id, task, status)
+    // A notification with waiting_on_agents reports a finished turn, not a finished child:
+    // the wait is over at the task's next task_started, task_notification, or killed update.
+    if (status === 'completed' && message.waiting_on_agents === true) task.status = 'running'
+    else if (status === 'completed' || status === 'failed' || status === 'stopped') {
+      // The notification's result is the child's final report only as a fallback when its own words
+      // were never forwarded, and at most once for this flight.
+      const answer = status === 'completed' ? textOf(message.result) ?? '' : ''
+      if (answer.length > 0) {
+        this.answer(id, task, answer)
+        this.finish(id, task, status)
+        return
+      }
+      // Without a report, a launching tool_result may still be on its way with the child's answer.
+      // When the launch already settled (a background task), this notification itself is final.
+      if (task.launchResolved === true) this.finish(id, task, status)
+      else task.pendingTerminal = status
+    }
     else if (status === 'killed') this.finish(id, task, 'stopped')
     else if (status === 'pending') task.status = 'starting'
     else if (status === 'paused') task.status = 'waiting'
@@ -938,6 +1205,7 @@ export async function openClaudeConversation(
       get plan() { return session.plan },
       steer: text => session.steer(text),
       closed: session.closed,
+      observeSubagentSessions: listener => session.observeSubagentSessions(listener),
       close: async () => {
         try {
           await session.close()
@@ -964,7 +1232,8 @@ export async function openClaudeConversation(
 /** Stdio session for one Claude Code process. */
 class ClaudeSession {
   readonly closed: Promise<void>
-  readonly subagents = new ClaudeSubagents()
+  readonly subagents = new ClaudeSubagents(event => this.dispatchSubagentEvent(event))
+  private readonly subagentListeners = new Set<(event: HarnessSubagentSessionEvent) => void>()
   contextUsed: number | undefined
   contextWindow: number | undefined
   supportsCompact = false
@@ -982,6 +1251,21 @@ class ClaudeSession {
   private buffer = ''
   private readonly shellCalls = new Set<string>()
   private readonly backgroundShells = new Map<string, string | undefined>()
+
+  /**
+   * Subscribe to the read-only transcript events of this conversation's subagents. The host writes
+   * them only to each child Session's own durable log; a broken sink never breaks the engine stream.
+   */
+  observeSubagentSessions(listener: (event: HarnessSubagentSessionEvent) => void): () => void {
+    this.subagentListeners.add(listener)
+    return () => { this.subagentListeners.delete(listener) }
+  }
+
+  private dispatchSubagentEvent(event: HarnessSubagentSessionEvent): void {
+    for (const listener of this.subagentListeners) {
+      try { listener(event) } catch { /* one broken child log must not break the stream */ }
+    }
+  }
 
   get childCount(): number {
     return this.shellCalls.size + this.backgroundShells.size
@@ -1009,8 +1293,14 @@ class ClaudeSession {
     stdout.on('data', (chunk: Buffer | string) => { this.onData(chunk) })
     stdout.on('error', (error: Error) => { this.fail(error) })
     this.closed.then(() => {
+      // The child process is gone: no background subagent can still be running under it.
+      this.subagents.close()
       const turn = this.active
-      if (turn !== undefined) turn.done.resolve(this.closedOutcome(turn.request))
+      if (turn !== undefined) {
+        // The process ended the turn before any result: keep every held word as its interrupted prefix.
+        this.settleNarrative(turn, false)
+        turn.done.resolve(this.closedOutcome(turn.request))
+      }
       this.fail(new ClaudeEngineError(`${spec.displayName} ended before its session was ready.`, 'HARNESS_ENGINE_START_FAILED'))
     }, () => {})
   }
@@ -1034,7 +1324,10 @@ class ClaudeSession {
     writeLine(this.stdin, {
       type: 'control_request',
       request_id: requestId,
-      request: { subtype: 'initialize', protocolVersion: '1.0' },
+      // forwardSubagentText is the CLI's initialize member for forwarding subagent text and
+      // thinking as parent_tool_use_id messages. The argv flag carries the same request for CLI
+      // launches whose profile kept the flag; declaring it here also covers SDK-style startups.
+      request: { subtype: 'initialize', protocolVersion: '1.0', forwardSubagentText: true },
     })
     const bound = AbortSignal.any([request.signal, AbortSignal.timeout(this.spec.startTimeoutMs)])
     try {
@@ -1095,6 +1388,9 @@ class ClaudeSession {
     let timer: ReturnType<typeof setTimeout> | undefined
     const timedOut = Promise.withResolvers<void>()
     const onAbort = (): void => {
+      // Cancellation is observable before the grace timer and before any result arrives: release
+      // what the turn already produced while the host can still attach it to the interrupted step.
+      if (this.active !== undefined) this.settleNarrative(this.active, false)
       timer = setTimeout(() => timedOut.resolve(), this.spec.cancelGraceMs)
       try {
         writeLine(this.stdin, {
@@ -1109,7 +1405,7 @@ class ClaudeSession {
     }
     try {
       // Every step that can throw runs inside the block that clears the active turn.
-      this.active = { request, done, meter: undefined, closedMeterId: undefined, sawText: false, streamed: new Map(), streamBlocks: new Set(), tools: new Map(), streamTools: new Map() }
+      this.active = { request, done, meter: undefined, closedMeterId: undefined, sawText: false, streamed: new Map(), streamBlocks: new Set(), tools: new Map(), streamTools: new Map(), held: [] }
       const content = (request.content ?? [...request.text, ...request.images]).map(part =>
         typeof part === 'string' ? { type: 'text', text: part } : {
           type: 'image',
@@ -1126,10 +1422,16 @@ class ClaudeSession {
       if (request.signal.aborted) onAbort()
       const outcome = await Promise.race([done.promise, timedOut.promise])
       if (outcome !== undefined) return outcome
+      // The cancellation grace elapsed: release the held prefix before the process is torn down.
+      if (this.active !== undefined) this.settleNarrative(this.active, false)
       await this.close()
       return { kind: 'cancelled' }
     } finally {
-      if (this.active !== undefined) this.endRequest(this.active)
+      // Safety net for every failure path: nothing held may be dropped before the terminal outcome.
+      if (this.active !== undefined) {
+        this.settleNarrative(this.active, false)
+        this.endRequest(this.active)
+      }
       this.active = undefined
       this.subagents.endTurn()
       this.shellCalls.clear()
@@ -1145,6 +1447,8 @@ class ClaudeSession {
    */
   close(): Promise<void> {
     return this.disposal ??= (async () => {
+      // Close still-running background subagents before the transport (and their stdin) goes away.
+      this.subagents.close()
       this.stdin.end()
       let quiescent = false
       try {
@@ -1203,20 +1507,34 @@ class ClaudeSession {
     if (meter.firstTokenAt === undefined) meter.firstTokenAt = Date.now()
   }
 
-  /** Emit one completed internal request. A no-op outside an observed request. */
-  private endRequest(turn: ActiveTurn, completedAt = Date.now()): void {
+  /**
+   * Emit one completed internal request. A no-op outside an observed request, except a proven
+   * tool_use boundary, which is emitted even when the request had no usage or first-token sample.
+   */
+  private endRequest(turn: ActiveTurn, completedAt = Date.now(), closed = false): void {
     const meter = turn.meter
-    if (meter === undefined) return
+    if (meter === undefined) {
+      if (closed) turn.request.emit({ kind: 'step', completedAt, closed: true })
+      return
+    }
     turn.meter = undefined
     turn.closedMeterId = meter.messageId ?? ''
     // An acknowledged message_start that produced neither a token nor usage is not a completed request.
-    if (meter.firstTokenAt === undefined && meter.usage === undefined) return
+    if (meter.firstTokenAt === undefined && meter.usage === undefined && !closed) return
     turn.request.emit({
       kind: 'step', completedAt,
       ...meter.startedAt === undefined ? {} : { startedAt: meter.startedAt },
       ...meter.firstTokenAt === undefined ? {} : { firstTokenAt: meter.firstTokenAt },
       ...meter.usage === undefined ? {} : { usage: meter.usage },
+      ...closed ? { closed: true } : {},
     })
+  }
+
+  /** End a request proven complete by a tool_use response: every text, reasoning, and tool block was emitted. */
+  private closeStepBoundary(turn: ActiveTurn, state: MessageState): void {
+    if (!state.toolUse || state.boundarySent === true) return
+    state.boundarySent = true
+    this.endRequest(turn, Date.now(), true)
   }
 
   private onData(chunk: Buffer | string): void {
@@ -1274,42 +1592,51 @@ class ClaudeSession {
       }
       return
     }
+    // A background child keeps talking after its launching turn ended, so its sidechain
+    // messages route even while no turn is active. The child's own words and calls stay in
+    // its sidechain; only safe metadata reaches the tracker, never the parent body.
+    if (message.parent_tool_use_id != null && (type === 'assistant' || type === 'user')) {
+      if (type === 'assistant') this.subagents.sidechain(textOf(message.parent_tool_use_id), message)
+      else this.subagents.sidechainResult(textOf(message.parent_tool_use_id), message)
+      return
+    }
     const turn = this.active
     if (turn === undefined) return
     if (type === 'stream_event') {
-      if (message.parent_tool_use_id == null) {
-        const event = objectOf(message.event)
-        if (event?.type === 'message_start') {
-          const start = objectOf(event.message)
-          this.beginStreamRequest(turn, start)
-          turn.streamUsage = start?.model === '<synthetic>' ? undefined : objectOf(start?.usage)
-          this.sampleUsage(turn, turn.streamUsage, textOf(start?.model))
-        } else if (event?.type === 'message_delta' && turn.streamUsage) {
-          // The delta reports cumulative output for this one message.
-          this.sampleUsage(turn, { ...turn.streamUsage, ...objectOf(event.usage) })
-        } else if (event?.type === 'message_stop') {
-          this.endRequest(turn)
-        } else if (event?.type === 'content_block_start') {
-          if (objectOf(event.content_block)?.type === 'tool_use') this.markFirstToken(turn)
-        } else if (event?.type === 'content_block_delta') {
-          const delta = objectOf(event.delta)
-          if (delta?.type === 'input_json_delta' && textOf(delta.partial_json) !== undefined) this.markFirstToken(turn)
-        }
+      // Sidechain deltas are the child's partial output; nothing in them is safe metadata.
+      if (message.parent_tool_use_id != null) return
+      const event = objectOf(message.event)
+      if (event?.type === 'message_start') {
+        const start = objectOf(event.message)
+        this.beginStreamRequest(turn, start)
+        turn.streamUsage = start?.model === '<synthetic>' ? undefined : objectOf(start?.usage)
+        this.sampleUsage(turn, turn.streamUsage, textOf(start?.model))
+      } else if (event?.type === 'message_delta' && turn.streamUsage) {
+        // The delta reports cumulative output for this one message.
+        this.sampleUsage(turn, { ...turn.streamUsage, ...objectOf(event.usage) })
+      } else if (event?.type === 'message_stop') {
+        const state = turn.message
+        const toolBoundary = state?.stopReason === 'tool_use' && turn.streamTools.size === 0
+        if (toolBoundary && state !== undefined) state.boundarySent = true
+        this.endRequest(turn, Date.now(), toolBoundary)
+      } else if (event?.type === 'content_block_start') {
+        if (objectOf(event.content_block)?.type === 'tool_use') this.markFirstToken(turn)
+      } else if (event?.type === 'content_block_delta') {
+        const delta = objectOf(event.delta)
+        if (delta?.type === 'input_json_delta' && textOf(delta.partial_json) !== undefined) this.markFirstToken(turn)
       }
-      if (message.parent_tool_use_id == null) this.onStream(turn, message.event)
+      this.onStream(turn, message.event)
       return
     }
     if (type === 'assistant') {
-      if (message.parent_tool_use_id == null) {
-        const assistant = objectOf(message.message)
-        if (assistant?.model !== '<synthetic>') {
-          this.prepareAssistantRequest(turn, assistant)
-          this.sampleUsage(turn, objectOf(assistant?.usage), textOf(assistant?.model))
-        } else {
-          this.endRequest(turn)
-        }
+      const assistant = objectOf(message.message)
+      if (assistant?.model !== '<synthetic>') {
+        this.prepareAssistantRequest(turn, assistant)
+        this.sampleUsage(turn, objectOf(assistant?.usage), textOf(assistant?.model))
+      } else {
+        this.endRequest(turn)
       }
-      if (message.parent_tool_use_id == null) this.onAssistant(turn, message.message)
+      this.onAssistant(turn, message.message)
       return
     }
     if (type === 'user') {
@@ -1333,8 +1660,11 @@ class ClaudeSession {
             turn.tools.delete(callId)
           }
           this.shellCalls.delete(callId)
-          this.subagents.result(callId, failed, structured)
+          // Only an Agent/Task call settles a tracked child; the result text is that child's reply.
+          this.subagents.result(callId, failed, structured, failed ? '' : toolResultText(item.content).text)
         }
+        // Words Claude wrote around a settled call continue the parent body in order.
+        this.releaseNarration(turn)
       }
       return
     }
@@ -1347,11 +1677,24 @@ class ClaudeSession {
       turn.streamed.clear()
       turn.streamBlocks.clear()
       turn.streamTools.clear()
+      this.startMessage(turn, textOf(objectOf(record.message)?.id), 'stream', true)
+    }
+    if (record?.type === 'message_delta') {
+      const stop = textOf(objectOf(record.delta)?.stop_reason)
+      const state = turn.message
+      if (stop !== undefined && state !== undefined) state.stopReason = stop
+      return
+    }
+    if (record?.type === 'message_stop') {
+      this.finishStreamMessage(turn)
+      return
     }
     const streamIndex = typeof record?.index === 'number' ? record.index : undefined
     if (record?.type === 'content_block_start' && streamIndex !== undefined) {
       const block = objectOf(record.content_block)
       if (block?.type === 'tool_use') {
+        // A tool_use block in this model message proves all text it carries is narration.
+        this.markToolUse(turn, this.proseState(turn))
         turn.streamTools.set(streamIndex, {
           id: textOf(block.id), name: textOf(block.name) ?? 'tool', initial: block.input, json: '',
         })
@@ -1386,7 +1729,7 @@ class ClaudeSession {
       this.markFirstToken(turn)
       turn.sawText = true
       this.markStreamed(turn, 'text', index)
-      turn.request.emit({ kind: 'text', text })
+      this.emitText(turn, this.proseState(turn), text)
       return
     }
     if (delta.type === 'thinking_delta') {
@@ -1394,7 +1737,7 @@ class ClaudeSession {
       if (text === undefined) return
       this.markFirstToken(turn)
       this.markStreamed(turn, 'reasoning', index)
-      turn.request.emit({ kind: 'reasoning', text })
+      this.emitReasoning(turn, text)
     }
   }
 
@@ -1415,10 +1758,132 @@ class ClaudeSession {
     return true
   }
 
+  /** Open a new parent model message; unresolved prose of the previous one was not the trailing answer. */
+  private startMessage(turn: ActiveTurn, id: string | undefined, kind: MessageState['kind'], streaming: boolean): MessageState {
+    const previous = turn.message
+    if (previous !== undefined) {
+      previous.streaming = false
+      if (previous.phase === undefined) this.resolveMessage(turn, previous, 'commentary')
+    }
+    const next: MessageState = { id, kind, streaming, sealed: false, toolUse: false, pending: [] }
+    turn.message = next
+    return next
+  }
+
+  /** The model message currently receiving stream deltas, opened as a loose message when message_start was omitted. */
+  private proseState(turn: ActiveTurn): MessageState {
+    const current = turn.message
+    if (current !== undefined && (current.kind === 'stream' || (current.kind === 'loose' && !current.sealed))) return current
+    return this.startMessage(turn, undefined, 'loose', false)
+  }
+
+  /** Pick the model message an assistant snapshot belongs to; a standalone snapshot is one complete message. */
+  private snapshotState(turn: ActiveTurn, id: string | undefined, hasToolUse: boolean): MessageState {
+    const current = turn.message
+    const attached = current !== undefined && (
+      current.kind === 'stream'
+        ? id === undefined || current.id === undefined || id === current.id
+        : current.kind === 'loose' && !current.sealed && (id === undefined || current.id === undefined || id === current.id)
+    )
+    let state: MessageState
+    if (attached) {
+      state = current
+      if (state.id === undefined && id !== undefined) state.id = id
+    } else {
+      state = this.startMessage(turn, id, 'snapshot', false)
+      state.sealed = true
+    }
+    if (hasToolUse) this.markToolUse(turn, state)
+    // A standalone snapshot carries a whole model response; without a tool_use block it is the reply.
+    else if (state.kind === 'snapshot') this.resolveMessage(turn, state, 'answer')
+    return state
+  }
+
+  /** A tool_use block in this message proves every text block it carries is progress narration. */
+  private markToolUse(turn: ActiveTurn, state: MessageState): void {
+    state.toolUse = true
+    if (state.phase === undefined) this.resolveMessage(turn, state, 'commentary')
+  }
+
+  /** Assign a proven phase to a message's pending text and release whatever is now in order. */
+  private resolveMessage(turn: ActiveTurn, state: MessageState, phase: TextPhase): void {
+    if (state.phase !== undefined) return
+    state.phase = phase
+    for (const item of state.pending.splice(0)) {
+      if (item.resolved) continue
+      item.resolved = true
+      item.phase = phase
+    }
+    this.releaseNarration(turn)
+  }
+
+  /** A streamed model message ended: without tool_use and a non-final stop reason, its text is the answer. */
+  private finishStreamMessage(turn: ActiveTurn): void {
+    const state = turn.message
+    if (state === undefined || state.kind !== 'stream' || !state.streaming) return
+    state.streaming = false
+    if (state.phase !== undefined) return
+    const stop = state.stopReason
+    if (stop !== undefined && stop !== 'end_turn' && stop !== 'stop_sequence') return
+    this.resolveMessage(turn, state, 'answer')
+  }
+
+  /** Queue parent text until its message's phase is proven, then in order behind any unsettled tool call. */
+  private emitText(turn: ActiveTurn, state: MessageState, text: string): void {
+    if (text.length === 0) return
+    const item: HeldNarration = { kind: 'text', text, blockers: new Set(turn.tools.keys()), resolved: false }
+    turn.held.push(item)
+    if (state.phase !== undefined) {
+      item.resolved = true
+      item.phase = state.phase
+    } else {
+      state.pending.push(item)
+    }
+    this.releaseNarration(turn)
+  }
+
+  /** Reasoning streams as received, or waits in order behind unsettled tools; it is never text or narration. */
+  private emitReasoning(turn: ActiveTurn, text: string): void {
+    if (text.length === 0) return
+    turn.held.push({ kind: 'reasoning', text, blockers: new Set(turn.tools.keys()), resolved: true })
+    this.releaseNarration(turn)
+  }
+
+  /** Release held narration whose message phase is proven and whose tool calls have all settled, in held order. */
+  private releaseNarration(turn: ActiveTurn, all = false): void {
+    while (turn.held.length > 0) {
+      const item = turn.held[0]!
+      if (!all && (!item.resolved || [...item.blockers].some(id => turn.tools.has(id)))) return
+      turn.held.shift()
+      turn.request.emit({
+        kind: item.kind, text: item.text,
+        ...item.kind === 'text' && item.phase !== undefined ? { phase: item.phase } : {},
+      })
+    }
+  }
+
+  /**
+   * Settle parent narrative before the terminal outcome. A completed turn proves its open trailing
+   * text is the answer. A failed, cancelled, or closed turn releases everything already received in
+   * order: proven phases stay, while text interrupted before its proof is emitted untagged.
+   */
+  private settleNarrative(turn: ActiveTurn, completed: boolean): void {
+    const state = turn.message
+    if (completed) {
+      if (state !== undefined && state.phase === undefined) this.resolveMessage(turn, state, 'answer')
+    } else if (state !== undefined) {
+      // Leave unresolved items unresolved so no phase is claimed, and stop waiting for proof.
+      state.pending.length = 0
+    }
+    this.releaseNarration(turn, true)
+  }
+
   private onAssistant(turn: ActiveTurn, message: unknown): void {
     const record = objectOf(message)
     const content = record?.content
     if (!Array.isArray(content)) return
+    const hasToolUse = content.some(block => objectOf(block)?.type === 'tool_use')
+    const state = this.snapshotState(turn, textOf(record?.id), hasToolUse)
     for (const block of content) {
       const item = objectOf(block)
       if (item === undefined) continue
@@ -1427,12 +1892,12 @@ class ClaudeSession {
         const text = textOf(item.text)
         if (text !== undefined) {
           turn.sawText = true
-          turn.request.emit({ kind: 'text', text })
+          this.emitText(turn, state, text)
         }
       } else if (item.type === 'thinking' || item.type === 'reasoning') {
         if (this.consumeStreamed(turn, 'reasoning')) continue
         const text = textOf(item.thinking) ?? textOf(item.text)
-        if (text !== undefined) turn.request.emit({ kind: 'reasoning', text })
+        if (text !== undefined) this.emitReasoning(turn, text)
       } else if (item.type === 'tool_use') {
         const callId = textOf(item.id) ?? randomUUID()
         const name = textOf(item.name) ?? 'tool'
@@ -1452,6 +1917,10 @@ class ClaudeSession {
         this.recordToolUse(turn, callId, name, item.input)
       }
     }
+    if (state.kind === 'loose') state.sealed = true
+    // The assistant snapshot is the whole response: its tool_use blocks prove the request closed
+    // even when the CLI sent no message_delta/message_stop for it (older or snapshot-only streams).
+    this.closeStepBoundary(turn, state)
   }
 
   /** Record one tool_use input and emit its in-progress snapshot; a repeated snapshot with the same input is not re-emitted. */
@@ -1516,14 +1985,19 @@ class ClaudeSession {
       this.pendingDelivered?.()
     }
     if (turn.request.signal.aborted) {
+      // Cancellation keeps every held word as the interrupted prefix before the turn settles.
+      this.settleNarrative(turn, false)
       turn.done.resolve({ kind: 'cancelled' })
       return
     }
     const failed = message.is_error === true || (typeof message.subtype === 'string' && message.subtype.startsWith('error'))
+    // The turn is over: held words still belong to the parent body, before the result's own text.
+    // A successful result proves any open trailing text is the answer; a failed one claims no phase.
+    this.settleNarrative(turn, !failed)
     if (!failed) {
       if (!turn.sawText) {
         const text = textOf(message.result)
-        if (text !== undefined) turn.request.emit({ kind: 'text', text })
+        if (text !== undefined) turn.request.emit({ kind: 'text', text, phase: 'answer' })
       }
       turn.done.resolve({ kind: 'completed' })
       return
@@ -1607,14 +2081,19 @@ class ClaudeSession {
   }
 
   private fail(error: unknown): void {
+    this.subagents.close()
     if (!this.protocolSettled) {
       this.protocolSettled = true
       this.protocolReady.reject(error)
     }
-    this.active?.done.resolve({
-      kind: 'failed',
-      code: 'HARNESS_ENGINE_TURN_FAILED',
-      message: `${this.spec.displayName} ${detailOf(error)}`,
-    })
+    const turn = this.active
+    if (turn !== undefined) {
+      this.settleNarrative(turn, false)
+      turn.done.resolve({
+        kind: 'failed',
+        code: 'HARNESS_ENGINE_TURN_FAILED',
+        message: `${this.spec.displayName} ${detailOf(error)}`,
+      })
+    }
   }
 }

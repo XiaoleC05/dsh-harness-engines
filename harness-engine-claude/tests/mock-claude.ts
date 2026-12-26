@@ -302,6 +302,188 @@ async function serve(): Promise<void> {
       finish('kinds-done')
       continue
     }
+    if (text === 'text-around-tool') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'text', text: '先看 ' },
+        { type: 'tool_use', id: 'ta-1', name: 'Read', input: { file_path: 'src/a.ts' } },
+        { type: 'text', text: ' 再看' },
+      ] } })
+      send({ type: 'user', tool_use_result: { type: 'text', file: { filePath: 'src/a.ts', content: 'body', numLines: 1, startLine: 1, totalLines: 1 } },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'ta-1', content: 'body' }] } })
+      finish('around-done')
+      continue
+    }
+    if (text === 'subagent-stream') {
+      // The parent streams its own answer while two foreground subagents emit sidechain traffic:
+      // with --forward-subagent-text their words/thinking arrive as parent_tool_use_id messages.
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-p', model: 'm1', usage: { input_tokens: 10, output_tokens: 0 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '计划' } } })
+      send({ type: 'assistant', message: { id: 'msg-p', model: 'm1', content: [
+        { type: 'tool_use', id: 'sa-1', name: 'Agent', input: { name: 'alpha', subagent_type: 'researcher', prompt: 'alpha-secret-prompt' } },
+        { type: 'tool_use', id: 'sb-2', name: 'Agent', input: { subagent_type: 'explorer', description: 'beta-secret-desc' } },
+      ], usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 4 } } })
+      // Only alpha gets engine task events; beta is a plain foreground run known from its call alone.
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-alpha', tool_use_id: 'sa-1', subagent_type: 'researcher' })
+      send({ type: 'system', subtype: 'task_progress', task_type: 'local_agent', task_id: 'task-alpha', tool_use_id: 'sa-1', last_tool_name: 'Grep',
+        usage: { total_tokens: 321, tool_uses: 2, duration_ms: 800 } })
+      send({ type: 'assistant', parent_tool_use_id: 'sa-1', session_id: sessionId, message: { role: 'assistant', model: 'claude-haiku-9', content: [
+        { type: 'thinking', thinking: 'alpha-sidechain-thinking' },
+        { type: 'text', text: 'alpha-sidechain-text' },
+      ] } })
+      send({ type: 'stream_event', parent_tool_use_id: 'sa-1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'alpha-stream-leak' } } })
+      send({ type: 'assistant', parent_tool_use_id: 'sb-2', session_id: sessionId, message: { role: 'assistant', model: 'claude-opus-4-9', content: [
+        { type: 'tool_use', id: 'inner-b', name: 'Bash', input: { command: 'echo inner-secret' } },
+      ] } })
+      send({ type: 'user', parent_tool_use_id: 'sb-2', session_id: sessionId, tool_use_result: { stdout: 'inner-stdout-secret' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'inner-b', content: 'inner-secret-result' }] } })
+      // The parent resumes its own answer while the children are still talking.
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '完成' } } })
+      send({ type: 'assistant', message: { id: 'msg-p', model: 'm1', content: [{ type: 'text', text: '完成' }], usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 8 } } })
+      send({ type: 'stream_event', event: { type: 'message_delta', usage: { output_tokens: 8 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'task-alpha', totalTokens: 321, totalDurationMs: 800, totalToolUseCount: 4 },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'sa-1', content: 'alpha done' }] } })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'sb-2', content: 'beta done' }] } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, is_error: false, result: '完成',
+        usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 8 } })
+      continue
+    }
+    if (text === 'agent-waiting') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'sw-1', name: 'Agent', input: { name: 'lead', subagent_type: 'lead', run_in_background: true } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-w', tool_use_id: 'sw-1',
+        subagent_type: 'lead', is_backgrounded: true })
+      send({ type: 'user', tool_use_result: { status: 'async_launched', agentId: 'task-w' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'sw-1' }] } })
+      // waiting_on_agents: the child finished a turn but waits for agents it started; it has not ended.
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-w', status: 'completed', waiting_on_agents: true,
+        summary: 'waiting-secret-summary' })
+      finish('waiting-round-1')
+      continue
+    }
+    if (text === 'agent-waiting-end') {
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-w', status: 'completed',
+        usage: { total_tokens: 64, duration_ms: 900 } })
+      finish('waiting-round-2')
+      continue
+    }
+    if (text === 'agent-resume') {
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'sr-1', name: 'Agent', input: { name: 'worker', subagent_type: 'worker' } },
+      ] } })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'agent-worker-1' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'sr-1', content: 'round one done' }] } })
+      finish('resume-round-1')
+      continue
+    }
+    if (text === 'agent-resume-again') {
+      // Resuming keeps the engine task id: the new run's task_started names the resuming call.
+      send({ type: 'assistant', message: { content: [
+        { type: 'tool_use', id: 'sr-2', name: 'Agent', input: { name: 'worker', subagent_type: 'worker', resume: 'agent-worker-1' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-res', tool_use_id: 'sr-2', subagent_type: 'worker' })
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-res', status: 'completed',
+        usage: { total_tokens: 99, duration_ms: 1234 } })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'task-res' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'sr-2', content: 'round two done' }] } })
+      finish('resume-round-2')
+      continue
+    }
+    if (text === 'agent-notify-only') {
+      // The child's terminal notification arrives without a report and no launching result follows:
+      // the flight stays pending until the parent turn settles.
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'notify-1', name: 'Agent', input: { name: 'notify-worker', subagent_type: 'worker', prompt: 'notify only prompt' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-notify', tool_use_id: 'notify-1', subagent_type: 'worker' })
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-notify', status: 'completed', usage: { total_tokens: 7 } })
+      finish('notify-done')
+      continue
+    }
+    if (text === 'agent-background-open') {
+      // A background child that stays in flight across parent turns: it has a prompt and has already
+      // produced sidechain text, so its child turn is open until the process is disposed.
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'bg-1', name: 'Agent', input: { name: 'bg-worker', subagent_type: 'worker', run_in_background: true, prompt: 'background prompt' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-bg', tool_use_id: 'bg-1',
+        subagent_type: 'worker', is_backgrounded: true })
+      send({ type: 'user', tool_use_result: { status: 'async_launched', agentId: 'task-bg' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'bg-1', content: 'started' }] } })
+      send({ type: 'assistant', parent_tool_use_id: 'bg-1', session_id: sessionId, message: { role: 'assistant', model: 'm1', content: [
+        { type: 'text', text: 'working on it' },
+      ] } })
+      finish('bg-open-done')
+      continue
+    }
+    if (text === 'agent-flight-first') {
+      // A foreground flight whose task_id is stable: notification arrives first without a report,
+      // then the launching tool_result carries the child's answer.
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'flight-1', name: 'Agent', input: { name: 'worker', subagent_type: 'worker', prompt: 'first prompt' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-flight', tool_use_id: 'flight-1', subagent_type: 'worker' })
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-flight', status: 'completed',
+        usage: { total_tokens: 11, duration_ms: 111 } })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'task-flight' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'flight-1', content: 'first answer' }] } })
+      finish('flight-first-done')
+      continue
+    }
+    if (text === 'agent-flight-again') {
+      // Resuming the same task_id starts a fresh flight with the new launch's prompt; the old flight
+      // already completed under this id and must not absorb or block the new run.
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'flight-2', name: 'Agent', input: { name: 'worker', subagent_type: 'worker', resume: 'task-flight', prompt: 'second prompt' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-flight', tool_use_id: 'flight-2', subagent_type: 'worker' })
+      // Late traffic of the first flight targets its old launching call; it must not touch flight two.
+      send({ type: 'assistant', parent_tool_use_id: 'flight-1', session_id: sessionId, message: { role: 'assistant', model: 'm1', content: [
+        { type: 'text', text: 'STALE first-flight sidechain' },
+      ] } })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'task-flight' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'flight-1', content: 'STALE first-flight result' }] } })
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-flight', status: 'completed',
+        usage: { total_tokens: 22, duration_ms: 222 } })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'task-flight' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'flight-2', content: 'second answer' }] } })
+      finish('flight-second-done')
+      continue
+    }
+    if (text === 'agent-forwarded-final') {
+      // The child's final words arrive over the sidechain and again in the notification and launch
+      // result; only the forwarded text belongs in its transcript.
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'ff-1', name: 'Agent', input: { name: 'worker', subagent_type: 'worker', prompt: 'forward prompt' } },
+      ] } })
+      send({ type: 'system', subtype: 'task_started', task_type: 'local_agent', task_id: 'task-ff', tool_use_id: 'ff-1', subagent_type: 'worker' })
+      send({ type: 'assistant', parent_tool_use_id: 'ff-1', session_id: sessionId, message: { role: 'assistant', model: 'm1', content: [
+        { type: 'text', text: 'FINAL' },
+      ] } })
+      send({ type: 'system', subtype: 'task_notification', task_id: 'task-ff', status: 'completed', result: 'FINAL' })
+      send({ type: 'user', tool_use_result: { status: 'completed', agentId: 'task-ff' },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'ff-1', content: 'FINAL' }] } })
+      finish('forwarded-done')
+      continue
+    }
+    if (text === 'two-tool-rounds') {
+      // Two complete tool-only model messages back to back, then a trailing answer message.
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'rt-1', name: 'Read', input: { file_path: 'src/a.ts' } },
+      ] } })
+      send({ type: 'user', tool_use_result: { type: 'text', file: { filePath: 'src/a.ts', content: 'A', numLines: 1, startLine: 1, totalLines: 1 } },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'rt-1', content: 'A' }] } })
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'rt-2', name: 'Read', input: { file_path: 'src/b.ts' } },
+      ] } })
+      send({ type: 'user', tool_use_result: { type: 'text', file: { filePath: 'src/b.ts', content: 'B', numLines: 1, startLine: 1, totalLines: 1 } },
+        message: { content: [{ type: 'tool_result', tool_use_id: 'rt-2', content: 'B' }] } })
+      send({ type: 'assistant', message: { model: 'm1', content: [{ type: 'text', text: 'final answer' }] } })
+      send({ type: 'result', subtype: 'success', session_id: sessionId, is_error: false, result: 'final answer',
+        usage: { input_tokens: 30, output_tokens: 8 } })
+      continue
+    }
     if (text === 'hang') {
       if (state !== undefined) appendFileSync(join(state, 'busy'), text)
       continue

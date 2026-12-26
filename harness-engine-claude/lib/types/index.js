@@ -18,6 +18,9 @@ const STREAM_ARGS = [
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
+    // Foreground subagent text and thinking arrive as parent_tool_use_id messages; claudeArgv keeps
+    // this flag once when a profile's args omit it and leaves a profile-supplied flag untouched.
+    '--forward-subagent-text',
     '--permission-prompts', 'host',
     '--permission-prompt-tool', 'stdio',
 ];

@@ -13,8 +13,9 @@ import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-test
 import AgentPresets from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import HarnessService from '../../harness/src/index.ts'
+import { subagentChildId } from '../../harness/src/subagent-sessions.ts'
 import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
-import type { HarnessEngineOpenRequest } from 'dsh-harness'
+import type { HarnessEngineEvent, HarnessEngineOpenRequest } from 'dsh-harness'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
@@ -67,12 +68,16 @@ function openRequest(options: Partial<HarnessEngineOpenRequest> & { capabilities
   } as HarnessEngineOpenRequest
 }
 
-function fakeSpawn(): { spawn: ClaudeConversationSpec['spawn']; invocations: SubprocessSpawnSpec[] } {
+function fakeSpawn(
+  onUser?: (message: Record<string, unknown>, send: (value: unknown) => void) => void,
+): { spawn: ClaudeConversationSpec['spawn']; invocations: SubprocessSpawnSpec[]; messages: Record<string, unknown>[] } {
   const invocations: SubprocessSpawnSpec[] = []
+  const messages: Record<string, unknown>[] = []
   const spawn: ClaudeConversationSpec['spawn'] = request => {
     invocations.push({ ...request, argv: [...request.argv] })
     const stdin = new PassThrough()
     const stdout = new PassThrough()
+    const send = (value: unknown): void => { stdout.write(`${JSON.stringify(value)}\n`) }
     const exit = Promise.withResolvers<SubprocessOutcome>()
     const finish = (): void => exit.resolve({ exitCode: 0, signal: null })
     stdin.on('finish', finish)
@@ -80,12 +85,15 @@ function fakeSpawn(): { spawn: ClaudeConversationSpec['spawn']; invocations: Sub
       for (const line of chunk.toString().split('\n')) {
         if (!line.trim()) continue
         const message = JSON.parse(line) as { type?: string; request_id?: string }
+        messages.push(message as Record<string, unknown>)
         if (message.type === 'control_request' && typeof message.request_id === 'string') {
-          stdout.write(`${JSON.stringify({
+          send({
             type: 'control_response',
             response: { subtype: 'success', request_id: message.request_id, response: {} },
-          })}\n`)
+          })
+          continue
         }
+        onUser?.(message as Record<string, unknown>, send)
       }
     })
     return {
@@ -93,7 +101,7 @@ function fakeSpawn(): { spawn: ClaudeConversationSpec['spawn']; invocations: Sub
       done: exit.promise, waitForExit: async () => { finish(); return true },
     } as unknown as SubprocessHandle
   }
-  return { spawn, invocations }
+  return { spawn, invocations, messages }
 }
 
 async function rig(options: { permission?: claude.PermissionConfig; exit?: boolean; settingsFile?: string; initAfterUser?: boolean; startTimeoutMs?: number; thinking?: boolean } = {}): Promise<Rig> {
@@ -320,10 +328,14 @@ describe('harness Claude Code engine', () => {
     }
     await send(agent, 'agents')
     expect(status()?.children).toBe(0)
+    // sessionId is the host's deterministic read-only child id for each engine subagent.
     expect(status()?.subagents).toEqual([
-      { id: 'bg-review', name: 'review', status: 'running', role: 'general-purpose', startedAt: expect.any(Number), background: true },
-      { id: 'call-2', name: 'Explore', status: 'completed', role: 'Explore', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number) },
-      { id: 'call-3', status: 'failed', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number) },
+      { id: 'bg-review', name: 'review', status: 'running', role: 'general-purpose', startedAt: expect.any(Number), background: true,
+        sessionId: subagentChildId(agent.id, 'claude-code', 'bg-review') },
+      { id: 'call-2', name: 'Explore', status: 'completed', role: 'Explore', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number),
+        sessionId: subagentChildId(agent.id, 'claude-code', 'call-2') },
+      { id: 'call-3', status: 'failed', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number),
+        sessionId: subagentChildId(agent.id, 'claude-code', 'call-3') },
     ])
     const { calls, results } = await externalTools(agent)
     // Subagent tool events keep routing metadata only; prompts, descriptions, summaries, and results never leave.
@@ -340,12 +352,14 @@ describe('harness Claude Code engine', () => {
     ])
     await assertNoPrivateText()
     await send(agent, 'pause')
-    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'waiting', role: 'general-purpose', startedAt: expect.any(Number), background: true })
+    expect(status()?.subagents).toContainEqual({ id: 'bg-review', name: 'review', status: 'waiting', role: 'general-purpose', startedAt: expect.any(Number), background: true,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'bg-review') })
     await send(agent, 'finish-agent')
     expect(status()?.subagents).toHaveLength(3)
     expect(status()?.subagents).toContainEqual({
       id: 'bg-review', name: 'review', status: 'completed', role: 'general-purpose',
       startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number), background: true,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'bg-review'),
     })
     expect(status()?.subagents?.find(entry => entry.id === 'bg-review')).not.toHaveProperty('lastActivity')
     await assertNoPrivateText()
@@ -364,6 +378,7 @@ describe('harness Claude Code engine', () => {
     expect(status()?.subagents).toEqual([{
       id: 'task-r', name: 'worker', status: 'running', role: 'researcher', model: 'claude-haiku-x',
       startedAt: expect.any(Number), tokens: 1234, parentId: 'parent-9', lastActivity: 'Grep', background: true,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'task-r'),
     }])
     const { calls, results } = await externalTools(agent)
     expect(calls[0]?.args).toMatchObject({
@@ -381,9 +396,406 @@ describe('harness Claude Code engine', () => {
       id: 'task-r', name: 'worker', status: 'completed', role: 'researcher', model: 'claude-haiku-x',
       startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: 3400,
       tokens: 2345, parentId: 'parent-9', background: true,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'task-r'),
     }])
     expect(status()?.subagents?.[0]).not.toHaveProperty('lastActivity')
     await assertNoPrivateText()
+  })
+
+  it('keeps concurrent subagent sidechain output out of the parent body and pairs metadata with the right child', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-sidechain')
+    const status = () => ctx.harness.processStatus(agent.id)
+    const secrets = [
+      'alpha-secret-prompt', 'beta-secret-desc', 'alpha-sidechain-thinking', 'alpha-sidechain-text',
+      'alpha-stream-leak', 'beta-sidechain-text', 'inner-secret-result', 'inner-stdout-secret', 'echo inner-secret',
+    ]
+    const assertNoPrivateText = async (): Promise<void> => {
+      const serialized = JSON.stringify({ subagents: status()?.subagents, events: await agent.session.readEvents() })
+      for (const secret of secrets) expect(serialized).not.toContain(secret)
+    }
+    await send(agent, 'subagent-stream')
+    // The parent body carries only the parent's own words, streamed around the interleaved sidechain.
+    expect(texts(agent).filter(text => text.length > 0)).toEqual(['计划', '完成'])
+    const blocks = agent.session.deriveMessages()
+      .filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
+      .flatMap(message => message.content.flatMap(block => block.type === 'text' || block.type === 'reasoning' ? [block.text] : []))
+    for (const secret of secrets) expect(blocks.join('\n')).not.toContain(secret)
+    expect(status()).toMatchObject({ children: 0, contextUsed: 10 })
+    expect(status()?.subagents).toHaveLength(2)
+    expect(status()?.subagents).toContainEqual({
+      id: 'task-alpha', name: 'alpha', role: 'researcher', model: 'claude-haiku-9',
+      status: 'completed', startedAt: expect.any(Number), finishedAt: expect.any(Number),
+      durationMs: 800, tokens: 321,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'task-alpha'),
+    })
+    expect(status()?.subagents).toContainEqual({
+      id: 'sb-2', name: 'explorer', role: 'explorer', model: 'claude-opus-4-9',
+      status: 'completed', startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number),
+      sessionId: subagentChildId(agent.id, 'claude-code', 'sb-2'),
+    })
+    const { calls, results } = await externalTools(agent)
+    expect(calls.map(call => call.args.input)).toEqual([
+      { name: 'alpha', subagent_type: 'researcher' },
+      { subagent_type: 'explorer' },
+    ])
+    expect(results.map(result => result.detail)).toMatchObject([
+      { name: 'Agent', input: { name: 'alpha', subagent_type: 'researcher' },
+        rawOutput: { status: 'completed', agentId: 'task-alpha', totalTokens: 321, totalDurationMs: 800, totalToolUseCount: 4 } },
+      { name: 'Agent', input: { subagent_type: 'explorer' } },
+    ])
+    await assertNoPrivateText()
+  })
+
+  it('writes each subagent transcript into its own read-only child session, isolated from the parent and each other', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-child-logs')
+    await send(agent, 'subagent-stream')
+    const childOf = (subagentId: string): string => subagentChildId(agent.id, 'claude-code', subagentId)
+    const alphaSession = () => ctx.sessions.get(brandString<SessionId>(childOf('task-alpha')))
+    const betaSession = () => ctx.sessions.get(brandString<SessionId>(childOf('sb-2')))
+    // The bridge creates the read-only children asynchronously from the transcript events.
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const alpha = await alphaSession()?.readEvents()
+      const beta = await betaSession()?.readEvents()
+      if (alpha?.some(event => event.type === 'turn/end') === true && beta?.some(event => event.type === 'turn/end') === true) break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(alphaSession()).toBeDefined()
+    expect(betaSession()).toBeDefined()
+    const alphaEvents = await alphaSession()!.readEvents()
+    const betaEvents = await betaSession()!.readEvents()
+    // Alpha: prompt, then its sidechain reasoning and words, its final report, and a completed turn.
+    expect(alphaEvents.map(event => event.type)).toEqual([
+      'subagent/descriptor', 'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+    ])
+    expect(alphaEvents[0]?.data).toMatchObject({ version: 3, mode: 'one-shot', provider: 'harness-engine:claude-code' })
+    const alphaUser = (alphaEvents.find(event => event.type === 'user/message')?.data as { content?: Array<{ text?: string }> })
+    expect(alphaUser?.content?.[0]?.text).toBe('alpha-secret-prompt')
+    const alphaAssistant = (alphaEvents.find(event => event.type === 'assistant/message')?.data as {
+      message?: { content?: Array<{ type?: string; text?: string }> }
+    })
+    // Alpha forwarded its own final text; the launching result's report is only a fallback and must
+    // not be appended beside it (that would read as "alpha-sidechain-textalpha done").
+    expect(alphaAssistant?.message?.content).toEqual([
+      { type: 'reasoning', text: 'alpha-sidechain-thinking' },
+      { type: 'text', text: 'alpha-sidechain-text' },
+    ])
+    expect(alphaEvents.at(-1)?.data).toMatchObject({ reason: { kind: 'completed' } })
+    // Beta: its own prompt, a real tool card with output, then its reply in the same native step.
+    expect(betaEvents.map(event => event.type)).toEqual([
+      'subagent/descriptor', 'turn/start', 'user/message', 'step/start', 'assistant/message', 'tool/call', 'tool/result',
+      'assistant/message', 'step/end', 'turn/end',
+    ])
+    const betaUser = (betaEvents.find(event => event.type === 'user/message')?.data as { content?: Array<{ text?: string }> })
+    expect(betaUser?.content?.[0]?.text).toBe('beta-secret-desc')
+    const betaCall = betaEvents.find(event => event.type === 'tool/call')?.data as { arguments?: string }
+    expect(betaCall?.arguments).toContain('echo inner-secret')
+    const betaResult = betaEvents.find(event => event.type === 'tool/result')?.data as {
+      message?: { isError?: boolean; content?: Array<{ text?: string }> }
+      meta?: { harnessExternal?: { detail?: { output?: string; rawOutput?: Record<string, unknown> } } }
+    }
+    expect(betaResult?.message).toMatchObject({ isError: false, content: [{ type: 'text', text: 'inner-secret-result' }] })
+    expect(betaResult?.meta?.harnessExternal?.detail).toMatchObject({ output: 'inner-secret-result', rawOutput: { stdout: 'inner-stdout-secret' } })
+    const betaReply = betaEvents.filter(event => event.type === 'assistant/message').map(event => event.data as { message?: { content?: Array<{ text?: string }> } })
+    expect(betaReply.at(-1)?.message?.content).toEqual([{ type: 'text', text: 'beta done' }])
+    // Neither child sees the other's transcript, and the parent log holds only the catalog row.
+    const alphaJson = JSON.stringify(alphaEvents.map(event => event.data))
+    const betaJson = JSON.stringify(betaEvents.map(event => event.data))
+    for (const secret of ['alpha-secret-prompt', 'alpha-sidechain-text', 'alpha done']) expect(betaJson).not.toContain(secret)
+    for (const secret of ['beta-secret-desc', 'echo inner-secret', 'inner-secret-result', 'beta done']) expect(alphaJson).not.toContain(secret)
+    const catalog = (await agent.session.readEvents()).filter(event => event.type === 'subagent/catalog')
+    expect(catalog.map(event => (event.data as Record<string, unknown>).childId)).toEqual([childOf('task-alpha'), childOf('sb-2')])
+    expect(JSON.stringify(catalog.map(event => event.data))).not.toContain('alpha-secret-prompt')
+  })
+
+  it('keeps a waiting subagent running until Claude reports its real end', async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-agent-waiting')
+    const status = () => ctx.harness.processStatus(agent.id)
+    await send(agent, 'agent-waiting')
+    // waiting_on_agents reports a finished turn, not a finished child: no finishedAt, no duration.
+    expect(status()?.subagents).toEqual([{
+      id: 'task-w', name: 'lead', role: 'lead', status: 'running',
+      startedAt: expect.any(Number), background: true,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'task-w'),
+    }])
+    const serialized = JSON.stringify({ subagents: status()?.subagents, events: await agent.session.readEvents() })
+    expect(serialized).not.toContain('waiting-secret-summary')
+    await send(agent, 'agent-waiting-end')
+    expect(status()?.subagents).toEqual([{
+      id: 'task-w', name: 'lead', role: 'lead', status: 'completed', startedAt: expect.any(Number),
+      finishedAt: expect.any(Number), durationMs: 900, tokens: 64, background: true,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'task-w'),
+    }])
+  })
+
+  it('re-keys a resumed subagent to its stable task id and settles it exactly once', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-agent-resume')
+    const status = () => ctx.harness.processStatus(agent.id)
+    await send(agent, 'agent-resume')
+    expect(status()?.subagents).toEqual([{
+      id: 'sr-1', name: 'worker', role: 'worker', status: 'completed',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number),
+      sessionId: subagentChildId(agent.id, 'claude-code', 'sr-1'),
+    }])
+    await send(agent, 'agent-resume-again')
+    const entries = status()?.subagents ?? []
+    // The launching call id is gone; the engine task id is the one stable identity.
+    expect(entries.filter(entry => entry.id === 'task-res')).toHaveLength(1)
+    expect(entries.find(entry => entry.id === 'sr-2')).toBeUndefined()
+    expect(entries).toContainEqual({
+      id: 'task-res', name: 'worker', role: 'worker', status: 'completed', startedAt: expect.any(Number),
+      finishedAt: expect.any(Number), durationMs: 1234, tokens: 99,
+      sessionId: subagentChildId(agent.id, 'claude-code', 'task-res'),
+    })
+    expect(entries).toContainEqual({
+      id: 'sr-1', name: 'worker', role: 'worker', status: 'completed',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number),
+      sessionId: subagentChildId(agent.id, 'claude-code', 'sr-1'),
+    })
+    // The launching result that follows the no-report notification still delivers its final answer.
+    const resumedChild = () => ctx.sessions.get(brandString<SessionId>(subagentChildId(agent.id, 'claude-code', 'task-res')))
+    await vi.waitFor(async () => {
+      const events = await resumedChild()?.readEvents().catch(() => [])
+      expect(events?.some(event => event.type === 'turn/end')).toBe(true)
+    }, { timeout: 10_000 })
+    const resumedEvents = await resumedChild()!.readEvents()
+    expect(resumedEvents.map(event => event.type)).toEqual([
+      'subagent/descriptor', 'turn/start', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+    ])
+    const resumedAssistant = resumedEvents.find(event => event.type === 'assistant/message')?.data as { message?: { content?: Array<{ type?: string; text?: string }> } }
+    expect(resumedAssistant.message?.content).toEqual([{ type: 'text', text: 'round two done' }])
+    expect((resumedEvents.at(-1)?.data as { reason?: { kind?: string } }).reason?.kind).toBe('completed')
+  })
+
+  it('runs a resumed task id as independent flights: fresh prompt, answer, and second child turn', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-agent-flights')
+    const status = () => ctx.harness.processStatus(agent.id)
+    const childOf = (subagentId: string): string => subagentChildId(agent.id, 'claude-code', subagentId)
+    const child = () => ctx.sessions.get(brandString<SessionId>(childOf('task-flight')))
+    const readChild = async () => await child()!.readEvents()
+    const textOfUser = (event: { data?: unknown }): string => {
+      const content = (event.data as { content?: Array<{ text?: string }> } | undefined)?.content ?? []
+      return content.map(block => block.text ?? '').join('')
+    }
+    await send(agent, 'agent-flight-first')
+    // A completed notification without a report must not finish the flight before the launching result arrives.
+    expect(status()?.subagents).toContainEqual({
+      id: 'task-flight', name: 'worker', role: 'worker', status: 'completed',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: 111, tokens: 11,
+      sessionId: childOf('task-flight'),
+    })
+    await vi.waitFor(async () => {
+      const events = await readChild().catch(() => [])
+      expect(events.some(event => event.type === 'turn/end')).toBe(true)
+    }, { timeout: 10_000 })
+    const first = await readChild()
+    expect(first.map(event => event.type)).toEqual([
+      'subagent/descriptor', 'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+    ])
+    expect(textOfUser(first.find(event => event.type === 'user/message')!)).toBe('first prompt')
+    const firstAssistant = first.find(event => event.type === 'assistant/message')?.data as { message?: { content?: Array<{ type?: string; text?: string }> } }
+    expect(firstAssistant.message?.content).toEqual([{ type: 'text', text: 'first answer' }])
+    expect((first.at(-1)?.data as { reason?: { kind?: string } }).reason?.kind).toBe('completed')
+
+    await send(agent, 'agent-flight-again')
+    // Same stable task id and child session; the second flight's state is its own.
+    expect(status()?.subagents?.filter(entry => entry.id === 'task-flight')).toHaveLength(1)
+    expect(status()?.subagents).toContainEqual({
+      id: 'task-flight', name: 'worker', role: 'worker', status: 'completed',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: 222, tokens: 22,
+      sessionId: childOf('task-flight'),
+    })
+    await vi.waitFor(async () => {
+      const events = await readChild().catch(() => [])
+      expect(events.filter(event => event.type === 'turn/end')).toHaveLength(2)
+    }, { timeout: 10_000 })
+    const both = await readChild()
+    // Late events of the first flight (old launch call id) never reach the second flight's transcript.
+    expect(JSON.stringify(both)).not.toContain('STALE')
+    expect(both.map(event => event.type)).toEqual([
+      'subagent/descriptor',
+      'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+      'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+    ])
+    expect(both.filter(event => event.type === 'user/message').map(textOfUser)).toEqual(['first prompt', 'second prompt'])
+    const assistantTexts = both.filter(event => event.type === 'assistant/message').map(event =>
+      ((event.data as { message?: { content?: Array<{ type?: string; text?: string }> } }).message?.content ?? [])
+        .filter(block => block.type === 'text').map(block => block.text).join(''))
+    expect(assistantTexts).toEqual(['first answer', 'second answer'])
+    expect(both.filter(event => event.type === 'turn/end').map(event => (event.data as { reason?: { kind?: string } }).reason?.kind))
+      .toEqual(['completed', 'completed'])
+    expect((both.find(event => event.type === 'turn/start')?.data as { turn?: number }).turn).toBe(1)
+    expect((both.filter(event => event.type === 'turn/start').at(-1)?.data as { turn?: number }).turn).toBe(2)
+  })
+
+  it('settles a no-report completed notification at parent turn end when no launching result follows', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-agent-notify-only')
+    const childId = subagentChildId(agent.id, 'claude-code', 'task-notify')
+    await send(agent, 'agent-notify-only')
+    expect(ctx.harness.processStatus(agent.id)?.subagents).toContainEqual({
+      id: 'task-notify', name: 'notify-worker', role: 'worker', status: 'completed',
+      startedAt: expect.any(Number), finishedAt: expect.any(Number), durationMs: expect.any(Number), tokens: 7, sessionId: childId,
+    })
+    const childSession = () => ctx.sessions.get(brandString<SessionId>(childId))
+    await vi.waitFor(async () => {
+      const events = await childSession()?.readEvents().catch(() => [])
+      expect(events?.some(event => event.type === 'turn/end')).toBe(true)
+    }, { timeout: 10_000 })
+    const events = await childSession()!.readEvents()
+    expect(events.map(event => event.type)).toEqual(['subagent/descriptor', 'turn/start', 'user/message', 'turn/end'])
+    expect((events.at(-1)?.data as { reason?: { kind?: string } }).reason?.kind).toBe('completed')
+  })
+
+  it('forwards a subagent final answer once when its sidechain text and launching report repeat it', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('claude-agent-forwarded-final')
+    const childId = subagentChildId(agent.id, 'claude-code', 'task-ff')
+    const child = () => ctx.sessions.get(brandString<SessionId>(childId))
+    await send(agent, 'agent-forwarded-final')
+    await vi.waitFor(async () => {
+      const events = await child()?.readEvents().catch(() => [])
+      expect(events?.some(event => event.type === 'turn/end')).toBe(true)
+    }, { timeout: 10_000 })
+    const events = await child()!.readEvents()
+    const content = events.filter(event => event.type === 'assistant/message').map(event =>
+      ((event.data as { message?: { content?: Array<{ type?: string; text?: string }> } }).message?.content ?? []))
+    expect(content).toEqual([[{ type: 'text', text: 'FINAL' }]])
+    expect(events.filter(event => event.type === 'user/message')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'turn/end')).toHaveLength(1)
+    expect((events.at(-1)?.data as { reason?: { kind?: string } }).reason?.kind).toBe('completed')
+  })
+
+  it('separates consecutive tool-only Claude requests into native steps and keeps the final answer in its own step', { timeout: TIMEOUT }, async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-two-tool-rounds')
+    await send(agent, 'two-tool-rounds')
+    // Tool-only steps settle with their tool cards and no prose; the answer lives in the third step.
+    expect(texts(agent).filter(text => text.length > 0)).toEqual(['final answer'])
+    const events = await agent.session.readEvents()
+    const steps = events.filter(event => event.type === 'step/start').map(event => (event.data as { step: number }).step)
+    expect(steps).toEqual([1, 2, 3])
+    const calls = events.filter(event => event.type === 'tool/call').map(event => event.data as { step?: number; callId?: string; arguments?: string })
+    const results = events.filter(event => event.type === 'tool/result').map((event) => {
+      const data = event.data as { step?: number; message?: { toolCallId?: string } }
+      return { step: data.step, toolCallId: data.message?.toolCallId }
+    })
+    expect(calls).toHaveLength(2)
+    expect(results).toHaveLength(2)
+    // Each tool-only request has its own native step, and the two cards keep request order.
+    expect(calls.map(call => call.step)).toEqual([1, 2])
+    expect(calls[0]?.arguments).toContain('src/a.ts')
+    expect(calls[1]?.arguments).toContain('src/b.ts')
+    expect(results.map(result => result.step)).toEqual([1, 2])
+    expect(results[0]?.toolCallId).toBe(calls[0]?.callId)
+    expect(results[1]?.toolCallId).toBe(calls[1]?.callId)
+    const answers = events.filter(event => event.type === 'assistant/message').map(event => ({
+      step: (event.data as { step?: number }).step,
+      text: ((event.data as { message?: { content?: Array<{ type?: string; text?: string }> } }).message?.content ?? [])
+        .filter(block => block.type === 'text').map(block => block.text).join(''),
+    })).filter(entry => entry.text.length > 0)
+    expect(answers).toEqual([{ step: 3, text: 'final answer' }])
+    expect(await lastTurnEnd(agent)).toMatchObject({ reason: { kind: 'completed' } })
+  })
+
+  it('keeps a background subagent across turns but ends its open child turn when the session is disposed', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const handle = await create('claude-agent-close')
+    const { agent } = handle
+    const status = () => ctx.harness.processStatus(agent.id)
+    const childId = subagentChildId(agent.id, 'claude-code', 'task-bg')
+    const child = () => ctx.sessions.get(brandString<SessionId>(childId))
+    await send(agent, 'agent-background-open')
+    expect(status()?.subagents).toContainEqual({
+      id: 'task-bg', name: 'bg-worker', role: 'worker', model: 'm1', status: 'running',
+      startedAt: expect.any(Number), background: true, sessionId: childId,
+    })
+    await vi.waitFor(async () => {
+      const events = await child()?.readEvents().catch(() => [])
+      expect(events?.some(event => event.type === 'step/start')).toBe(true)
+    }, { timeout: 10_000 })
+    // The child's forwarded text is buffered in its open step until the step closes.
+    const beforeClose = await child()!.readEvents()
+    expect(beforeClose.map(event => event.type)).toEqual([
+      'subagent/descriptor', 'turn/start', 'user/message', 'step/start',
+    ])
+    // The next parent turn neither stops nor re-ends the background child.
+    await send(agent, 'next')
+    expect(texts(agent).at(-1)).toBe('fresh:next')
+    expect(status()?.subagents?.[0]).toMatchObject({ id: 'task-bg', status: 'running' })
+    expect((await child()!.readEvents()).filter(event => event.type === 'turn/end')).toHaveLength(0)
+    await handle.dispose()
+    await vi.waitFor(async () => {
+      const events = await child()?.readEvents().catch(() => [])
+      expect(events?.filter(event => event.type === 'turn/end')).toHaveLength(1)
+    }, { timeout: 10_000 })
+    const events = await child()!.readEvents()
+    expect(events.map(event => event.type)).toEqual([
+      'subagent/descriptor', 'turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end',
+    ])
+    const flushed = events.find(event => event.type === 'assistant/message')?.data as { message?: { content?: Array<{ type?: string; text?: string }> } }
+    expect(flushed.message?.content).toEqual([{ type: 'text', text: 'working on it' }])
+    expect(events.filter(event => event.type === 'user/message')).toHaveLength(1)
+    expect((events.at(-1)?.data as { reason?: { kind?: string } }).reason?.kind).toBe('aborted')
+  })
+
+  it('emits a closed step for a streamed tool_use request and not for the final answer request', async () => {
+    const scripted = fakeSpawn((message, send) => {
+      const content = (message.message as { content?: Array<{ text?: string }> } | undefined)?.content ?? []
+      if (content.map(block => block.text ?? '').join(' ') !== 'closed-boundary') return
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-tool', model: 'm1', usage: { input_tokens: 10, output_tokens: 1 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'closed-1', name: 'Read', input: {} } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"file_path":"a.ts"}' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+      send({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 4 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'assistant', message: { id: 'm-tool', model: 'm1', content: [
+        { type: 'tool_use', id: 'closed-1', name: 'Read', input: { file_path: 'a.ts' } },
+      ], usage: { input_tokens: 10, output_tokens: 4 } } })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'closed-1', content: 'body' }] } })
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-answer', model: 'm1', usage: { input_tokens: 20, output_tokens: 1 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'final' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+      send({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'assistant', message: { id: 'm-answer', model: 'm1', content: [{ type: 'text', text: 'final' }], usage: { input_tokens: 20, output_tokens: 2 } } })
+      send({ type: 'result', subtype: 'success', session_id: 'session-closed', is_error: false, result: 'final', usage: { input_tokens: 30, output_tokens: 6 } })
+    })
+    const conversation = await openClaudeConversation(conversationSpec(scripted.spawn), openRequest())
+    const events: HarnessEngineEvent[] = []
+    const outcome = await conversation.turn({
+      content: ['closed-boundary'], text: ['closed-boundary'], images: [], signal: new AbortController().signal,
+      emit: event => { events.push(event) }, delivered: () => {}, decide: async () => 'allow',
+    })
+    expect(outcome).toEqual({ kind: 'completed' })
+    const steps = events.filter((event): event is Extract<HarnessEngineEvent, { kind: 'step' }> => event.kind === 'step')
+    expect(steps.filter(event => event.closed === true)).toHaveLength(1)
+    expect(steps.at(-1)?.closed).not.toBe(true)
+    const closedIndex = events.findIndex(event => event.kind === 'step' && event.closed === true)
+    const toolStart = events.findIndex(event => event.kind === 'tool' && event.status === 'in_progress')
+    const toolEnd = events.findIndex(event => event.kind === 'tool' && event.status === 'completed')
+    expect(toolStart).toBeGreaterThan(-1)
+    expect(toolStart).toBeLessThan(closedIndex)
+    expect(closedIndex).toBeLessThan(toolEnd)
+    expect(events.filter(event => event.kind === 'text').map(event => [event.text, event.phase])).toEqual([['final', 'answer']])
+    await conversation.close()
+  })
+
+  it('emits assistant text blocks that surround a tool_use in order', async () => {
+    const { create } = await rig()
+    const { agent } = await create('claude-text-around')
+    await send(agent, 'text-around-tool')
+    // Empty strings are the tool_use block's own message; the surrounding text keeps its order.
+    // The host merges consecutive text of one round into one message.
+    expect(texts(agent).filter(text => text.length > 0)).toEqual(['先看 ', ' 再看around-done'])
+    const { calls, results } = await externalTools(agent)
+    expect(calls[0]?.args).toMatchObject({ action: 'Read', kind: 'read', tool: 'Read', input: { file_path: 'src/a.ts' } })
+    expect(results[0]).toMatchObject({ isError: false, text: 'body' })
   })
 
   it('passes Edit tool_use input and structuredPatch diffs through the external tool card', async () => {
@@ -763,6 +1175,7 @@ describe('harness Claude Code engine', () => {
     const legacy = claudeArgv(spec, 'm1', 'high', 'session-1', 'brief.md', 'mcp.json')
     expect(legacy).toEqual([
       'claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+      '--forward-subagent-text',
       '--model', 'm1', '--effort', 'high', '--resume', 'session-1',
       '--append-system-prompt-file', 'brief.md', '--mcp-config', 'mcp.json',
     ])
@@ -892,6 +1305,173 @@ describe('harness Claude Code engine', () => {
     expect(argv).toContain('--disable-slash-commands')
     expect(argv).toContain('--strict-mcp-config')
     expect(argv).not.toContain('--mcp-config')
+    await conversation.close()
+  })
+
+  it('requests forwarded subagent text once in argv and declares it on initialize', async () => {
+    const spec = conversationSpec(fakeSpawn().spawn)
+    const generated = claudeArgv(spec, 'm1', undefined, undefined)
+    expect(generated.filter(arg => arg === '--forward-subagent-text')).toHaveLength(1)
+    expect(generated.indexOf('--forward-subagent-text')).toBeLessThan(generated.indexOf('--model'))
+    const custom = conversationSpec(fakeSpawn().spawn, {
+      args: ['-p', '--output-format', 'stream-json', '--forward-subagent-text', '--custom', 'kept'],
+    })
+    const argv = claudeArgv(custom, 'm1', undefined, undefined)
+    expect(argv.filter(arg => arg === '--forward-subagent-text')).toHaveLength(1)
+    expect(argv.slice(argv.indexOf('--forward-subagent-text') + 1)).toEqual(['--custom', 'kept', '--model', 'm1'])
+    const { spawn, invocations, messages } = fakeSpawn()
+    const conversation = await openClaudeConversation(conversationSpec(spawn), openRequest())
+    expect(invocations[0]!.argv.filter(arg => arg === '--forward-subagent-text')).toHaveLength(1)
+    expect(messages.find(message => message.type === 'control_request')).toMatchObject({
+      request: { subtype: 'initialize', protocolVersion: '1.0', forwardSubagentText: true },
+    })
+    await conversation.close()
+  })
+
+  it('classifies streamed Claude text by block order: commentary with tool_use, trailing answer without', async () => {
+    const scripted = fakeSpawn((message, send) => {
+      const content = (message.message as { content?: Array<{ text?: string }> } | undefined)?.content ?? []
+      if (content.map(block => block.text ?? '').join(' ') !== 'phase-stream') return
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-1', model: 'm1', usage: { input_tokens: 10, output_tokens: 0 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '先想' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'text' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '我先读' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '文件。' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'call-1', name: 'Read', input: { file_path: 'a.ts' } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"file_path":"a.ts"}' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 2 } })
+      send({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'assistant', message: { id: 'm-1', model: 'm1', content: [
+        { type: 'thinking', thinking: '先想' },
+        { type: 'text', text: '我先读文件。' },
+        { type: 'tool_use', id: 'call-1', name: 'Read', input: { file_path: 'a.ts' } },
+      ], usage: { input_tokens: 10, output_tokens: 5 } } })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'body' }] },
+        tool_use_result: { type: 'text', file: { filePath: 'a.ts', content: 'body', numLines: 1, startLine: 1, totalLines: 1 } } })
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm-2', model: 'm1', usage: { input_tokens: 20, output_tokens: 0 } } } })
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '最终' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '答案' } } })
+      send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+      send({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } } })
+      send({ type: 'stream_event', event: { type: 'message_stop' } })
+      send({ type: 'result', subtype: 'success', session_id: 'session-x', is_error: false, result: '最终答案', usage: { input_tokens: 20, output_tokens: 7 } })
+    })
+    const conversation = await openClaudeConversation(conversationSpec(scripted.spawn), openRequest())
+    const events: HarnessEngineEvent[] = []
+    const outcome = await conversation.turn({
+      content: ['phase-stream'], text: ['phase-stream'], images: [], signal: new AbortController().signal,
+      emit: event => { events.push(event) }, delivered: () => {}, decide: async () => 'allow',
+    })
+    expect(outcome).toEqual({ kind: 'completed' })
+    expect(events.filter(event => event.kind === 'text').map(event => [event.text, event.phase])).toEqual([
+      ['我先读', 'commentary'], ['文件。', 'commentary'], ['最终', 'answer'], ['答案', 'answer'],
+    ])
+    expect(events.filter(event => event.kind === 'reasoning').map(event => event.text)).toEqual(['先想'])
+    expect(events.filter(event => event.kind === 'tool').map(event => [event.callId, event.status])).toEqual([
+      ['call-1', 'in_progress'], ['call-1', 'completed'],
+    ])
+    expect(events.filter(event => event.kind !== 'usage' && event.kind !== 'step').map(event => event.kind))
+      .toEqual(['reasoning', 'text', 'text', 'tool', 'tool', 'text', 'text'])
+    await conversation.close()
+  })
+
+  it('keeps text around a tool_use in one message as commentary, in order, before the trailing answer', async () => {
+    const scripted = fakeSpawn((message, send) => {
+      const content = (message.message as { content?: Array<{ text?: string }> } | undefined)?.content ?? []
+      if (content.map(block => block.text ?? '').join(' ') !== 'phase-snapshot') return
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'text', text: '先看 ' },
+        { type: 'thinking', thinking: '真实思考' },
+        { type: 'tool_use', id: 'snap-tool', name: 'Read', input: { file_path: 'src/a.ts' } },
+        { type: 'text', text: ' 再看' },
+      ] } })
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'snap-tool', content: 'body' }] } })
+      send({ type: 'assistant', message: { model: 'm1', content: [{ type: 'text', text: '最终回答' }] } })
+      send({ type: 'result', subtype: 'success', session_id: 'session-y', is_error: false, result: '最终回答' })
+    })
+    const conversation = await openClaudeConversation(conversationSpec(scripted.spawn), openRequest())
+    const events: HarnessEngineEvent[] = []
+    const outcome = await conversation.turn({
+      content: ['phase-snapshot'], text: ['phase-snapshot'], images: [], signal: new AbortController().signal,
+      emit: event => { events.push(event) }, delivered: () => {}, decide: async () => 'allow',
+    })
+    expect(outcome).toEqual({ kind: 'completed' })
+    expect(events.filter(event => event.kind === 'text').map(event => [event.text, event.phase])).toEqual([
+      ['先看 ', 'commentary'], [' 再看', 'commentary'], ['最终回答', 'answer'],
+    ])
+    expect(events.filter(event => event.kind === 'reasoning').map(event => event.text)).toEqual(['真实思考'])
+    expect(events.filter(event => event.kind !== 'usage' && event.kind !== 'step').map(event => event.kind))
+      .toEqual(['text', 'reasoning', 'tool', 'tool', 'text', 'text'])
+    expect(events.filter(event => event.kind === 'tool').map(event => [event.callId, event.status])).toEqual([
+      ['snap-tool', 'in_progress'], ['snap-tool', 'completed'],
+    ])
+    await conversation.close()
+  })
+
+  it('releases held narration and thinking in order before the cancelled outcome when the grace timer expires', async () => {
+    let controller = new AbortController()
+    const scripted = fakeSpawn((message, send) => {
+      const content = (message.message as { content?: Array<{ text?: string }> } | undefined)?.content ?? []
+      if (content.map(block => block.text ?? '').join(' ') !== 'cancel-timeout') return
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'thinking', thinking: '先想' },
+        { type: 'text', text: '工具之前' },
+        { type: 'tool_use', id: 'timeout-tool', name: 'Read', input: { file_path: 'a.ts' } },
+        { type: 'text', text: '工具之后旁白' },
+        { type: 'thinking', thinking: '工具之后思考' },
+      ] } })
+      // No tool result and no result line arrive; the interrupt is left unanswered on purpose.
+      setTimeout(() => controller.abort(), 20)
+    })
+    const conversation = await openClaudeConversation(conversationSpec(scripted.spawn, { cancelGraceMs: 60 }), openRequest())
+    const events: HarnessEngineEvent[] = []
+    const outcome = await conversation.turn({
+      content: ['cancel-timeout'], text: ['cancel-timeout'], images: [], signal: controller.signal,
+      emit: event => { events.push(event) }, delivered: () => {}, decide: async () => 'allow',
+    })
+    expect(outcome).toEqual({ kind: 'cancelled' })
+    expect(events.filter(event => event.kind === 'text').map(event => [event.text, event.phase])).toEqual([
+      ['工具之前', 'commentary'], ['工具之后旁白', 'commentary'],
+    ])
+    expect(events.filter(event => event.kind === 'reasoning').map(event => event.text)).toEqual(['先想', '工具之后思考'])
+    expect(events.filter(event => event.kind !== 'usage' && event.kind !== 'step').map(event => event.kind))
+      .toEqual(['reasoning', 'text', 'tool', 'text', 'reasoning'])
+    expect(events.filter(event => event.kind === 'tool').map(event => [event.callId, event.status])).toEqual([
+      ['timeout-tool', 'in_progress'],
+    ])
+    await conversation.close()
+  })
+
+  it('keeps held narration when a cancelled turn receives an error result before the grace timer', async () => {
+    const scripted = fakeSpawn((message, send) => {
+      const content = (message.message as { content?: Array<{ text?: string }> } | undefined)?.content ?? []
+      if (content.map(block => block.text ?? '').join(' ') !== 'cancel-result') return
+      send({ type: 'assistant', message: { model: 'm1', content: [
+        { type: 'tool_use', id: 'cancel-tool', name: 'Read', input: { file_path: 'a.ts' } },
+        { type: 'text', text: '取消前已生成的旁白' },
+      ] } })
+      controller.abort()
+      send({ type: 'result', subtype: 'error_during_execution', session_id: 'session-z', is_error: true, result: 'interrupted' })
+    })
+    const controller = new AbortController()
+    const conversation = await openClaudeConversation(conversationSpec(scripted.spawn), openRequest())
+    const events: HarnessEngineEvent[] = []
+    const outcome = await conversation.turn({
+      content: ['cancel-result'], text: ['cancel-result'], images: [], signal: controller.signal,
+      emit: event => { events.push(event) }, delivered: () => {}, decide: async () => 'allow',
+    })
+    expect(outcome).toEqual({ kind: 'cancelled' })
+    expect(events.filter(event => event.kind === 'text').map(event => [event.text, event.phase])).toEqual([
+      ['取消前已生成的旁白', 'commentary'],
+    ])
+    expect(events.filter(event => event.kind === 'tool').map(event => [event.callId, event.status])).toEqual([
+      ['cancel-tool', 'in_progress'],
+    ])
     await conversation.close()
   })
 })
