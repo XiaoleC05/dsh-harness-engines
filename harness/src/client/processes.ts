@@ -3,12 +3,19 @@ import { createElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import { IconAgentsOutlineRegular, IconTerminalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { SessionPanelActivity, SessionPanelActivityItem } from '@deepseek-ai/dsh-client-ui-session-panel/client'
+import type { SessionPanelActivity, SessionPanelActivityItem, SessionPanelActivityItemDetails, SessionPanelActivityItemUsage } from '@deepseek-ai/dsh-client-ui-session-panel/client'
 import { SETTINGS_CHANNEL, type EngineProcessStatus, type HarnessSubagent } from '../preferences.ts'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from './route.ts'
 import type {} from './projections.ts'
+import { NS } from './locales.ts'
+import { ProcessDetailsPanel, ProcessHoverDetails, SubagentDetailsPanel, SubagentHoverDetails, type ProcessDetailsInjected } from './process-details.tsx'
+import {
+  agentDescription, agentStatusText, agentTitle, agentUsage, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel,
+  processStatusText, realNumber, toolTitle, validTime,
+} from './process-details-model.ts'
+import { translateProcessZh, type ProcessTranslate } from './process-locales.ts'
 
 /** Lifecycle of the external process reading. */
 export type ProcessStatus = 'idle' | 'loading' | 'ready' | 'error'
@@ -252,7 +259,96 @@ const agentStatus = {
   starting: 'running', running: 'running', waiting: 'waiting', completed: 'done', failed: 'failed', stopped: 'canceled',
 } as const
 
-type ActivityRows = (engine: EngineProcessStatus, stop: () => Promise<boolean>) => readonly SessionPanelActivityItem[]
+/** Inputs shared by the pure activity builders; tests and the observer supply their own clock/translator. */
+export interface ActivityProjectionOptions {
+  /** Localized copy; defaults to the Chinese process dictionary. */
+  readonly t?: ProcessTranslate
+  /** Clock fallback when neither the engine nor the observation supplied a timestamp. */
+  readonly now?: number
+  /** First-observation timestamp for an item, kept stable across snapshots by the observer. */
+  readonly observedAt?: (id: string) => number | undefined
+  /** Stop callback attached only while the process is active. */
+  readonly stop?: () => Promise<boolean>
+}
+
+/** Project the engine's subagents into native session-panel activity items. */
+export function subagentActivities(engine: EngineProcessStatus, options: ActivityProjectionOptions = {}): SessionPanelActivityItem[] {
+  const t = options.t ?? translateProcessZh
+  const now = options.now ?? Date.now()
+  return (engine.subagents ?? []).map((agent): SessionPanelActivityItem => {
+    const text = agentTitle(agent)
+    const time = validTime(agent.startedAt) ?? validTime(agent.finishedAt) ?? options.observedAt?.(agent.id) ?? now
+    const usage = agentUsage(agent)
+    const details: SessionPanelActivityItemDetails = {
+      title: text,
+      statusText: agentStatusText(agent, t),
+      description: agentDescription(engine, agent, t),
+      ...(usage === undefined ? {} : { usage }),
+    }
+    return {
+      id: agent.id,
+      text,
+      status: agentStatus[agent.status],
+      time,
+      action: { kind: 'expand' },
+      details,
+    }
+  })
+}
+
+/** Project the engine process into its single native session-panel activity item. */
+export function processActivity(engine: EngineProcessStatus, options: ActivityProjectionOptions = {}): SessionPanelActivityItem {
+  const t = options.t ?? translateProcessZh
+  const now = options.now ?? Date.now()
+  const name = processEngineLabel(engine)
+  const current = currentProcessTool(engine)
+  const active = engine.busy || engine.children > 0
+  const suffix = engine.busy && current !== undefined
+    ? ` · ${clean(current.summary) ?? toolTitle(current)}`
+    : engine.children > 0 ? ` · ${t('process.text.children', { n: engine.children })}` : ''
+  const time = validTime(engine.startedAt) ?? validTime(engine.lastActiveAt) ?? options.observedAt?.(PROCESS_ITEM_ID) ?? now
+  const tokens = realNumber(engine.turnTokens)
+  const durationMs = engine.busy ? undefined : realNumber(engine.turnDurationMs)
+  const usage: SessionPanelActivityItemUsage = {
+    ...(tokens === undefined ? {} : { tokens }),
+    ...(durationMs === undefined ? {} : { durationMs }),
+  }
+  const details: SessionPanelActivityItemDetails = {
+    title: name,
+    statusText: processStatusText(engine, t),
+    description: processDescription(engine, t),
+    ...(tokens === undefined && durationMs === undefined ? {} : { usage }),
+  }
+  return {
+    id: PROCESS_ITEM_ID,
+    text: name + suffix,
+    status: active ? 'running' : 'inactive',
+    time,
+    action: { kind: 'expand' },
+    details,
+    ...(active && options.stop !== undefined ? { onStop: options.stop } : {}),
+  }
+}
+
+type ActivityRows = (
+  engine: EngineProcessStatus,
+  stop: () => Promise<boolean>,
+  t: ProcessTranslate,
+  observedAt: (id: string) => number,
+) => readonly SessionPanelActivityItem[]
+
+interface ActivityLocale {
+  bind?(namespace: string): (key: string, params?: Record<string, unknown>) => string
+  getSnapshot?(): { readonly revision?: number } | undefined
+}
+
+function readLocale(ctx: Context): ActivityLocale | undefined {
+  try {
+    return ctx.get('locale') as ActivityLocale | undefined
+  } catch {
+    return undefined
+  }
+}
 
 function observeActivity(ctx: Context, rows: ActivityRows): SessionPanelActivity['observe'] {
   return sessionId => {
@@ -262,14 +358,40 @@ function observeActivity(ctx: Context, rows: ActivityRows): SessionPanelActivity
       return (await connection.rpc.call(SETTINGS_CHANNEL, 'stop', sessionId)).ok
     }
     let previous: EngineProcessStatus | null = null
+    let previousRevision: number | undefined
+    let revisionInitialized = false
     let items: readonly SessionPanelActivityItem[] = []
+    const firstSeen = new Map<string, number>()
+    const observedAt = (id: string): number => {
+      let at = firstSeen.get(id)
+      if (at === undefined) {
+        at = Date.now()
+        firstSeen.set(id, at)
+      }
+      return at
+    }
+    const translator = (): ProcessTranslate => {
+      const locale = readLocale(ctx)
+      const bound = locale?.bind?.(NS)
+      return typeof bound === 'function' ? (key, params) => bound(key, params) : translateProcessZh
+    }
+    const revision = (): number | undefined => {
+      try {
+        return readLocale(ctx)?.getSnapshot?.()?.revision
+      } catch {
+        return undefined
+      }
+    }
     return {
       subscribe: source.subscribe,
       getSnapshot() {
         const { engine } = source.getSnapshot()
-        if (engine !== previous) {
+        const nextRevision = revision()
+        if (engine !== previous || !revisionInitialized || nextRevision !== previousRevision) {
           previous = engine
-          items = engine ? rows(engine, stop) : []
+          previousRevision = nextRevision
+          revisionInitialized = true
+          items = engine ? rows(engine, stop, translator(), observedAt) : []
         }
         return items
       },
@@ -282,24 +404,11 @@ export function registerActivities(ctx: Context): void {
     {
       // Mirror the native 子智能体 and 后台任务 sections; raw tool calls stay in the transcript.
       id: 'harness-agents', title: () => '子智能体', order: 205,
-      observe: observeActivity(ctx, engine => (engine.subagents ?? []).map(agent => ({
-        id: agent.id, text: agent.name || agent.id, status: agentStatus[agent.status],
-        details: { description: [engine.engine] },
-      }))),
+      observe: observeActivity(ctx, (engine, _stop, t, observedAt) => subagentActivities(engine, { t, observedAt })),
     },
     {
       id: 'harness-process', title: () => '后台任务', order: 305, uncounted: true,
-      observe: observeActivity(ctx, (engine, stop) => [{
-        id: 'process', text: engine.engine + (engine.children ? ' · 子进程 ' + engine.children : ''),
-        status: engine.busy || engine.children ? 'running' : 'inactive',
-        details: {
-          description: [
-            ...(engine.mode ? ['模式 · ' + engine.mode] : []),
-            ...(engine.plan ?? []),
-          ],
-        },
-        onStop: stop,
-      }]),
+      observe: observeActivity(ctx, (engine, stop, t, observedAt) => [processActivity(engine, { t, observedAt, stop })]),
     },
   ]
   ctx.inject(['sessionPanelActivities'], child => {
@@ -314,4 +423,17 @@ export function registerActivities(ctx: Context): void {
       key: activity.id,
     }, () => createElement(icon, { size: 16 })))
   }
+  const injectDetails = (): ProcessDetailsInjected => ({ observe: sessionId => observeProcesses(ctx, sessionId) })
+  ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
+    name: 'conversation.session.panel.activity.item.details', key: 'harness-agents', locale: NS, inject: injectDetails,
+  }, SubagentHoverDetails))
+  ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
+    name: 'conversation.session.panel.activity.item.details', key: 'harness-process', locale: NS, inject: injectDetails,
+  }, ProcessHoverDetails))
+  ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
+    name: 'conversation.session.panel.activity.item.content', key: 'harness-agents', locale: NS, inject: injectDetails,
+  }, SubagentDetailsPanel))
+  ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
+    name: 'conversation.session.panel.activity.item.content', key: 'harness-process', locale: NS, inject: injectDetails,
+  }, ProcessDetailsPanel))
 }

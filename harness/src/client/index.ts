@@ -25,6 +25,7 @@ import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID, type Engi
 import { CollaborationToggle, type CollaborationToggleInjected } from './CollaborationToggle.tsx'
 import { SessionRouteLabel, type SessionStatusInjected } from './SessionRouteLabel.tsx'
 import { registerActivities } from './processes.ts'
+import { registerExternalToolView } from './register-tool-view.ts'
 import { registerContextReadings } from './context.ts'
 import { makeOperationsRequest } from './operation-request.ts'
 import { registerCatalogScope } from './catalog-scope.ts'
@@ -171,6 +172,7 @@ export function apply(ctx: Context): void {
     inject: sessionStatus,
   }, SessionRouteLabel))
   registerContextReadings(ctx)
+  registerExternalToolView(ctx)
   registerActivities(ctx)
 
   // Sidebar entry opens a root-scoped global console; it never injects a session.

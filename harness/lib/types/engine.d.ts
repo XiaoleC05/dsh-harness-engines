@@ -34,6 +34,7 @@ export declare class EngineRoute {
     private readonly entries;
     private readonly pending;
     private readonly active;
+    private readonly turnInfo;
     private closing;
     private untrackedCalls;
     /**

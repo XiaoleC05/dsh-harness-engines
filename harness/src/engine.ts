@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { appendHostRecord, resolveCredentialValue } from './host.ts'
-import { beginExternalTool, currentStep, waitForSnapshot, type ExternalToolRecord } from './native-tools.ts'
+import { beginExternalTool, currentStep, summarizeToolDetail, waitForSnapshot, type ExternalToolRecord } from './native-tools.ts'
 import {
   applyStepRecord, applyTurnUsage, emptyTurnStats, harnessStepRecord,
   HARNESS_STEP_RECORD, HARNESS_TURN_RECORD, type HarnessTurnStats,
@@ -35,7 +35,7 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { HarnessEngineError, stepFailure } from './error.ts'
 import { renderCapabilitySkills, type HarnessCapabilityPolicy } from './capability-policy.ts'
 import type { HarnessMcpBridge } from './mcp.ts'
-import type { EngineProcessStatus, EngineTool, TurnMetrics } from './preferences.ts'
+import type { EngineProcessStatus, EngineTool, HarnessSubagent, TurnMetrics } from './preferences.ts'
 import { formatContextWindow } from './context-window.ts'
 import type {
   HarnessBinding,
@@ -52,8 +52,55 @@ import type {
   HarnessEngineRoute,
   HarnessEngineSessionRecord,
   HarnessEngineSessionState,
+  HarnessEngineToolDetail,
   HarnessEngineTurnOutcome,
 } from './types.ts'
+
+/** Live timing and token facts of one Session's latest engine turn. */
+interface TurnInfo {
+  startedAt: number
+  lastActiveAt: number
+  tokens?: number
+  durationMs?: number
+}
+
+function pickSubagent(agent: HarnessSubagent): HarnessSubagent {
+  const { id, status, name, role, model, startedAt, finishedAt, durationMs, tokens, parentId, lastActivity, background } = agent
+  return {
+    id, status,
+    ...name === undefined ? {} : { name },
+    ...role === undefined ? {} : { role },
+    ...model === undefined ? {} : { model },
+    ...startedAt === undefined ? {} : { startedAt },
+    ...finishedAt === undefined ? {} : { finishedAt },
+    ...durationMs === undefined ? {} : { durationMs },
+    ...tokens === undefined ? {} : { tokens },
+    ...parentId === undefined ? {} : { parentId },
+    ...lastActivity === undefined ? {} : { lastActivity },
+    ...background === undefined ? {} : { background },
+  }
+}
+
+function outputPreview(detail: HarnessEngineToolDetail | undefined): string | undefined {
+  if (!detail) return undefined
+  let text = detail.output
+  if (text === undefined && detail.rawOutput !== undefined) {
+    try { text = JSON.stringify(detail.rawOutput) } catch { text = undefined }
+  }
+  if (text === undefined || text === '') return detail.error
+  if (text.length <= 4000) return text
+  return text.slice(0, 2000) + '\n…[中间已省略 ' + (text.length - 4000) + ' 字符]…\n' + text.slice(-2000)
+}
+
+function liveDiffs(detail: HarnessEngineToolDetail | undefined): EngineTool['diffs'] {
+  if (!detail?.diffs?.length) return undefined
+  const clip = (text: string): string => text.length > 3000 ? text.slice(0, 3000) + '\n…[已截断 ' + (text.length - 3000) + ' 字符]' : text
+  return detail.diffs.slice(0, 8).map(diff => ({
+    path: String(diff.path ?? '').slice(0, 500),
+    oldText: typeof diff.oldText === 'string' ? clip(diff.oldText) : null,
+    newText: clip(String(diff.newText ?? '')),
+  }))
+}
 
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY: ResolvedRetryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'harness engine route retryPolicy')
@@ -309,6 +356,7 @@ export class EngineRoute {
   private readonly entries = new Map<SessionId, PoolEntry>()
   private readonly pending = new Map<SessionId, Promise<void>>()
   private readonly active = new Map<Agent, AbortController>()
+  private readonly turnInfo = new Map<SessionId, TurnInfo>()
   private closing = false
   private untrackedCalls = 0
 
@@ -343,18 +391,28 @@ export class EngineRoute {
     const binding = this.records.bindingOf(entry.agent.session)
     const contextWindow = reportedWindow ?? this.engine.routes[binding?.provider ?? '']?.models.find(model => model.id === binding?.model)?.contextWindow
     const capabilities = (['steer', 'compact', 'setMode'] as const).filter(key => typeof entry.conversation[key] === 'function')
+    const busy = this.active.has(entry.agent)
+    const info = this.turnInfo.get(entry.agent.id)
     return {
       engine: this.engine.displayName,
-      busy: this.active.has(entry.agent),
+      engineName: this.engine.displayName,
+      ...binding?.provider === undefined ? {} : { provider: binding.provider },
+      ...binding?.model === undefined ? {} : { model: binding.model },
+      ...binding?.reasoningEffort === undefined ? {} : { reasoningEffort: binding.reasoningEffort },
+      busy,
       children: childCount ?? 0,
+      ...info === undefined ? {} : {
+        startedAt: info.startedAt,
+        lastActiveAt: info.lastActiveAt,
+        ...info.tokens === undefined ? {} : { turnTokens: info.tokens },
+        ...!busy && info.durationMs !== undefined ? { turnDurationMs: info.durationMs } : {},
+      },
       ...capabilities.length ? { capabilities } : {},
       ...entry.tools.size ? { tools: [...entry.tools.values()] } : {},
       ...plan?.length ? { plan } : {},
       ...mode ? { mode } : {},
       ...modes?.length ? { modes } : {},
-      ...subagents === undefined ? {} : {
-        subagents: subagents.map(({ id, name, status }) => ({ id, status, ...name ? { name } : {} })),
-      },
+      ...subagents === undefined ? {} : { subagents: subagents.map(pickSubagent) },
       ...contextUsed === undefined ? {} : { contextUsed },
       ...contextWindow === undefined ? {} : { contextWindow },
     }
@@ -479,6 +537,7 @@ export class EngineRoute {
     }
     signal.throwIfAborted()
     const started = Date.now()
+    this.turnInfo.set(agent.id, { startedAt: started, lastActiveAt: started, tokens: 0 })
     let firstMs: number | undefined
     let totals: { input: number; output: number } | undefined
     let costUsd: number | undefined
@@ -530,6 +589,8 @@ export class EngineRoute {
           })
         },
         emit: (event) => {
+          const info = this.turnInfo.get(agent.id)
+          if (info) info.lastActiveAt = Date.now()
           if (event.kind === 'step') {
             const record = harnessStepRecord(turnNumber, host.step, stepNumber + 1, event)
             if (record !== undefined) {
@@ -550,26 +611,57 @@ export class EngineRoute {
               input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
               output: usage.outputTokens,
             })
-            if (turnTotals !== undefined) totals = turnTotals
+            if (turnTotals !== undefined) {
+              totals = turnTotals
+              if (info) info.tokens = turnTotals.input + turnTotals.output
+            }
             costUsd = event.costUsd
             if (event.turnUsage !== undefined) finalTurnUsage = event.turnUsage
           }
           if (event.kind === 'tool') {
             const id = event.callId
-            const title = safeTitle(event.title || entry.tools.get(id)?.title || event.toolKind || '工具')
+            const previous = entry.tools.get(id)
+            const terminal = event.status === 'completed' || event.status === 'failed'
+            // A settled call never reopens: late non-terminal updates must not downgrade status or resume its timer.
+            if ((previous?.status === 'completed' || previous?.status === 'failed') && !terminal) return
+            const title = safeTitle(event.title || previous?.title || event.toolKind || '工具')
             if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title)) native.add(id)
-            entry.tools.set(id, { id, title, status: event.status })
+            const detail = event.detail
+            const now = Date.now()
+            const hasSummaryBasis = detail !== undefined && (detail.description !== undefined || detail.input !== undefined
+              || (detail.diffs?.length ?? 0) > 0 || (detail.locations?.length ?? 0) > 0 || detail.name !== undefined)
+            const summary = hasSummaryBasis ? summarizeToolDetail(detail, title) : previous?.summary ?? title
+            const kind = event.toolKind ?? previous?.kind
+            const name = detail?.name ?? previous?.name
+            const error = detail?.error === undefined ? previous?.error
+              : detail.error.length > 300 ? detail.error.slice(0, 300) + '…' : detail.error
+            const preview = outputPreview(detail) ?? previous?.outputPreview
+            const diffs = liveDiffs(detail) ?? previous?.diffs
+            entry.tools.set(id, {
+              id, title, status: event.status, summary,
+              startedAt: previous?.startedAt ?? now,
+              ...kind === undefined ? {} : { kind },
+              ...name === undefined ? {} : { name },
+              ...terminal ? { finishedAt: previous?.finishedAt ?? now } : previous?.finishedAt === undefined ? {} : { finishedAt: previous.finishedAt },
+              ...detail?.exitCode === undefined ? previous?.exitCode === undefined ? {} : { exitCode: previous.exitCode } : { exitCode: detail.exitCode },
+              ...error === undefined ? {} : { error },
+              ...preview === undefined ? {} : { outputPreview: preview },
+              ...diffs === undefined ? {} : { diffs },
+            })
             if (entry.tools.size > 64) entry.tools.delete(entry.tools.keys().next().value!)
             if (!native.has(id)) {
               let record = toolRecords.get(id)
               if (record === undefined) {
                 record = beginExternalTool(agent.session, this.engine.id, {
                   callId: id, title, status: event.status,
+                  engineName: this.engine.displayName,
                   ...event.toolKind === undefined ? {} : { toolKind: event.toolKind },
+                  ...detail === undefined ? {} : { detail },
                 })
                 if (record !== undefined) toolRecords.set(id, record)
               }
-              if (event.status === 'completed' || event.status === 'failed') record?.finish(event.status)
+              if (terminal) record?.finish(event.status, detail)
+              else if (detail !== undefined) record?.update(detail)
             }
           }
           writer.write(event)
@@ -597,11 +689,17 @@ export class EngineRoute {
         for (const record of toolRecords.values()) record.finish(status === 'completed' ? 'completed' : 'failed')
         for (const [id, tool] of opened.tools) {
           if (tool.status === 'pending' || tool.status === 'in_progress') {
-            opened.tools.set(id, { ...tool, status: status === 'completed' ? 'completed' : 'failed' })
+            opened.tools.set(id, { ...tool, status: status === 'completed' ? 'completed' : 'failed', finishedAt: Date.now() })
           }
         }
+        const info = this.turnInfo.get(agent.id)
+        if (info) {
+          info.lastActiveAt = Date.now()
+          info.durationMs = row.durationMs
+        }
         try {
-          const tools = [...opened.tools.values()].filter(tool => !native.has(tool.id))
+          // Persisted turn records keep the compact historical shape; rich previews stay live-only.
+          const tools = [...opened.tools.values()].filter(tool => !native.has(tool.id)).map(({ id, title, status }) => ({ id, title, status }))
           appendHostRecord(agent.session, HARNESS_TURN_RECORD, { ...row, turn: turnNumber, hostStep: host.step, stats: finalStats, tools })
         } catch (error) { this.ctx.logger.warn('harness: 记录统计失败 %o', error) }
       }

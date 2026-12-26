@@ -1,9 +1,13 @@
 import { settingsLocales } from "./settings-locales.js";
 import { engineCenterLocales } from "./engine-center-locales.js";
+import { externalToolLocales } from "./tool-locales.js";
+import { processLocales } from "./process-locales.js";
 /** Simplified Chinese dictionary, the key-set source of truth. */
 export const zh = {
     ...settingsLocales.zh,
     ...engineCenterLocales.zh,
+    ...externalToolLocales.zh,
+    ...processLocales.zh,
     'context.limit': '上下文上限 {limit} tokens',
     'engine.menu': '引擎',
     'engine.locked': '已锁定',
@@ -196,6 +200,8 @@ export const NS = 'harness';
 export const en = {
     ...settingsLocales.en,
     ...engineCenterLocales.en,
+    ...externalToolLocales.en,
+    ...processLocales.en,
     'context.limit': 'Context limit: {limit} tokens',
     'engine.menu': 'Engine',
     'engine.locked': 'Locked',

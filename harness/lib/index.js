@@ -662,6 +662,135 @@ function beginTool(session, call) {
 		});
 	};
 }
+const INPUT_CLIP = 24e3;
+const OUTPUT_CLIP = 32e3;
+const STRING_CLIP = 8e3;
+const DEPTH_CLIP = 8;
+const ITEMS_CLIP = 100;
+function clipText(text, max) {
+	if (text.length <= max) return text;
+	return text.slice(0, max) + `\n…[已截断 ${text.length - max} 字符]`;
+}
+/** Copy an engine payload into JSON-safe, bounded data so a synthetic card never carries cycles or megabytes. */
+function jsonSafe(value, depth, budget, ancestors = /* @__PURE__ */ new WeakSet()) {
+	if (value === null || typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+	if (typeof value === "bigint") return value.toString();
+	if (typeof value === "string") {
+		const remaining = Math.max(0, INPUT_CLIP - budget.chars);
+		const text = clipText(value, Math.min(STRING_CLIP, remaining));
+		budget.chars += text.length;
+		return text;
+	}
+	if (typeof value !== "object" || value === void 0) return void 0;
+	if (depth >= DEPTH_CLIP) return "[嵌套过深]";
+	if (ancestors.has(value)) return "[循环引用]";
+	ancestors.add(value);
+	try {
+		if (Array.isArray(value)) {
+			const out = [];
+			for (const item of value.slice(0, ITEMS_CLIP)) {
+				if (budget.chars >= INPUT_CLIP) {
+					out.push("[内容已截断]");
+					break;
+				}
+				const clean = jsonSafe(item, depth + 1, budget, ancestors);
+				if (clean !== void 0) out.push(clean);
+			}
+			if (value.length > ITEMS_CLIP) out.push(`…[其余 ${value.length - ITEMS_CLIP} 项已省略]`);
+			return out;
+		}
+		const source = value;
+		const out = {};
+		const keys = Object.keys(source);
+		for (const key of keys.slice(0, ITEMS_CLIP)) {
+			if (budget.chars >= INPUT_CLIP) {
+				out["…"] = "[内容已截断]";
+				break;
+			}
+			let item;
+			try {
+				item = source[key];
+			} catch {
+				continue;
+			}
+			if (item === void 0 || typeof item === "function" || typeof item === "symbol") continue;
+			const clean = jsonSafe(item, depth + 1, budget, ancestors);
+			if (clean !== void 0) out[clipText(key, 200)] = clean;
+		}
+		if (keys.length > ITEMS_CLIP) out["…"] = `[其余 ${keys.length - ITEMS_CLIP} 项已省略]`;
+		return out;
+	} catch {
+		return "[无法序列化]";
+	} finally {
+		ancestors.delete(value);
+	}
+}
+function mergeDetail(previous, next) {
+	const defined = Object.fromEntries(Object.entries(next).filter(([, value]) => value !== void 0));
+	return {
+		...previous,
+		...defined
+	};
+}
+/** Bound and copy the latest engine tool snapshot; undefined when the engine supplied nothing structured. */
+function sanitizeToolDetail(detail) {
+	if (!detail) return void 0;
+	const out = {};
+	if (typeof detail.name === "string" && detail.name) out.name = clipText(detail.name, 200);
+	if (detail.input !== void 0) out.input = jsonSafe(detail.input, 0, { chars: 0 });
+	if (typeof detail.output === "string") out.output = clipText(detail.output, OUTPUT_CLIP);
+	if (detail.rawOutput !== void 0) out.rawOutput = jsonSafe(detail.rawOutput, 0, { chars: 0 });
+	if (typeof detail.exitCode === "number" && Number.isFinite(detail.exitCode)) out.exitCode = detail.exitCode;
+	if (typeof detail.signal === "string" && detail.signal) out.signal = clipText(detail.signal, 80);
+	if (Array.isArray(detail.diffs)) out.diffs = detail.diffs.slice(0, 40).map((diff) => ({
+		path: clipText(String(diff?.path ?? ""), 500),
+		oldText: typeof diff?.oldText === "string" ? clipText(diff.oldText, 12e3) : null,
+		newText: clipText(String(diff?.newText ?? ""), 12e3)
+	}));
+	if (Array.isArray(detail.locations)) out.locations = detail.locations.slice(0, 40).map((location) => ({
+		path: clipText(String(location?.path ?? ""), 500),
+		...typeof location?.line === "number" && Number.isFinite(location.line) ? { line: location.line } : {}
+	}));
+	if (typeof detail.description === "string" && detail.description) out.description = clipText(detail.description, 500);
+	if (typeof detail.error === "string" && detail.error) out.error = clipText(detail.error, 2e3);
+	return Object.keys(out).length ? out : void 0;
+}
+/** A one-line, bounded summary for status rows; falls back to the engine title. */
+function summarizeToolDetail(detail, fallback) {
+	const first = (value) => value.split(/\r?\n/u).map((line) => line.trim()).find(Boolean) ?? "";
+	const text = (value) => typeof value === "string" && value.trim() ? first(value) : void 0;
+	let summary;
+	if (detail?.description) summary = first(detail.description);
+	const input = detail?.input && typeof detail.input === "object" && !Array.isArray(detail.input) ? detail.input : void 0;
+	if (!summary && input) {
+		const command = input.command ?? input.cmd ?? input.commandLine ?? input.script;
+		if (typeof command === "string") summary = first(command);
+		else if (Array.isArray(command)) summary = command.map((part) => String(part)).join(" ").trim();
+		else for (const key of [
+			"file_path",
+			"filePath",
+			"path",
+			"target_file",
+			"pattern",
+			"query",
+			"url",
+			"uri",
+			"q"
+		]) {
+			const picked = text(input[key]);
+			if (picked) {
+				summary = picked;
+				break;
+			}
+		}
+	}
+	if (!summary && detail?.diffs?.length) summary = detail.diffs.map((diff) => diff.path).filter(Boolean).join(", ");
+	if (!summary && detail?.locations?.length) summary = detail.locations.map((location) => location.path).filter(Boolean).join(", ");
+	if (!summary && detail?.name) summary = detail.name;
+	if (!summary) summary = fallback;
+	return clipText(first(summary), 160);
+}
 /**
 * Mirror one engine-run tool as native observation events. It never enters the model tool list,
 * so the host only renders the card and cannot execute the operation a second time.
@@ -674,11 +803,19 @@ function beginExternalTool(session, engine, tool) {
 	const step = steps.get(session);
 	const route = session.requestContext();
 	if (!step || !route) return void 0;
-	const call = toolCall("harness_external", {
+	let pending = sanitizeToolDetail(tool.detail);
+	const args = {
 		action: tool.title || tool.toolKind || "工具",
 		engine,
 		...tool.toolKind === void 0 ? {} : { kind: tool.toolKind }
-	});
+	};
+	if (pending) {
+		if (tool.engineName) args.engineName = tool.engineName;
+		if (pending.name !== void 0) args.tool = pending.name;
+		if (pending.input !== void 0) args.input = pending.input;
+		if (pending.description !== void 0) args.description = pending.description;
+	}
+	const call = toolCall("harness_external", args);
 	if (!recordCalls(session, [call])) return void 0;
 	const { seq } = session.append("tool/call", {
 		...step,
@@ -687,25 +824,38 @@ function beginExternalTool(session, engine, tool) {
 		arguments: call.arguments
 	});
 	let closed = false;
-	return { finish(status) {
-		if (closed) return;
-		closed = true;
-		const message = createToolResultMessage({
-			callId: call.id,
-			content: [{
-				type: "text",
-				text: status === "completed" ? "已完成" : "执行失败"
-			}],
-			isError: status === "failed"
-		});
-		session.append("tool/result", {
-			...step,
-			message
-		}, {
-			surfaceOp: "append",
-			sourceEventSeqs: [seq]
-		});
-	} };
+	return {
+		update(detail) {
+			if (closed) return;
+			const clean = sanitizeToolDetail(detail);
+			if (clean) pending = mergeDetail(pending, clean);
+		},
+		finish(status, detail) {
+			if (closed) return;
+			closed = true;
+			if (detail) {
+				const clean = sanitizeToolDetail(detail);
+				if (clean) pending = mergeDetail(pending, clean);
+			}
+			const output = pending?.output || pending?.error;
+			const message = createToolResultMessage({
+				callId: call.id,
+				content: [{
+					type: "text",
+					text: output || (status === "completed" ? "已完成" : "执行失败")
+				}],
+				isError: status === "failed"
+			});
+			session.append("tool/result", {
+				...step,
+				message,
+				...pending === void 0 ? {} : { meta: { harnessExternal: { detail: pending } } }
+			}, {
+				surfaceOp: "append",
+				sourceEventSeqs: [seq]
+			});
+		}
+	};
 }
 //#endregion
 //#region lib/types/error.js
@@ -1375,6 +1525,44 @@ function formatContextWindow(tokens) {
 * Session's external engine conversation, plus the per-Session conversation pool behind it.
 * @module
 */
+function pickSubagent(agent) {
+	const { id, status, name, role, model, startedAt, finishedAt, durationMs, tokens, parentId, lastActivity, background } = agent;
+	return {
+		id,
+		status,
+		...name === void 0 ? {} : { name },
+		...role === void 0 ? {} : { role },
+		...model === void 0 ? {} : { model },
+		...startedAt === void 0 ? {} : { startedAt },
+		...finishedAt === void 0 ? {} : { finishedAt },
+		...durationMs === void 0 ? {} : { durationMs },
+		...tokens === void 0 ? {} : { tokens },
+		...parentId === void 0 ? {} : { parentId },
+		...lastActivity === void 0 ? {} : { lastActivity },
+		...background === void 0 ? {} : { background }
+	};
+}
+function outputPreview(detail) {
+	if (!detail) return void 0;
+	let text = detail.output;
+	if (text === void 0 && detail.rawOutput !== void 0) try {
+		text = JSON.stringify(detail.rawOutput);
+	} catch {
+		text = void 0;
+	}
+	if (text === void 0 || text === "") return detail.error;
+	if (text.length <= 4e3) return text;
+	return text.slice(0, 2e3) + "\n…[中间已省略 " + (text.length - 4e3) + " 字符]…\n" + text.slice(-2e3);
+}
+function liveDiffs(detail) {
+	if (!detail?.diffs?.length) return void 0;
+	const clip = (text) => text.length > 3e3 ? text.slice(0, 3e3) + "\n…[已截断 " + (text.length - 3e3) + " 字符]" : text;
+	return detail.diffs.slice(0, 8).map((diff) => ({
+		path: String(diff.path ?? "").slice(0, 500),
+		oldText: typeof diff.oldText === "string" ? clip(diff.oldText) : null,
+		newText: clip(String(diff.newText ?? ""))
+	}));
+}
 /** A repeated engine request would resend input the engine may already have acted on, so engine routes never retry. */
 const NO_RETRY = resolveRetryPolicy({
 	mode: "normal",
@@ -1641,6 +1829,7 @@ var EngineRoute = class {
 	entries = /* @__PURE__ */ new Map();
 	pending = /* @__PURE__ */ new Map();
 	active = /* @__PURE__ */ new Map();
+	turnInfo = /* @__PURE__ */ new Map();
 	closing = false;
 	untrackedCalls = 0;
 	/**
@@ -1675,20 +1864,28 @@ var EngineRoute = class {
 			"compact",
 			"setMode"
 		].filter((key) => typeof entry.conversation[key] === "function");
+		const busy = this.active.has(entry.agent);
+		const info = this.turnInfo.get(entry.agent.id);
 		return {
 			engine: this.engine.displayName,
-			busy: this.active.has(entry.agent),
+			engineName: this.engine.displayName,
+			...binding?.provider === void 0 ? {} : { provider: binding.provider },
+			...binding?.model === void 0 ? {} : { model: binding.model },
+			...binding?.reasoningEffort === void 0 ? {} : { reasoningEffort: binding.reasoningEffort },
+			busy,
 			children: childCount ?? 0,
+			...info === void 0 ? {} : {
+				startedAt: info.startedAt,
+				lastActiveAt: info.lastActiveAt,
+				...info.tokens === void 0 ? {} : { turnTokens: info.tokens },
+				...!busy && info.durationMs !== void 0 ? { turnDurationMs: info.durationMs } : {}
+			},
 			...capabilities.length ? { capabilities } : {},
 			...entry.tools.size ? { tools: [...entry.tools.values()] } : {},
 			...plan?.length ? { plan } : {},
 			...mode ? { mode } : {},
 			...modes?.length ? { modes } : {},
-			...subagents === void 0 ? {} : { subagents: subagents.map(({ id, name, status }) => ({
-				id,
-				status,
-				...name ? { name } : {}
-			})) },
+			...subagents === void 0 ? {} : { subagents: subagents.map(pickSubagent) },
 			...contextUsed === void 0 ? {} : { contextUsed },
 			...contextWindow === void 0 ? {} : { contextWindow }
 		};
@@ -1789,6 +1986,11 @@ var EngineRoute = class {
 		if (fresh === void 0) throw stepFailure("HARNESS_ENGINE_NO_INPUT", `${name} already received every message of this session; send a new message to continue.`);
 		signal.throwIfAborted();
 		const started = Date.now();
+		this.turnInfo.set(agent.id, {
+			startedAt: started,
+			lastActiveAt: started,
+			tokens: 0
+		});
 		let firstMs;
 		let totals;
 		let costUsd;
@@ -1844,6 +2046,8 @@ var EngineRoute = class {
 					});
 				},
 				emit: (event) => {
+					const info = this.turnInfo.get(agent.id);
+					if (info) info.lastActiveAt = Date.now();
 					if (event.kind === "step") {
 						const record = harnessStepRecord(turnNumber, host.step, stepNumber + 1, event);
 						if (record !== void 0) {
@@ -1864,18 +2068,41 @@ var EngineRoute = class {
 							input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
 							output: usage.outputTokens
 						});
-						if (turnTotals !== void 0) totals = turnTotals;
+						if (turnTotals !== void 0) {
+							totals = turnTotals;
+							if (info) info.tokens = turnTotals.input + turnTotals.output;
+						}
 						costUsd = event.costUsd;
 						if (event.turnUsage !== void 0) finalTurnUsage = event.turnUsage;
 					}
 					if (event.kind === "tool") {
 						const id = event.callId;
-						const title = safeTitle(event.title || entry.tools.get(id)?.title || event.toolKind || "工具");
+						const previous = entry.tools.get(id);
+						const terminal = event.status === "completed" || event.status === "failed";
+						if ((previous?.status === "completed" || previous?.status === "failed") && !terminal) return;
+						const title = safeTitle(event.title || previous?.title || event.toolKind || "工具");
 						if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title)) native.add(id);
+						const detail = event.detail;
+						const now = Date.now();
+						const summary = detail !== void 0 && (detail.description !== void 0 || detail.input !== void 0 || (detail.diffs?.length ?? 0) > 0 || (detail.locations?.length ?? 0) > 0 || detail.name !== void 0) ? summarizeToolDetail(detail, title) : previous?.summary ?? title;
+						const kind = event.toolKind ?? previous?.kind;
+						const name = detail?.name ?? previous?.name;
+						const error = detail?.error === void 0 ? previous?.error : detail.error.length > 300 ? detail.error.slice(0, 300) + "…" : detail.error;
+						const preview = outputPreview(detail) ?? previous?.outputPreview;
+						const diffs = liveDiffs(detail) ?? previous?.diffs;
 						entry.tools.set(id, {
 							id,
 							title,
-							status: event.status
+							status: event.status,
+							summary,
+							startedAt: previous?.startedAt ?? now,
+							...kind === void 0 ? {} : { kind },
+							...name === void 0 ? {} : { name },
+							...terminal ? { finishedAt: previous?.finishedAt ?? now } : previous?.finishedAt === void 0 ? {} : { finishedAt: previous.finishedAt },
+							...detail?.exitCode === void 0 ? previous?.exitCode === void 0 ? {} : { exitCode: previous.exitCode } : { exitCode: detail.exitCode },
+							...error === void 0 ? {} : { error },
+							...preview === void 0 ? {} : { outputPreview: preview },
+							...diffs === void 0 ? {} : { diffs }
 						});
 						if (entry.tools.size > 64) entry.tools.delete(entry.tools.keys().next().value);
 						if (!native.has(id)) {
@@ -1885,11 +2112,14 @@ var EngineRoute = class {
 									callId: id,
 									title,
 									status: event.status,
-									...event.toolKind === void 0 ? {} : { toolKind: event.toolKind }
+									engineName: this.engine.displayName,
+									...event.toolKind === void 0 ? {} : { toolKind: event.toolKind },
+									...detail === void 0 ? {} : { detail }
 								});
 								if (record !== void 0) toolRecords.set(id, record);
 							}
-							if (event.status === "completed" || event.status === "failed") record?.finish(event.status);
+							if (terminal) record?.finish(event.status, detail);
+							else if (detail !== void 0) record?.update(detail);
 						}
 					}
 					writer.write(event);
@@ -1923,10 +2153,20 @@ var EngineRoute = class {
 				for (const record of toolRecords.values()) record.finish(status === "completed" ? "completed" : "failed");
 				for (const [id, tool] of opened.tools) if (tool.status === "pending" || tool.status === "in_progress") opened.tools.set(id, {
 					...tool,
-					status: status === "completed" ? "completed" : "failed"
+					status: status === "completed" ? "completed" : "failed",
+					finishedAt: Date.now()
 				});
+				const info = this.turnInfo.get(agent.id);
+				if (info) {
+					info.lastActiveAt = Date.now();
+					info.durationMs = row.durationMs;
+				}
 				try {
-					const tools = [...opened.tools.values()].filter((tool) => !native.has(tool.id));
+					const tools = [...opened.tools.values()].filter((tool) => !native.has(tool.id)).map(({ id, title, status }) => ({
+						id,
+						title,
+						status
+					}));
 					appendHostRecord(agent.session, HARNESS_TURN_RECORD, {
 						...row,
 						turn: turnNumber,

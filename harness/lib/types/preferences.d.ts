@@ -5,16 +5,47 @@ export interface HarnessSubagent {
     readonly id: string;
     readonly name?: string;
     readonly status: 'starting' | 'running' | 'waiting' | 'completed' | 'failed' | 'stopped';
+    /** Engine-reported role or agent type, such as `explorer` or `general-purpose`. Never a task prompt. */
+    readonly role?: string;
+    /** Model serving the child, when the engine reports it. */
+    readonly model?: string;
+    /** Epoch milliseconds when the child was first observed in flight. */
+    readonly startedAt?: number;
+    /** Epoch milliseconds when the child reached a settled status. */
+    readonly finishedAt?: number;
+    /** Settled wall time, derived by the adapter when both ends are known. */
+    readonly durationMs?: number;
+    /** Active or total token count the engine reports for the child, when any. */
+    readonly tokens?: number;
+    /** Parent thread or agent id, when the engine nests the child under another child. */
+    readonly parentId?: string;
+    /** Short activity label supplied by engine metadata, never a prompt or reply. */
+    readonly lastActivity?: string;
+    /** Whether the child runs in the background after its launching call settles. */
+    readonly background?: boolean;
 }
 /** Session-scoped readings returned by the live engine observer. */
 export interface EngineProcessStatus {
     readonly engine: string;
+    /** Human-readable engine name, when the host knows it. */
+    readonly engineName?: string;
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
     readonly busy: boolean;
     readonly children: number;
     readonly subagents?: readonly HarnessSubagent[];
     readonly contextWindow?: number;
     readonly contextUsed?: number;
     readonly tools?: readonly EngineTool[];
+    /** Epoch milliseconds when the active turn began, or the last turn when idle. */
+    readonly startedAt?: number;
+    /** Epoch milliseconds of the latest engine event or turn settle. */
+    readonly lastActiveAt?: number;
+    /** Prompt plus completion tokens accumulated in the active or last turn. */
+    readonly turnTokens?: number;
+    /** Wall time of the last settled turn, used when the process is idle. */
+    readonly turnDurationMs?: number;
     readonly plan?: readonly string[];
     readonly mode?: string;
     readonly modes?: readonly string[];
@@ -74,6 +105,25 @@ export interface EngineTool {
     readonly id: string;
     readonly title: string;
     readonly status: 'pending' | 'in_progress' | 'completed' | 'failed';
+    /** Engine-issued tool name, when it differs from the human title. */
+    readonly name?: string;
+    /** Engine tool category, such as `execute`, `read`, or `edit`. */
+    readonly kind?: string;
+    /** Short one-line summary derived from the input, never raw output. */
+    readonly summary?: string;
+    readonly startedAt?: number;
+    readonly finishedAt?: number;
+    readonly exitCode?: number;
+    /** Short error summary, bounded by the host. */
+    readonly error?: string;
+    /** Bounded head/tail result preview for hover and process detail surfaces. */
+    readonly outputPreview?: string;
+    /** Bounded live file changes for the expanded process drawer; never persisted with turn records. */
+    readonly diffs?: readonly {
+        readonly path: string;
+        readonly oldText: string | null;
+        readonly newText: string;
+    }[];
 }
 export interface ModelRow {
     readonly provider: string;

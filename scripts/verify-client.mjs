@@ -18,7 +18,7 @@ const { createSnapshotStore } = require('@deepseek-ai/dsh-client-store')
 const document = Object.assign(new EventTarget(), { hidden: false })
 function load(file) {
   let exports
-  const window = { __ModuleLoader__: { load: entry => {
+  const window = { addEventListener: () => {}, removeEventListener: () => {}, __ModuleLoader__: { load: entry => {
     exports = entry.factory(id => id === '@deepseek-ai/dsh-client-ui-primitives/client' ? {} : require(id))
   } } }
   compileFunction(readFileSync(file, 'utf8'), ['window', 'document'], { filename: file })(window, document)
@@ -75,6 +75,7 @@ const services = {
   slots: { inject: (_name, setup) => setup(), register: spec => { slots.set(spec.name, spec) } },
   locale: { register: () => () => {}, bind: () => key => key },
   commandUi: { register: spec => { commands.set(spec.name, spec); return () => commands.delete(spec.name) } },
+  layout: { selectPanel: () => {} },
   uiResponsive: {},
   uiSession: { provide: descriptor => { descriptor.resolve(binding); descriptor.resolve(binding) } },
   sessionPanelActivities: { register: item => { activities.set(item.id, item); return () => activities.delete(item.id) } },
@@ -92,6 +93,12 @@ try {
   assert.deepEqual(teamCalls, [['test', true]])
   assert.ok(slots.has('harness.panel'), '引擎控制台槽没有注册')
   assert.ok(slots.has('conversation.input.model.options'), '引擎菜单行没有注册')
+  const toolview = slots.get('tool.call.toolview')
+  assert.ok(toolview, '外部工具卡片没有注册到原生 toolview 槽')
+  assert.equal(toolview.key, 'harness_external')
+  assert.equal(toolview.locale, 'harness')
+  assert.ok(slots.has('conversation.session.panel.activity.item.details'), '会话面板活动悬停详情槽没有注册')
+  assert.ok(slots.has('conversation.session.panel.activity.item.content'), '会话面板活动展开内容槽没有注册')
   const command = commands.get('model').ui
   const menu = slots.get('conversation.input.model').inject(binding.sessionId)
   const ids = async () => (await command.options(binding)).map(item => item.id)
@@ -120,7 +127,12 @@ try {
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(polls, 1)
   assert.equal(meter.getSnapshot().projectedTokens, 101)
-  assert.equal(activity.getSnapshot()[0].status, 'running')
+  const processItem = activity.getSnapshot()[0]
+  assert.equal(processItem.status, 'running')
+  assert.deepEqual(processItem.action, { kind: 'expand' })
+  assert.equal(typeof processItem.time, 'number')
+  assert.equal(typeof processItem.onStop, 'function')
+  assert.ok((processItem.details?.description ?? []).length > 0)
   processState = null
   document.dispatchEvent(new Event('visibilitychange'))
   await new Promise(resolve => setImmediate(resolve))

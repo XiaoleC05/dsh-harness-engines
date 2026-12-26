@@ -5,8 +5,10 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { createAssistantMessage, createToolResultMessage, type ToolCallBlock, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import type { EngineTool } from './preferences.ts'
+import type { HarnessEngineToolDetail } from './types.ts'
 
 type Step = { turn: number; step: number }
 const steps = new WeakMap<Session, Step>()
@@ -89,11 +91,135 @@ export interface ExternalTool {
   readonly title: string
   readonly toolKind?: string | undefined
   readonly status: EngineTool['status']
+  /** Display name of the engine, carried into the card when detail is present. */
+  readonly engineName?: string | undefined
+  /** Engine tool name, input, output, exit status, and diffs for this state. */
+  readonly detail?: HarnessEngineToolDetail | undefined
 }
 
 export interface ExternalToolRecord {
+  /** Replace the pending detail snapshot with a newer engine state; appends nothing. */
+  update(detail: HarnessEngineToolDetail): void
   /** Append the result once; later states of the same call are ignored. */
-  finish(status: 'completed' | 'failed'): void
+  finish(status: 'completed' | 'failed', detail?: HarnessEngineToolDetail): void
+}
+
+const INPUT_CLIP = 24_000
+const OUTPUT_CLIP = 32_000
+const STRING_CLIP = 8_000
+const DEPTH_CLIP = 8
+const ITEMS_CLIP = 100
+
+function clipText(text: string, max: number): string {
+  if (text.length <= max) return text
+  return text.slice(0, max) + `\n…[已截断 ${text.length - max} 字符]`
+}
+
+interface Budget { chars: number }
+
+/** Copy an engine payload into JSON-safe, bounded data so a synthetic card never carries cycles or megabytes. */
+function jsonSafe(value: unknown, depth: number, budget: Budget, ancestors = new WeakSet<object>()): unknown {
+  if (value === null || typeof value === 'boolean') return value
+  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value)
+  if (typeof value === 'bigint') return value.toString()
+  if (typeof value === 'string') {
+    const remaining = Math.max(0, INPUT_CLIP - budget.chars)
+    const text = clipText(value, Math.min(STRING_CLIP, remaining))
+    budget.chars += text.length
+    return text
+  }
+  if (typeof value !== 'object' || value === undefined) return undefined
+  if (depth >= DEPTH_CLIP) return '[嵌套过深]'
+  if (ancestors.has(value)) return '[循环引用]'
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = []
+      for (const item of value.slice(0, ITEMS_CLIP)) {
+        if (budget.chars >= INPUT_CLIP) { out.push('[内容已截断]'); break }
+        const clean = jsonSafe(item, depth + 1, budget, ancestors)
+        if (clean !== undefined) out.push(clean)
+      }
+      if (value.length > ITEMS_CLIP) out.push(`…[其余 ${value.length - ITEMS_CLIP} 项已省略]`)
+      return out
+    }
+    const source = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    const keys = Object.keys(source)
+    for (const key of keys.slice(0, ITEMS_CLIP)) {
+      if (budget.chars >= INPUT_CLIP) { out['…'] = '[内容已截断]'; break }
+      let item: unknown
+      try { item = source[key] } catch { continue }
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') continue
+      const clean = jsonSafe(item, depth + 1, budget, ancestors)
+      if (clean !== undefined) out[clipText(key, 200)] = clean
+    }
+    if (keys.length > ITEMS_CLIP) out['…'] = `[其余 ${keys.length - ITEMS_CLIP} 项已省略]`
+    return out
+  } catch {
+    return '[无法序列化]'
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
+function mergeDetail(previous: HarnessEngineToolDetail | undefined, next: HarnessEngineToolDetail): HarnessEngineToolDetail {
+  const defined = Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)) as Partial<HarnessEngineToolDetail>
+  return { ...previous, ...defined }
+}
+
+/** Bound and copy the latest engine tool snapshot; undefined when the engine supplied nothing structured. */
+export function sanitizeToolDetail(detail: HarnessEngineToolDetail | undefined): HarnessEngineToolDetail | undefined {
+  if (!detail) return undefined
+  const out: { -readonly [K in keyof HarnessEngineToolDetail]?: HarnessEngineToolDetail[K] } = {}
+  if (typeof detail.name === 'string' && detail.name) out.name = clipText(detail.name, 200)
+  if (detail.input !== undefined) out.input = jsonSafe(detail.input, 0, { chars: 0 })
+  if (typeof detail.output === 'string') out.output = clipText(detail.output, OUTPUT_CLIP)
+  if (detail.rawOutput !== undefined) out.rawOutput = jsonSafe(detail.rawOutput, 0, { chars: 0 })
+  if (typeof detail.exitCode === 'number' && Number.isFinite(detail.exitCode)) out.exitCode = detail.exitCode
+  if (typeof detail.signal === 'string' && detail.signal) out.signal = clipText(detail.signal, 80)
+  if (Array.isArray(detail.diffs)) {
+    out.diffs = detail.diffs.slice(0, 40).map(diff => ({
+      path: clipText(String(diff?.path ?? ''), 500),
+      oldText: typeof diff?.oldText === 'string' ? clipText(diff.oldText, 12_000) : null,
+      newText: clipText(String(diff?.newText ?? ''), 12_000),
+    }))
+  }
+  if (Array.isArray(detail.locations)) {
+    out.locations = detail.locations.slice(0, 40).map(location => ({
+      path: clipText(String(location?.path ?? ''), 500),
+      ...typeof location?.line === 'number' && Number.isFinite(location.line) ? { line: location.line } : {},
+    }))
+  }
+  if (typeof detail.description === 'string' && detail.description) out.description = clipText(detail.description, 500)
+  if (typeof detail.error === 'string' && detail.error) out.error = clipText(detail.error, 2_000)
+  return Object.keys(out).length ? out : undefined
+}
+
+/** A one-line, bounded summary for status rows; falls back to the engine title. */
+export function summarizeToolDetail(detail: HarnessEngineToolDetail | undefined, fallback: string): string {
+  const first = (value: string): string => value.split(/\r?\n/u).map(line => line.trim()).find(Boolean) ?? ''
+  const text = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? first(value) : undefined
+  let summary: string | undefined
+  if (detail?.description) summary = first(detail.description)
+  const input = detail?.input && typeof detail.input === 'object' && !Array.isArray(detail.input)
+    ? detail.input as Record<string, unknown> : undefined
+  if (!summary && input) {
+    const command = input.command ?? input.cmd ?? input.commandLine ?? input.script
+    if (typeof command === 'string') summary = first(command)
+    else if (Array.isArray(command)) summary = command.map(part => String(part)).join(' ').trim()
+    else {
+      for (const key of ['file_path', 'filePath', 'path', 'target_file', 'pattern', 'query', 'url', 'uri', 'q']) {
+        const picked = text(input[key])
+        if (picked) { summary = picked; break }
+      }
+    }
+  }
+  if (!summary && detail?.diffs?.length) summary = detail.diffs.map(diff => diff.path).filter(Boolean).join(', ')
+  if (!summary && detail?.locations?.length) summary = detail.locations.map(location => location.path).filter(Boolean).join(', ')
+  if (!summary && detail?.name) summary = detail.name
+  if (!summary) summary = fallback
+  return clipText(first(summary), 160)
 }
 
 /**
@@ -108,10 +234,18 @@ export function beginExternalTool(session: Session, engine: string, tool: Extern
   const step = steps.get(session)
   const route = session.requestContext()
   if (!step || !route) return undefined
-  const call = toolCall('harness_external', {
+  let pending = sanitizeToolDetail(tool.detail)
+  const args: Record<string, unknown> = {
     action: tool.title || tool.toolKind || '工具', engine,
     ...tool.toolKind === undefined ? {} : { kind: tool.toolKind },
-  })
+  }
+  if (pending) {
+    if (tool.engineName) args.engineName = tool.engineName
+    if (pending.name !== undefined) args.tool = pending.name
+    if (pending.input !== undefined) args.input = pending.input
+    if (pending.description !== undefined) args.description = pending.description
+  }
+  const call = toolCall('harness_external', args)
   // Advertise the call in a synthetic assistant message first; tool/call must follow it in the durable log.
   if (!recordCalls(session, [call])) return undefined
   const { seq } = session.append('tool/call', {
@@ -119,14 +253,27 @@ export function beginExternalTool(session: Session, engine: string, tool: Extern
   })
   let closed = false
   return {
-    finish(status) {
+    update(detail) {
+      if (closed) return
+      const clean = sanitizeToolDetail(detail)
+      if (clean) pending = mergeDetail(pending, clean)
+    },
+    finish(status, detail) {
       if (closed) return
       closed = true
+      if (detail) {
+        const clean = sanitizeToolDetail(detail)
+        if (clean) pending = mergeDetail(pending, clean)
+      }
+      const output = pending?.output || pending?.error
       const message = createToolResultMessage({
-        callId: call.id, content: [{ type: 'text', text: status === 'completed' ? '已完成' : '执行失败' }],
+        callId: call.id, content: [{ type: 'text', text: output || (status === 'completed' ? '已完成' : '执行失败') }],
         isError: status === 'failed',
       })
-      session.append('tool/result', { ...step, message }, { surfaceOp: 'append', sourceEventSeqs: [seq] })
+      session.append('tool/result', {
+        ...step, message,
+        ...pending === undefined ? {} : { meta: { harnessExternal: { detail: pending as unknown as JsonValue } } },
+      }, { surfaceOp: 'append', sourceEventSeqs: [seq] })
     },
   }
 }

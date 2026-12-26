@@ -1,7 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { SessionPanelActivityItem } from '@deepseek-ai/dsh-client-ui-session-panel/client';
 import { type EngineProcessStatus } from '../preferences.ts';
 import { type ObservableSnapshot } from '@deepseek-ai/dsh-client-store';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import { type ProcessTranslate } from './process-locales.ts';
 /** Lifecycle of the external process reading. */
 export type ProcessStatus = 'idle' | 'loading' | 'ready' | 'error';
 export interface ProcessSnapshot {
@@ -26,5 +28,20 @@ export declare const PROCESS_RETRY_DELAYS: readonly [1000, 2000, 4000];
 export declare function observeProcesses(ctx: Context, sessionId: SessionId): ProcessSource;
 /** Whether an engine process is actively working for its Session. */
 export declare function isProcessBusy(engine: EngineProcessStatus): boolean;
+/** Inputs shared by the pure activity builders; tests and the observer supply their own clock/translator. */
+export interface ActivityProjectionOptions {
+    /** Localized copy; defaults to the Chinese process dictionary. */
+    readonly t?: ProcessTranslate;
+    /** Clock fallback when neither the engine nor the observation supplied a timestamp. */
+    readonly now?: number;
+    /** First-observation timestamp for an item, kept stable across snapshots by the observer. */
+    readonly observedAt?: (id: string) => number | undefined;
+    /** Stop callback attached only while the process is active. */
+    readonly stop?: () => Promise<boolean>;
+}
+/** Project the engine's subagents into native session-panel activity items. */
+export declare function subagentActivities(engine: EngineProcessStatus, options?: ActivityProjectionOptions): SessionPanelActivityItem[];
+/** Project the engine process into its single native session-panel activity item. */
+export declare function processActivity(engine: EngineProcessStatus, options?: ActivityProjectionOptions): SessionPanelActivityItem;
 export declare function registerActivities(ctx: Context): void;
 //# sourceMappingURL=processes.d.ts.map

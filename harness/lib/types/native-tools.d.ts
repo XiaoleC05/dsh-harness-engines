@@ -4,6 +4,7 @@ import { type ToolCallBlock } from '@deepseek-ai/dsh-llm';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import type { EngineTool } from './preferences.ts';
+import type { HarnessEngineToolDetail } from './types.ts';
 type Step = {
     turn: number;
     step: number;
@@ -21,11 +22,21 @@ export interface ExternalTool {
     readonly title: string;
     readonly toolKind?: string | undefined;
     readonly status: EngineTool['status'];
+    /** Display name of the engine, carried into the card when detail is present. */
+    readonly engineName?: string | undefined;
+    /** Engine tool name, input, output, exit status, and diffs for this state. */
+    readonly detail?: HarnessEngineToolDetail | undefined;
 }
 export interface ExternalToolRecord {
+    /** Replace the pending detail snapshot with a newer engine state; appends nothing. */
+    update(detail: HarnessEngineToolDetail): void;
     /** Append the result once; later states of the same call are ignored. */
-    finish(status: 'completed' | 'failed'): void;
+    finish(status: 'completed' | 'failed', detail?: HarnessEngineToolDetail): void;
 }
+/** Bound and copy the latest engine tool snapshot; undefined when the engine supplied nothing structured. */
+export declare function sanitizeToolDetail(detail: HarnessEngineToolDetail | undefined): HarnessEngineToolDetail | undefined;
+/** A one-line, bounded summary for status rows; falls back to the engine title. */
+export declare function summarizeToolDetail(detail: HarnessEngineToolDetail | undefined, fallback: string): string;
 /**
  * Mirror one engine-run tool as native observation events. It never enters the model tool list,
  * so the host only renders the card and cannot execute the operation a second time.

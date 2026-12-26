@@ -6,6 +6,7 @@ import { EnginePanelBody, EnginePanelFrame, EnginePanelIcon, PANEL_ID } from "./
 import { CollaborationToggle } from "./CollaborationToggle.js";
 import { SessionRouteLabel } from "./SessionRouteLabel.js";
 import { registerActivities } from "./processes.js";
+import { registerExternalToolView } from "./register-tool-view.js";
 import { registerContextReadings } from "./context.js";
 import { makeOperationsRequest } from "./operation-request.js";
 import { registerCatalogScope } from "./catalog-scope.js";
@@ -144,6 +145,7 @@ export function apply(ctx) {
         inject: sessionStatus,
     }, SessionRouteLabel));
     registerContextReadings(ctx);
+    registerExternalToolView(ctx);
     registerActivities(ctx);
     // Sidebar entry opens a root-scoped global console; it never injects a session.
     const panelLabel = () => ctx.locale.bind(NS)('panel.title');

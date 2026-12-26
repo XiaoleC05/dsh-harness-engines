@@ -170,6 +170,40 @@ export interface HarnessEngineOpenRequest {
 }
 /** Status of one engine tool call as the engine reports it. */
 export type HarnessEngineToolStatus = 'pending' | 'in_progress' | 'completed' | 'failed';
+/** One file change attached to an engine tool call, in the shape native diff blocks consume. */
+export interface HarnessEngineToolDiff {
+    readonly path: string;
+    /** Prior content, or null when the engine reports only the new content. */
+    readonly oldText: string | null;
+    readonly newText: string;
+}
+/** One file location an engine tool names. */
+export interface HarnessEngineToolLocation {
+    readonly path: string;
+    readonly line?: number;
+}
+/**
+ * Structured facts of one engine tool state. Adapters send their latest complete snapshot
+ * with every state event; all fields are optional because engines differ in what they expose.
+ */
+export interface HarnessEngineToolDetail {
+    /** Engine-issued tool name. */
+    readonly name?: string;
+    /** Engine input payload, JSON-serializable after host sanitization. */
+    readonly input?: unknown;
+    /** Human-readable result text. */
+    readonly output?: string;
+    /** Structured result payload, JSON-serializable after host sanitization. */
+    readonly rawOutput?: unknown;
+    readonly exitCode?: number;
+    readonly signal?: string;
+    readonly diffs?: readonly HarnessEngineToolDiff[];
+    readonly locations?: readonly HarnessEngineToolLocation[];
+    /** Short human description supplied by the engine. */
+    readonly description?: string;
+    /** Short failure summary. */
+    readonly error?: string;
+}
 /** Streamed output of one engine turn. */
 export type HarnessEngineEvent = {
     /** Visible answer text. */
@@ -189,6 +223,8 @@ export type HarnessEngineEvent = {
     /** Engine tool category, such as `read` or `execute`. */
     readonly toolKind?: string;
     readonly status: HarnessEngineToolStatus;
+    /** Structured input, output, exit status, locations, and diffs; never prompts or private reasoning. */
+    readonly detail?: HarnessEngineToolDetail;
 } | {
     /** Latest call for DSH's context meter, absent when only aggregate charges are known. */
     readonly kind: 'usage';

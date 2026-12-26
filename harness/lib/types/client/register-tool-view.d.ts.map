@@ -1,0 +1,1 @@
+{"version":3,"file":"register-tool-view.d.ts","sourceRoot":"","sources":["../../../src/client/register-tool-view.ts"],"names":[],"mappings":"AAAA;;;;;GAKG;AACH,OAAO,KAAK,EAAE,OAAO,EAAE,MAAM,qBAAqB,CAAA;AAIlD,iEAAiE;AACjE,eAAO,MAAM,kBAAkB,uBAAuB,CAAA;AACtD,6EAA6E;AAC7E,eAAO,MAAM,iBAAiB,qBAAqB,CAAA;AAOnD;;;GAGG;AACH,wBAAgB,wBAAwB,CAAC,GAAG,EAAE,OAAO,GAAG,IAAI,CAO3D"}

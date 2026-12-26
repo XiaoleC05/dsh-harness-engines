@@ -4,6 +4,10 @@ import { IconAgentsOutlineRegular, IconTerminalOutlineRegular } from '@deepseek-
 import { SETTINGS_CHANNEL } from "../preferences.js";
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from "./route.js";
+import { NS } from "./locales.js";
+import { ProcessDetailsPanel, ProcessHoverDetails, SubagentDetailsPanel, SubagentHoverDetails } from "./process-details.js";
+import { agentDescription, agentStatusText, agentTitle, agentUsage, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel, processStatusText, realNumber, toolTitle, validTime, } from "./process-details-model.js";
+import { translateProcessZh } from "./process-locales.js";
 /** Delays after consecutive failed reads; no further automatic attempt follows the last one. */
 export const PROCESS_RETRY_DELAYS = [1000, 2000, 4000];
 const POLL_BUSY_MS = 1000;
@@ -236,6 +240,71 @@ function monitor(ctx, sessionId) {
 const agentStatus = {
     starting: 'running', running: 'running', waiting: 'waiting', completed: 'done', failed: 'failed', stopped: 'canceled',
 };
+/** Project the engine's subagents into native session-panel activity items. */
+export function subagentActivities(engine, options = {}) {
+    const t = options.t ?? translateProcessZh;
+    const now = options.now ?? Date.now();
+    return (engine.subagents ?? []).map((agent) => {
+        const text = agentTitle(agent);
+        const time = validTime(agent.startedAt) ?? validTime(agent.finishedAt) ?? options.observedAt?.(agent.id) ?? now;
+        const usage = agentUsage(agent);
+        const details = {
+            title: text,
+            statusText: agentStatusText(agent, t),
+            description: agentDescription(engine, agent, t),
+            ...(usage === undefined ? {} : { usage }),
+        };
+        return {
+            id: agent.id,
+            text,
+            status: agentStatus[agent.status],
+            time,
+            action: { kind: 'expand' },
+            details,
+        };
+    });
+}
+/** Project the engine process into its single native session-panel activity item. */
+export function processActivity(engine, options = {}) {
+    const t = options.t ?? translateProcessZh;
+    const now = options.now ?? Date.now();
+    const name = processEngineLabel(engine);
+    const current = currentProcessTool(engine);
+    const active = engine.busy || engine.children > 0;
+    const suffix = engine.busy && current !== undefined
+        ? ` · ${clean(current.summary) ?? toolTitle(current)}`
+        : engine.children > 0 ? ` · ${t('process.text.children', { n: engine.children })}` : '';
+    const time = validTime(engine.startedAt) ?? validTime(engine.lastActiveAt) ?? options.observedAt?.(PROCESS_ITEM_ID) ?? now;
+    const tokens = realNumber(engine.turnTokens);
+    const durationMs = engine.busy ? undefined : realNumber(engine.turnDurationMs);
+    const usage = {
+        ...(tokens === undefined ? {} : { tokens }),
+        ...(durationMs === undefined ? {} : { durationMs }),
+    };
+    const details = {
+        title: name,
+        statusText: processStatusText(engine, t),
+        description: processDescription(engine, t),
+        ...(tokens === undefined && durationMs === undefined ? {} : { usage }),
+    };
+    return {
+        id: PROCESS_ITEM_ID,
+        text: name + suffix,
+        status: active ? 'running' : 'inactive',
+        time,
+        action: { kind: 'expand' },
+        details,
+        ...(active && options.stop !== undefined ? { onStop: options.stop } : {}),
+    };
+}
+function readLocale(ctx) {
+    try {
+        return ctx.get('locale');
+    }
+    catch {
+        return undefined;
+    }
+}
 function observeActivity(ctx, rows) {
     return sessionId => {
         const source = observeProcesses(ctx, sessionId);
@@ -244,14 +313,41 @@ function observeActivity(ctx, rows) {
             return (await connection.rpc.call(SETTINGS_CHANNEL, 'stop', sessionId)).ok;
         };
         let previous = null;
+        let previousRevision;
+        let revisionInitialized = false;
         let items = [];
+        const firstSeen = new Map();
+        const observedAt = (id) => {
+            let at = firstSeen.get(id);
+            if (at === undefined) {
+                at = Date.now();
+                firstSeen.set(id, at);
+            }
+            return at;
+        };
+        const translator = () => {
+            const locale = readLocale(ctx);
+            const bound = locale?.bind?.(NS);
+            return typeof bound === 'function' ? (key, params) => bound(key, params) : translateProcessZh;
+        };
+        const revision = () => {
+            try {
+                return readLocale(ctx)?.getSnapshot?.()?.revision;
+            }
+            catch {
+                return undefined;
+            }
+        };
         return {
             subscribe: source.subscribe,
             getSnapshot() {
                 const { engine } = source.getSnapshot();
-                if (engine !== previous) {
+                const nextRevision = revision();
+                if (engine !== previous || !revisionInitialized || nextRevision !== previousRevision) {
                     previous = engine;
-                    items = engine ? rows(engine, stop) : [];
+                    previousRevision = nextRevision;
+                    revisionInitialized = true;
+                    items = engine ? rows(engine, stop, translator(), observedAt) : [];
                 }
                 return items;
             },
@@ -263,24 +359,11 @@ export function registerActivities(ctx) {
         {
             // Mirror the native 子智能体 and 后台任务 sections; raw tool calls stay in the transcript.
             id: 'harness-agents', title: () => '子智能体', order: 205,
-            observe: observeActivity(ctx, engine => (engine.subagents ?? []).map(agent => ({
-                id: agent.id, text: agent.name || agent.id, status: agentStatus[agent.status],
-                details: { description: [engine.engine] },
-            }))),
+            observe: observeActivity(ctx, (engine, _stop, t, observedAt) => subagentActivities(engine, { t, observedAt })),
         },
         {
             id: 'harness-process', title: () => '后台任务', order: 305, uncounted: true,
-            observe: observeActivity(ctx, (engine, stop) => [{
-                    id: 'process', text: engine.engine + (engine.children ? ' · 子进程 ' + engine.children : ''),
-                    status: engine.busy || engine.children ? 'running' : 'inactive',
-                    details: {
-                        description: [
-                            ...(engine.mode ? ['模式 · ' + engine.mode] : []),
-                            ...(engine.plan ?? []),
-                        ],
-                    },
-                    onStop: stop,
-                }]),
+            observe: observeActivity(ctx, (engine, stop, t, observedAt) => [processActivity(engine, { t, observedAt, stop })]),
         },
     ];
     ctx.inject(['sessionPanelActivities'], child => {
@@ -295,5 +378,18 @@ export function registerActivities(ctx) {
             key: activity.id,
         }, () => createElement(icon, { size: 16 })));
     }
+    const injectDetails = () => ({ observe: sessionId => observeProcesses(ctx, sessionId) });
+    ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
+        name: 'conversation.session.panel.activity.item.details', key: 'harness-agents', locale: NS, inject: injectDetails,
+    }, SubagentHoverDetails));
+    ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
+        name: 'conversation.session.panel.activity.item.details', key: 'harness-process', locale: NS, inject: injectDetails,
+    }, ProcessHoverDetails));
+    ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
+        name: 'conversation.session.panel.activity.item.content', key: 'harness-agents', locale: NS, inject: injectDetails,
+    }, SubagentDetailsPanel));
+    ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
+        name: 'conversation.session.panel.activity.item.content', key: 'harness-process', locale: NS, inject: injectDetails,
+    }, ProcessDetailsPanel));
 }
 //# sourceMappingURL=processes.js.map

@@ -2,11 +2,15 @@
 import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import { settingsLocales } from './settings-locales.ts'
 import { engineCenterLocales } from './engine-center-locales.ts'
+import { externalToolLocales } from './tool-locales.ts'
+import { processLocales } from './process-locales.ts'
 
 /** Simplified Chinese dictionary, the key-set source of truth. */
 export const zh = {
   ...settingsLocales.zh,
   ...engineCenterLocales.zh,
+  ...externalToolLocales.zh,
+  ...processLocales.zh,
   'context.limit': '上下文上限 {limit} tokens',
   'engine.menu': '引擎',
   'engine.locked': '已锁定',
@@ -204,6 +208,8 @@ export const NS = 'harness'
 export const en = {
   ...settingsLocales.en,
   ...engineCenterLocales.en,
+  ...externalToolLocales.en,
+  ...processLocales.en,
   'context.limit': 'Context limit: {limit} tokens',
   'engine.menu': 'Engine',
   'engine.locked': 'Locked',

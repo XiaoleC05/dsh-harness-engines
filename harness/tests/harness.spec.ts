@@ -63,6 +63,8 @@ interface EngineLog {
   failTurn?: boolean
   loseSession?: boolean
   leaveToolOpen?: boolean
+  /** Emit structured external tool detail plus one bridged native tool call. */
+  richTools?: boolean
   /** Emit two internal model-request steps with fixed timing and usage. */
   steps?: boolean
   /** Await this gate after the steps are emitted and before the turn settles. */
@@ -133,6 +135,16 @@ function fakeEngine(log: EngineLog, options: { hang?: boolean; auxiliary?: boole
             turn.emit({ kind: 'tool', callId: 'open-1', title: 'Long command', toolKind: 'execute', status: 'in_progress' })
             turn.emit({ kind: 'tool', callId: 'open-1', title: 'Long command', toolKind: 'execute', status: 'in_progress' })
             return { kind: 'cancelled' }
+          }
+          if (log.richTools) {
+            turn.emit({ kind: 'tool', callId: 'exec-1', title: 'Run tests', toolKind: 'execute', status: 'in_progress', detail: { name: 'bash', description: 'Run tests', input: { command: 'npm test', cwd: 'D:/repo' } } })
+            turn.emit({ kind: 'tool', callId: 'exec-1', title: 'Run tests', toolKind: 'execute', status: 'completed', detail: { name: 'bash', input: { command: 'npm test', cwd: 'D:/repo' }, output: 'all good', rawOutput: { stdout: 'all good' }, exitCode: 0 } })
+            // A late non-terminal update for the settled call must be ignored by live status and the closed card.
+            turn.emit({ kind: 'tool', callId: 'exec-1', title: 'Run tests', toolKind: 'execute', status: 'in_progress', detail: { name: 'bash', output: 'late noise', exitCode: 9 } })
+            turn.emit({ kind: 'tool', callId: 'edit-1', title: 'Edit file', toolKind: 'edit', status: 'completed', detail: { name: 'edit', description: 'src/a.ts', input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' }, diffs: [{ path: 'src/a.ts', oldText: 'a', newText: 'b' }], locations: [{ path: 'src/a.ts', line: 1 }] } })
+            turn.emit({ kind: 'tool', callId: 'dsh-native', title: 'mcp__dsh__bash', toolKind: 'execute', status: 'completed', detail: { name: 'bash', input: { command: 'echo native' }, output: 'native' } })
+            turn.emit({ kind: 'text', text: `engine:${request.model}:${turn.text.join('|')}` })
+            return { kind: 'completed' }
           }
           turn.emit({ kind: 'tool', callId: 'call-1', title: 'Read file', toolKind: 'read', status: 'pending' })
           turn.emit({ kind: 'tool', callId: 'call-1', title: '', toolKind: 'read', status: 'completed' })
@@ -625,11 +637,18 @@ describe('harness engines', () => {
       childCount: 2,
       subagents: [{ id: 'first', name: 'review', status: 'running', prompt: 'private' }],
     })
-    expect(ctx.harness.processStatus(agent.id)).toEqual({
-      engine: 'Fake Engine', busy: false, children: 2,
-      tools: [{ id: 'call-1', title: 'Read file', status: 'completed' }],
+    const status = ctx.harness.processStatus(agent.id)
+    expect(status).toMatchObject({
+      engine: 'Fake Engine', engineName: 'Fake Engine', busy: false, children: 2,
+      provider: 'fake', model: 'm1', turnTokens: 0, turnDurationMs: expect.any(Number),
+      tools: [{ id: 'call-1', title: 'Read file', status: 'completed', kind: 'read', summary: 'Read file' }],
       subagents: [{ id: 'first', name: 'review', status: 'running' }],
     })
+    expect(status?.startedAt).toEqual(expect.any(Number))
+    expect(status?.lastActiveAt).toEqual(expect.any(Number))
+    expect(status?.tools?.[0]?.startedAt).toEqual(expect.any(Number))
+    expect(status?.tools?.[0]?.finishedAt).toEqual(expect.any(Number))
+    expect(JSON.stringify(status)).not.toContain('private')
     expect(ctx.harness.processStatus('other-session')).toBeNull()
   })
 
@@ -673,6 +692,44 @@ describe('harness engines', () => {
     expect((await events(agent, 'plugin:harness/turn')).at(-1)?.data).toMatchObject({
       status: 'cancelled', tools: [{ id: 'open-1', status: 'failed' }],
     })
+  })
+
+  it('records structured tool facts for cards and keeps persisted turn tools compact', async () => {
+    const { ctx, log } = await harness()
+    log.richTools = true
+    const agent = await agentOn(ctx, 'engine-rich-tools', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'rich')
+    const calls = await events(agent, 'tool/call')
+    const results = await events(agent, 'tool/result')
+    // The bridged dsh tool stays native and never becomes a synthetic external call.
+    expect(calls).toHaveLength(2)
+    expect(results).toHaveLength(2)
+    expect(JSON.parse(calls[0]!.data.arguments as string)).toMatchObject({
+      action: 'Run tests', engine: 'fake', engineName: 'Fake Engine', kind: 'execute', tool: 'bash', description: 'Run tests',
+      input: { command: 'npm test', cwd: 'D:/repo' },
+    })
+    expect(results[0]?.data.message).toMatchObject({ isError: false, content: [{ type: 'text', text: 'all good' }] })
+    expect(results[0]?.data.meta).toMatchObject({ harnessExternal: { detail: {
+      name: 'bash', input: { command: 'npm test', cwd: 'D:/repo' }, output: 'all good', exitCode: 0, rawOutput: { stdout: 'all good' },
+    } } })
+    expect(JSON.parse(calls[1]!.data.arguments as string)).toMatchObject({
+      action: 'Edit file', kind: 'edit', tool: 'edit', description: 'src/a.ts',
+      input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' },
+    })
+    expect(results[1]?.data.meta).toMatchObject({ harnessExternal: { detail: {
+      diffs: [{ path: 'src/a.ts', oldText: 'a', newText: 'b' }], locations: [{ path: 'src/a.ts', line: 1 }],
+    } } })
+    expect(results[1]?.data.message).toMatchObject({ isError: false, content: [{ type: 'text', text: '已完成' }] })
+    const status = ctx.harness.processStatus(agent.id)
+    const exec = status?.tools?.find(tool => tool.id === 'exec-1')
+    const edit = status?.tools?.find(tool => tool.id === 'edit-1')
+    expect(exec).toMatchObject({ title: 'Run tests', status: 'completed', kind: 'execute', name: 'bash', summary: 'npm test', exitCode: 0, outputPreview: 'all good' })
+    expect(exec?.startedAt).toEqual(expect.any(Number))
+    expect(exec?.finishedAt).toEqual(expect.any(Number))
+    expect(edit).toMatchObject({ title: 'Edit file', status: 'completed', kind: 'edit', name: 'edit', summary: 'src/a.ts', diffs: [{ path: 'src/a.ts', oldText: 'a', newText: 'b' }] })
+    expect(edit?.exitCode).toBeUndefined()
+    const turn = (await events(agent, 'plugin:harness/turn')).at(-1)?.data as { tools: Record<string, unknown>[] }
+    for (const tool of turn.tools) expect(Object.keys(tool).sort()).toEqual(['id', 'status', 'title'])
   })
 
   it('resumes the recorded conversation after its process ends and sends only undelivered input', async () => {

@@ -76,6 +76,160 @@ export function beginTool(session, call) {
         }, { surfaceOp: 'append', sourceEventSeqs: [seq] });
     };
 }
+const INPUT_CLIP = 24_000;
+const OUTPUT_CLIP = 32_000;
+const STRING_CLIP = 8_000;
+const DEPTH_CLIP = 8;
+const ITEMS_CLIP = 100;
+function clipText(text, max) {
+    if (text.length <= max)
+        return text;
+    return text.slice(0, max) + `\n…[已截断 ${text.length - max} 字符]`;
+}
+/** Copy an engine payload into JSON-safe, bounded data so a synthetic card never carries cycles or megabytes. */
+function jsonSafe(value, depth, budget, ancestors = new WeakSet()) {
+    if (value === null || typeof value === 'boolean')
+        return value;
+    if (typeof value === 'number')
+        return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'bigint')
+        return value.toString();
+    if (typeof value === 'string') {
+        const remaining = Math.max(0, INPUT_CLIP - budget.chars);
+        const text = clipText(value, Math.min(STRING_CLIP, remaining));
+        budget.chars += text.length;
+        return text;
+    }
+    if (typeof value !== 'object' || value === undefined)
+        return undefined;
+    if (depth >= DEPTH_CLIP)
+        return '[嵌套过深]';
+    if (ancestors.has(value))
+        return '[循环引用]';
+    ancestors.add(value);
+    try {
+        if (Array.isArray(value)) {
+            const out = [];
+            for (const item of value.slice(0, ITEMS_CLIP)) {
+                if (budget.chars >= INPUT_CLIP) {
+                    out.push('[内容已截断]');
+                    break;
+                }
+                const clean = jsonSafe(item, depth + 1, budget, ancestors);
+                if (clean !== undefined)
+                    out.push(clean);
+            }
+            if (value.length > ITEMS_CLIP)
+                out.push(`…[其余 ${value.length - ITEMS_CLIP} 项已省略]`);
+            return out;
+        }
+        const source = value;
+        const out = {};
+        const keys = Object.keys(source);
+        for (const key of keys.slice(0, ITEMS_CLIP)) {
+            if (budget.chars >= INPUT_CLIP) {
+                out['…'] = '[内容已截断]';
+                break;
+            }
+            let item;
+            try {
+                item = source[key];
+            }
+            catch {
+                continue;
+            }
+            if (item === undefined || typeof item === 'function' || typeof item === 'symbol')
+                continue;
+            const clean = jsonSafe(item, depth + 1, budget, ancestors);
+            if (clean !== undefined)
+                out[clipText(key, 200)] = clean;
+        }
+        if (keys.length > ITEMS_CLIP)
+            out['…'] = `[其余 ${keys.length - ITEMS_CLIP} 项已省略]`;
+        return out;
+    }
+    catch {
+        return '[无法序列化]';
+    }
+    finally {
+        ancestors.delete(value);
+    }
+}
+function mergeDetail(previous, next) {
+    const defined = Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined));
+    return { ...previous, ...defined };
+}
+/** Bound and copy the latest engine tool snapshot; undefined when the engine supplied nothing structured. */
+export function sanitizeToolDetail(detail) {
+    if (!detail)
+        return undefined;
+    const out = {};
+    if (typeof detail.name === 'string' && detail.name)
+        out.name = clipText(detail.name, 200);
+    if (detail.input !== undefined)
+        out.input = jsonSafe(detail.input, 0, { chars: 0 });
+    if (typeof detail.output === 'string')
+        out.output = clipText(detail.output, OUTPUT_CLIP);
+    if (detail.rawOutput !== undefined)
+        out.rawOutput = jsonSafe(detail.rawOutput, 0, { chars: 0 });
+    if (typeof detail.exitCode === 'number' && Number.isFinite(detail.exitCode))
+        out.exitCode = detail.exitCode;
+    if (typeof detail.signal === 'string' && detail.signal)
+        out.signal = clipText(detail.signal, 80);
+    if (Array.isArray(detail.diffs)) {
+        out.diffs = detail.diffs.slice(0, 40).map(diff => ({
+            path: clipText(String(diff?.path ?? ''), 500),
+            oldText: typeof diff?.oldText === 'string' ? clipText(diff.oldText, 12_000) : null,
+            newText: clipText(String(diff?.newText ?? ''), 12_000),
+        }));
+    }
+    if (Array.isArray(detail.locations)) {
+        out.locations = detail.locations.slice(0, 40).map(location => ({
+            path: clipText(String(location?.path ?? ''), 500),
+            ...typeof location?.line === 'number' && Number.isFinite(location.line) ? { line: location.line } : {},
+        }));
+    }
+    if (typeof detail.description === 'string' && detail.description)
+        out.description = clipText(detail.description, 500);
+    if (typeof detail.error === 'string' && detail.error)
+        out.error = clipText(detail.error, 2_000);
+    return Object.keys(out).length ? out : undefined;
+}
+/** A one-line, bounded summary for status rows; falls back to the engine title. */
+export function summarizeToolDetail(detail, fallback) {
+    const first = (value) => value.split(/\r?\n/u).map(line => line.trim()).find(Boolean) ?? '';
+    const text = (value) => typeof value === 'string' && value.trim() ? first(value) : undefined;
+    let summary;
+    if (detail?.description)
+        summary = first(detail.description);
+    const input = detail?.input && typeof detail.input === 'object' && !Array.isArray(detail.input)
+        ? detail.input : undefined;
+    if (!summary && input) {
+        const command = input.command ?? input.cmd ?? input.commandLine ?? input.script;
+        if (typeof command === 'string')
+            summary = first(command);
+        else if (Array.isArray(command))
+            summary = command.map(part => String(part)).join(' ').trim();
+        else {
+            for (const key of ['file_path', 'filePath', 'path', 'target_file', 'pattern', 'query', 'url', 'uri', 'q']) {
+                const picked = text(input[key]);
+                if (picked) {
+                    summary = picked;
+                    break;
+                }
+            }
+        }
+    }
+    if (!summary && detail?.diffs?.length)
+        summary = detail.diffs.map(diff => diff.path).filter(Boolean).join(', ');
+    if (!summary && detail?.locations?.length)
+        summary = detail.locations.map(location => location.path).filter(Boolean).join(', ');
+    if (!summary && detail?.name)
+        summary = detail.name;
+    if (!summary)
+        summary = fallback;
+    return clipText(first(summary), 160);
+}
 /**
  * Mirror one engine-run tool as native observation events. It never enters the model tool list,
  * so the host only renders the card and cannot execute the operation a second time.
@@ -89,10 +243,22 @@ export function beginExternalTool(session, engine, tool) {
     const route = session.requestContext();
     if (!step || !route)
         return undefined;
-    const call = toolCall('harness_external', {
+    let pending = sanitizeToolDetail(tool.detail);
+    const args = {
         action: tool.title || tool.toolKind || '工具', engine,
         ...tool.toolKind === undefined ? {} : { kind: tool.toolKind },
-    });
+    };
+    if (pending) {
+        if (tool.engineName)
+            args.engineName = tool.engineName;
+        if (pending.name !== undefined)
+            args.tool = pending.name;
+        if (pending.input !== undefined)
+            args.input = pending.input;
+        if (pending.description !== undefined)
+            args.description = pending.description;
+    }
+    const call = toolCall('harness_external', args);
     // Advertise the call in a synthetic assistant message first; tool/call must follow it in the durable log.
     if (!recordCalls(session, [call]))
         return undefined;
@@ -101,15 +267,31 @@ export function beginExternalTool(session, engine, tool) {
     });
     let closed = false;
     return {
-        finish(status) {
+        update(detail) {
+            if (closed)
+                return;
+            const clean = sanitizeToolDetail(detail);
+            if (clean)
+                pending = mergeDetail(pending, clean);
+        },
+        finish(status, detail) {
             if (closed)
                 return;
             closed = true;
+            if (detail) {
+                const clean = sanitizeToolDetail(detail);
+                if (clean)
+                    pending = mergeDetail(pending, clean);
+            }
+            const output = pending?.output || pending?.error;
             const message = createToolResultMessage({
-                callId: call.id, content: [{ type: 'text', text: status === 'completed' ? '已完成' : '执行失败' }],
+                callId: call.id, content: [{ type: 'text', text: output || (status === 'completed' ? '已完成' : '执行失败') }],
                 isError: status === 'failed',
             });
-            session.append('tool/result', { ...step, message }, { surfaceOp: 'append', sourceEventSeqs: [seq] });
+            session.append('tool/result', {
+                ...step, message,
+                ...pending === undefined ? {} : { meta: { harnessExternal: { detail: pending } } },
+            }, { surfaceOp: 'append', sourceEventSeqs: [seq] });
         },
     };
 }
