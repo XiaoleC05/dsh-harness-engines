@@ -4,7 +4,7 @@
 
 ## 结论
 
-已用桌面 profile 中实际安装的候选二进制，在独立 headless 进程中通过真实外部引擎 ZCode（ACP）完成多组在线回合，其中四类主要结果：最小回复 `PONG`；ZCode 原生终端调用加旁白后以独立原生步骤交付 `BETA`；主机 MCP bridge 启用并以默认全量工具暴露时得到 `PONG`；以及真实 `read` 工具经主机 MCP bridge 读取探针文件、在独立第 2 步返回 `MCP_READ_OK_7f3a`。另以真实 Codex app-server 与真实 Claude Code CLI 各完成一次单步无工具在线 `PONG`，会话绑定与各自 usage 已核对。这补上了此前只有离线 rig/模拟进程证据的空白。**它不是安装后桌面 GUI 的可视验收**：Electron 渲染、原生折叠外观、右键、取消按钮、右侧面板跳转与只读 child composer 仍未在候选上人工或截图验证。Pi 在线与 Codex/Claude 的真实多步、工具、子代理和取消流程未在本次补验。
+已用桌面 profile 中实际安装的候选二进制，在独立 headless 进程中通过真实外部引擎 ZCode（ACP）完成多组在线回合，其中四类主要结果：最小回复 `PONG`；ZCode 原生终端调用加旁白后以独立原生步骤交付 `BETA`；主机 MCP bridge 启用并以默认全量工具暴露时得到 `PONG`；以及真实 `read` 工具经主机 MCP bridge 读取探针文件、在独立第 2 步返回 `MCP_READ_OK_7f3a`。真实 Codex app-server 与真实 Claude Code CLI 先各完成一次单步无工具在线 `PONG`，随后各完成一次带原生工具调用和中间旁白的在线回合：工具卡与真实命令输出属于 step 1，最终答复独立 step 2。各次会话绑定与 usage 已核对。这补上了此前只有离线 rig/模拟进程证据的空白。**它不是安装后桌面 GUI 的可视验收**：Electron 渲染、原生折叠外观、右键、取消按钮、右侧面板跳转与只读 child composer 仍未在候选上人工或截图验证。Pi 在线与真实嵌套子代理、取消尾段和其他多步边界未在本次补验。
 
 ## 隔离方式与证据边界
 
@@ -82,15 +82,32 @@ dsh.cmd --profile headless-runtime --patch <claude-overlay.yml> --json --permiss
 |Codex（真实 `codex app-server --stdio`）|exit 0，11392 ms|`session-77ef8d13-780b-40c0-835f-49be2707cb66`|`turn_start → step_start(1) → text:"PONG" → step_end(1) → turn_end(completed) → final:"PONG"`；输入 5241、输出 6、缓存读 12544、总 17791|临时 session 缓存 `binding.engine=codex`、`provider=codex`、`model=gpt-6.1-sol`，lock/lastUsed 同值|
 |Claude（真实 Claude Code CLI）|exit 0，8721 ms|`session-c5d71020-670d-483c-94fa-2537eb5438e9`|同一最小事件序列，`final.text="PONG"`；输入 2、输出 332、缓存写 28824、总 29158|同缓存 `binding.engine=claude-code`、`provider=claude-code`、`model=claude-fable-5-2`，lock/lastUsed 同值|
 
-原始日志 SHA-256：`codex-live.jsonl` = `97658eea12bb79133ecf4bdb619f2da7137359e34119e494237a62f1275b603a`（720 bytes）；`claude-live.jsonl` = `0154ef6f35b6d8f0a51b32736df7961c34b5e5cd712331f7ad6ef5ff09b5abad`（699 bytes）。两次探针的诊断 stderr 均同时出现 ZCode ACP 非致命 auth 警告；所选引擎由各自 session 的 binding 与截然不同的真实 usage 形态核对，仍只证明这两次最小在线响应，不把未运行的高级过程投影记作通过。
+原始日志 SHA-256：`codex-live.jsonl` = `97658eea12bb79133ecf4bdb619f2da7137359e34119e494237a62f1275b603a`（720 bytes）；`claude-live.jsonl` = `0154ef6f35b6d8f0a51b32736df7961c34b5e5cd712331f7ad6ef5ff09b5abad`（699 bytes）。两次探针的诊断 stderr 均同时出现 ZCode ACP 非致命 auth 警告；所选引擎由各自 session 的 binding 与截然不同的真实 usage 形态核对，这两次探针只证明最小在线响应；后续真实多步工具证据单列于第 5 节。
 
 **Pi 尝试（未得到在线回复）。** 同一安装候选按 bundle 静态路由 `pi-deepseek/deepseek-v4-pro` 启动真实 Pi；exit 1、耗时 3089 ms，session `session-36168ba9-5e7a-4fd9-bc15-d68f00568774`。原生事件 `turn_start → step_start → step_end → turn_end(error) → final(text:"")`，错误 `HARNESS_ENGINE_AUTH_REQUIRED: Sign in to the selected provider in Pi and retry.`。这说明安装的 Pi 路径能被候选加载并将认证缺失映射为原生错误，但没有模型回复，不记在线通过。没有读取或代填 Pi 凭据。`pi-live.jsonl` SHA-256 = `3abeaf34f6abbb404ea9572efecc1fd428b5d213196aac596b49dccf3c89da46`（766 bytes）。
+
+### 5. 真实 Codex 与 Claude 的多步工具和旁白
+
+在第 4 节同一安装候选、同一真实 CLI 与已核对会话绑定基础上，再以各自 overlay 开启 `harness.mcp.enabled:true`，发送同一任务：`First, without calling any tool, write exactly this short progress sentence: Checking the Codex probe workspace. Then run the shell command exactly: echo ALPHA. After seeing its output, stop using tools and reply with exactly: BETA.`（Claude 版仅把进度句中的 `Codex` 改为 `Claude`，并点名其 `Bash` 工具）。两次均由引擎真实执行工具并返回命令原输出。
+
+|引擎|退出与耗时|session|step 1|step 2 / usage|
+|---|---|---|---|---|
+|Codex|exit 0，17541 ms|`session-c6563e4d-3656-4fe7-ad9c-4d8e0f3f1019`，binding `engine=codex/provider=codex/model=gpt-6.1-sol`|`step_start(1)` → `tool_call`：`tool=harness_external`、`action=执行命令`、`engine=codex`、`tool=commandExecution`，真实 PowerShell 命令 `echo ALPHA` 与探针 cwd → `tool_result completed`，**result=`ALPHA\r\n`** → `text="Checking the Codex probe workspace."` → `step_end(1)`|`step_start(2)` → `text:"BETA."` → `step_end(2)`；输入 72、输出 7、缓存读 17865、总 17944 → `turn_end(completed)` → `final.text="BETA."`|
+|Claude Code|exit 0，15474 ms|`session-4b7bc697-885e-4147-b8b3-4422f3e868df`，binding `engine=claude-code/provider=claude-code/model=claude-fable-5-2`|`step_start(1)` → `tool_call`：`tool=harness_external`、`action=Bash`、`engine=claude-code`、`tool=Bash`，输入 `command="echo ALPHA"` → `tool_result completed`，**result=`ALPHA`** → `text="Checking the Claude probe workspace."` → `step_end(1)`|`step_start(2)` → `text:"BETA"` → `step_end(2)`；输入 2、输出 5、缓存读 32274、缓存写 170、总 32451 → `turn_end(completed)` → `final.text="BETA"`|
+
+原始日志 SHA-256：`codex-multistep.jsonl` = `52836d416e028e819ff5f12d9a6c09ede49d58946ecf9dd7fb67d70a022ce601`（1487 bytes）；`claude-multistep.jsonl` = `0d4805d83c2b5c88a9e7ed2e4b4d6300fc40a584a23eb913bd6f7d3498e7d48d`（1286 bytes）。
+
+证据意义与边界：
+
+- 两次都是实际安装的 release 候选调用真实 Codex app-server / Claude Code，不是 mock；原生终端工具卡的 `tool_result` 包含真实命令输出 `ALPHA`，不是仅“已完成”占位；中间旁白留在 step 1，最终 `final.text` 仅包含 step 2 的最终响应。真实 Codex 的 commentary 与 final_answer 在此单工具回合被投影到不同原生步骤。
+- 与 ZCode/ACP 类似，headless NDJSON 中 `tool_call`/`tool_result` 在 step 1 的 `text` 之前输出；旁白仍归属中间步骤，没有并入 final。不能据此宣称文本逐 token 实时或 GUI 中工具卡前已显示旁白。
+- Codex 模型实际加了句号，最终为 `BETA.`；报告保留真实文本，不改写成精确 `BETA`。两次主机 MCP 已启用，但模型调用的是 Codex 原生 `commandExecution` 与 Claude 原生 `Bash`，本组未调用主机 MCP 工具，也未触发嵌套子代理、多工具并行、审批、取消或同 task_id 恢复。
 
 ## 环境调整与未闭合项
 
 1. **全新临时 profile 没有用户已保存的模型偏好。** ZCode 当时实时广播的模型值为 `account:bigmodel-individual-coding-plan\GLM-5.3`、`account:bigmodel-individual-coding-plan\GLM-5.3-Flash`、`zcode-bigmodel\glm-5.4`；bundle 静态默认 `zcode-bigmodel\glm-5.3-flash` 不在其中，原样启动由适配器拒绝。探针通过 `--patch` 显式提供实时广播的模型建立路由默认与会话默认，未修改 bundle 默认。coding-plan 路由的一次尝试由外部返回 `provider_not_configured` 认证失败；内置 `glm-5.4` 成功。该现象是本次环境/配置约束，不据此断言真实桌面 profile 的已保存偏好失效。
 2. **MCP bridge 启用已补验通过，但外部 backend 间歇启动失败仍待观察。** 初测两次启用失败已在第 3 节更正：恢复模块后的默认全量暴露与真实主机 `read` 调用均成功。早先失败只在模型选择阶段、尚未执行工具；根因未定，不外推为桌面回归，也不把已完成调用解读为启动稳定性证明。
-3. **Pi 在线与其他高级流程未通过。** Pi 已真实尝试，但所选 bundle provider 在当前环境返回 `HARNESS_ENGINE_AUTH_REQUIRED`，未得到回复；Codex/Claude 只验证真实单步 `PONG`，未在线验证真实 Codex commentary/final 分段或嵌套子线程、Claude forwarded subagent 或同 task_id 恢复、真实取消与尾段、任何引擎的 GUI 子会话导航。
+3. **Pi 在线与其他高级流程未通过。** Pi 已真实尝试，但所选 bundle provider 在当前环境返回 `HARNESS_ENGINE_AUTH_REQUIRED`，未得到回复；Codex/Claude 已补验真实单次工具调用、实际输出与旁白/最终答复分步（第 5 节），仍未在线验证真实 Codex 嵌套子线程、Claude forwarded subagent 或同 task_id 恢复、真实取消与尾段、任何引擎的 GUI 子会话导航。
 4. **未重启运行中的桌面进程。** 该进程是本会话自身宿主，且同一桌面有并行用户活动；README 也说明更新安装产物后须重启桌面才能加载。Windows 拒绝前台激活，未继续向用户会话输入。因此桌面 GUI 五类可视行为仍未验证，未把 headless 证据外推为可视化验收。
 
 ## 后续真实桌面验收清单
