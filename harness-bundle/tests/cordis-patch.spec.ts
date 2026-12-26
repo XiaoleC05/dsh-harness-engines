@@ -6,9 +6,9 @@ function engineModelWindows(patch: string): Record<string, number> {
   const windows: Record<string, number> = {}
   let id: string | undefined
   for (const line of patch.split(/\r?\n/)) {
-    const model = /^ {14}- id: (\S+)\s*$/.exec(line)
+    const model = /^ {14}- id: (?:'([^']+)'|(\S+))\s*$/.exec(line)
     if (model !== null) {
-      id = model[1]
+      id = model[1] ?? model[2]
       continue
     }
     const window = /^ {16}contextWindow: (\d+)\s*$/.exec(line)
@@ -60,7 +60,7 @@ describe('harness bundle routes', () => {
       'gemini-4-carbon': 1_048_576,
       'gemini-4-argon': 1_048_576,
       default: 256_000,
-      'grok-4.7': 256_000,
+      'grok-4.7': 500_000,
       'claude-fable-5-2': 1_000_000,
       'claude-opus-5-5': 1_000_000,
       'claude-sonnet-5-5': 1_000_000,
@@ -76,6 +76,7 @@ describe('harness bundle routes', () => {
       'kimi-code/k3-256k': 262_144,
       'kimi-code/k3.1-pro': 1_048_576,
       'kimi-code/k3.1-pro-highspeed': 1_048_576,
+      'zcode-bigmodel\\glm-5.3-flash': 1_000_000,
     })
   })
 
@@ -159,7 +160,7 @@ describe('harness bundle routes', () => {
       .toMatch(/^ {16}default: true\s*$/mu)
   })
 
-  it('adds ZCode via the third-party ACP adapter with literal env paths and the escaped account model id', () => {
+  it('adds ZCode via the third-party ACP adapter with literal env paths and a cc-switch-only fallback', () => {
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     const rows = patch.split(/^ {4}- id: /mu).slice(1)
     const row = rows.find(item => /^harness-engine-zcode\s*\r?\n/u.test(item))!
@@ -169,6 +170,10 @@ describe('harness bundle routes', () => {
     ]) expect(row).toMatch(new RegExp(`^ {8}${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'mu'))
     expect(row).toContain("args: ['D:/01_DevTools/dsh-engine-clis/zcode-acp/node_modules/acp-extension-zcode/dist/cli.js']")
     expect(row).toMatch(/^ {8}configOptions:\s*\r?\n {10}model: model\s*\r?\n {10}effort: thought\s*$/mu)
+    expect(row).toMatch(/^ {8}modelsFromAcpConfigOptions: true\s*$/mu)
+    expect(row).toMatch(/^ {8}modelCatalogSelectionFile: '~\/\.zcode\/v2\/provider_config\.json'\s*$/mu)
+    expect(row).toMatch(/^ {8}modelCatalogWatchFile: '~\/\.zcode\/v2\/provider_config\.json'\s*$/mu)
+    expect(row).not.toContain('account:bigmodel-individual-coding-plan')
     expect(row).not.toMatch(/^\s+modelArgs:/mu)
     for (const [key, value] of [
       ['ZCODE_BIN', 'D:/01_DevTools/dsh-engine-clis/zcode-cli/glm/zcode.cjs'],
@@ -178,16 +183,17 @@ describe('harness bundle routes', () => {
     expect(row).not.toContain('D:/01_DevTools/ZCode/')
     expect(row).toContain("ZCODE_NODE: 'D:/01_DevTools/nodeJS/node.exe'")
     const modelIds = [...row.matchAll(/^ {14}- id: '([^']+)'\s*$/gmu)].map(match => match[1])
-    expect(modelIds).toEqual(['account:bigmodel-individual-coding-plan\\GLM-5.3'])
+    expect(modelIds).toEqual(['zcode-bigmodel\\glm-5.3-flash'])
     const modelLine = row.split(/\r?\n/u).find(line => /^ {14}- id:/.test(line))!
     expect(modelLine.match(/\\/g)).toHaveLength(1)
     expect(modelLine).not.toContain('\\\\')
-    expect(row).toMatch(/^ {16}name: GLM-5\.3\s*$/mu)
+    expect(row).toMatch(/^ {16}name: glm-5\.3-flash\s*$/mu)
     expect(row).toMatch(/^ {16}default: true\s*$/mu)
-    expect(row).toMatch(/^ {16}efforts: \[low, high, max\]\s*$/mu)
-    expect(row).toMatch(/^ {16}defaultEffort: max\s*$/mu)
+    expect(row).not.toMatch(/^ {16}efforts:/mu)
+    expect(row).not.toMatch(/^ {16}defaultEffort:/mu)
+    // The singleton fallback is the shared policy: all four live configured rows inherit this window through ACP.
+    expect(row).toMatch(/^ {16}contextWindow: 1000000\s*$/mu)
     expect(row).toMatch(/^ {16}inputModalities: \[text, image\]\s*$/mu)
-    expect(row).not.toMatch(/^\s+contextWindow:/mu)
     const withZcodeEnv = rows.filter(item => /^ {14}ZCODE_BIN:/mu.test(item)).map(item => item.split('\n', 1)[0]!.trim())
     expect(withZcodeEnv).toEqual(['harness-engine-zcode'])
     expect(patch.match(/ZCODE_BIN:/gmu)).toHaveLength(1)

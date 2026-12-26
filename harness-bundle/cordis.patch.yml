@@ -74,8 +74,9 @@
                 inputModalities: [text, image]
               - id: grok-4.7
                 name: Grok 4.7
-                # Grok 2.0.21 reports totalContextTokens=256000 as its active window.
-                contextWindow: 256000
+                # Grok 2.0.21 starts at 256000 but advertises contextWindows [256000, 500000] for Grok 4.7.
+                # Show the model's maximum supported window; Auto has only 256000 and Composer 2.5 only 200000.
+                contextWindow: 500000
                 inputModalities: [text, image]
                 efforts: [low, medium, high, xhigh]
                 defaultEffort: high
@@ -284,6 +285,11 @@
           model: model
           effort: thought
         resume: [load]
+        # ZCode exposes live models only through configOptions.model; mirror cc-switch's configured provider models in its
+        # order, never Coding Plan/template defaults, and re-probe whenever cc-switch rewrites provider_config.json.
+        modelsFromAcpConfigOptions: true
+        modelCatalogSelectionFile: '~/.zcode/v2/provider_config.json'
+        modelCatalogWatchFile: '~/.zcode/v2/provider_config.json'
         routes:
           zcode:
             displayName: ZCode
@@ -292,11 +298,13 @@
               ZCODE_NODE: 'D:/01_DevTools/nodeJS/node.exe'
               ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: 'D:/01_DevTools/dsh-engine-clis/zcode-cli/config/provider/zcode-builtin.json'
             models:
-              - id: 'account:bigmodel-individual-coding-plan\GLM-5.3'
-                name: GLM-5.3
+              # The default row is also the policy for every live configOptions row without its own contextWindow.
+              # ZCode declares 1M for glm-5.3.* and provider_config.json does the same for glm-5.4; without this policy
+              # fallback every ZCode GLM model was windowless and DSH showed its 200K default.
+              - id: 'zcode-bigmodel\glm-5.3-flash'
+                name: glm-5.3-flash
                 default: true
-                efforts: [low, high, max]
-                defaultEffort: max
+                contextWindow: 1000000
                 inputModalities: [text, image]
     - id: harness-engine-oh-my-pi
       name: 'dsh-harness-engine-acp'
