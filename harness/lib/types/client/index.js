@@ -19,10 +19,10 @@ export const inject = [
     'layout',
     'locale',
     'remote',
-    'remote.session',
-    'remote.models',
-    'remote.subagents',
-    'remote.agentTeams',
+    'remote:session',
+    'remote:models',
+    'remote:subagents',
+    'remote:agentTeams',
     'sessions',
 ];
 const EMPTY_HOST_ROUTE = {};

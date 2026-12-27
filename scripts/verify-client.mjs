@@ -63,8 +63,8 @@ const activities = new Map()
 let polls = 0
 let processState = { engine: 'Pi', contextUsed: 101, contextWindow: 32000, children: 1, busy: true }
 const services = {
-  remote, 'remote.session': remote.session, 'remote.models': remote.models, 'remote.subagents': remote.subagents,
-  'remote.agentTeams': remote.agentTeams,
+  remote, 'remote:session': remote.session, 'remote:models': remote.models, 'remote:subagents': remote.subagents,
+  'remote:agentTeams': remote.agentTeams,
   sessions: { scope: () => ctx, binding: () => binding, subagentAddress: () => undefined },
   connection: { rpc: { async call(_channel, action) {
     if (action === 'roster') return { ok: true, value: roster }
