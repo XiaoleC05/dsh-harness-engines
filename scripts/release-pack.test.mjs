@@ -93,7 +93,7 @@ test('validateManifest rejects host packages resolved to the repository version'
   )
   assert.throws(
     () => validateManifest('harness', { ...harness, peerDependencies: { ...harness.peerDependencies, 'dsh-harness': `workspace:*` } }, VERSION),
-    /workspace 协议/, 
+    /workspace 协议/,
   )
 })
 
