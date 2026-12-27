@@ -33,6 +33,7 @@ export declare const zh: {
     'team.turnOff': string;
     'team.locked': string;
     'team.failed': string;
+    'team.defaultFailed': string;
     'header.aria': string;
     'error.action': string;
     'panel.title': string;
@@ -604,6 +605,7 @@ export declare const en: {
     'team.turnOff': string;
     'team.locked': string;
     'team.failed': string;
+    'team.defaultFailed': string;
     'header.aria': string;
     'error.action': string;
     'panel.title': string;
