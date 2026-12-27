@@ -23,7 +23,26 @@
 
 六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.5.0-alpha.2；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
 
-六个包均声明 `engines.dsh: ^0.4.0-rc.1`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。手动打包或升级已有桌面 profile 时使用下方的桌面安装与维护命令；发布工具参数见 [docs/RELEASE.md](../../docs/RELEASE.md)。
+## 发布打包
+
+GitHub Release 的六个资产由仓库内脚本从已提交源码生成。发布前在干净、与 `origin/main` 同步的 `main` 上运行：
+
+```powershell
+node scripts/release-pack.mjs --out dist/release
+node --test scripts/release-pack.test.mjs
+```
+
+脚本校验六个包版本一致、`engines` 为 DSH `^0.4.0-rc.1` / Node.js ≥22，并规范化发布 manifest：
+
+- 仓库成员 `dsh-harness`、`dsh-harness-engine-*` 解析为精确的发布版本 `0.5.0-alpha.2`；`harness-bundle` 的五个成员依赖保持 `file:dsh-harness-release/<name>-0.5.0-alpha.2.tgz` 相对路径，`peerDependencies` 为空。
+- 宿主包使用宿主运行时范围：`@deepseek-ai/dsh-*` → `^0.4.0-rc.1`、`@deepseek-ai/cordis` → `^4.2.0`、`@deepseek-ai/schemastery` → `^3.20.0`。源 `dependencies` 中以 `workspace:` 声明的宿主包移入 `peerDependencies`，不再从 registry 拉取。
+- 非 workspace 依赖（`zod`、`@modelcontextprotocol/*`、`@agentclientprotocol/sdk` 等）保持原值留在 `dependencies`。
+- 移除 `scripts`、`devDependencies`、`private`、`peerDependenciesMeta`；`lib` 不含 `.map`/`.tsbuildinfo` 文件；打包前校验归档布局与 manifest，不得出现宿主包被解析为仓库版本。
+- 固定归档条目顺序、权限、mtime 与 gzip 头：同一源码重复运行得到相同的六个 SHA-256。
+
+`dist/` 是本地输出目录（已忽略）；也可把 `--out` 指到临时目录。打包完成后将六个 tgz 上传到 `engines-v<version>` Release。
+
+六个包均声明 `engines.dsh: ^0.4.0-rc.1`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。GitHub Release 资产由[发布打包](#发布打包)脚本生成；手动排查或升级已有桌面 profile 时使用下方的桌面安装与维护命令。
 
 ## 配置
 
