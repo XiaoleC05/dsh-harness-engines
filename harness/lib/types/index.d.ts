@@ -7,7 +7,7 @@
  */
 import { Context, Service, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { EnginePreferences, CustomEngine, NewSessionDefaults } from './preferences.ts';
 import { type SelectionLock } from './records.ts';
@@ -18,6 +18,16 @@ export type * from './types.ts';
 declare module '@deepseek-ai/cordis' {
     interface Context {
         harness: HarnessService;
+    }
+    interface Events {
+        /**
+         * Model selection veto of older Hosts, which dispatched this event before selecting.
+         * DSH 0.4 removed the event and calls `agent.model.select` directly; the guard installed by
+         * `HarnessService` keeps that path locked, and this listener remains only for older Hosts.
+         */
+        'api-session/model-selecting'(agent: Agent, selection: ModelSelection): {
+            reason: string;
+        } | undefined;
     }
 }
 /** A complete model choice in configuration. */

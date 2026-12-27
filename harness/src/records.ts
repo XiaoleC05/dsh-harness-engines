@@ -43,6 +43,8 @@ export interface HarnessEngineRoster {
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
+    /** Bound model selection published by this plugin. DSH 0.4 no longer declares this key. */
+    modelSelectionLock: SelectionLock | null
     /** Engine button roster. Excluded from Session summary payloads. */
     harnessEngines: SessionProjectionSummaryExcluded<HarnessEngineRoster>
   }
