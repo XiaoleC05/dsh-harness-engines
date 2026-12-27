@@ -1,10 +1,12 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.5.0-alpha.1`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.5.0-alpha.2`；版本标题需与 `package.json` 和 tag 精确一致。
 
 ## Unreleased
 
-- **DSH 0.4.0-rc.1 兼容升级**：六个发布包统一声明 `engines.dsh: ^0.4.0-rc.1`（原 `^0.3.0-rc.3`），根 README 兼容声明同步；版本保持 `0.5.0-alpha.1`（六包同版）。已逐项核对 DSH 0.4.0-rc.1 升级指南与宿主源码，行为适配见本节的其余条目。
+## 0.5.0-alpha.2 — 2026-12-28
+
+- **DSH 0.4.0-rc.1 兼容升级与发布版本推进**：六个发布包统一声明 `engines.dsh: ^0.4.0-rc.1`（原 `^0.3.0-rc.3`），根 README 兼容声明同步；六包版本统一从 `0.5.0-alpha.1` 推进到 `0.5.0-alpha.2`（原 `engines-v0.5.0-alpha.1` tag/Release 已被旧兼容版占用，本次发布包含下方 DSH 0.4.0-rc.1 适配）。已逐项核对 DSH 0.4.0-rc.1 升级指南与宿主源码，行为适配见本节的其余条目。
 - **`dsh-harness` 宿主类型与锁定守卫**：在插件自己的 `SessionProjectionMap` 声明中补回 `modelSelectionLock: SelectionLock | null`（DSH 0.4 宿主不再声明该 key），`bindingProjection` 继续注册并向客户端发布锁定视图；在 `@deepseek-ai/cordis` 的 `Events` 本地声明旧宿主事件 `api-session/model-selecting` 的拒绝监听（0.4 已移除该事件，改由 `agent.model.select` 守卫拒绝不同选择）。新增 2 条回归测试：插件自有投影在未锁定/已锁定时分别发布 `null` 与 `{ selection }`；不派发旧事件时 `agent.model.select` 在绑定前可切换、绑定后抛「已锁定」且当前选择不变，旧事件兼容拒绝保留。harness 套件 349 passed / 3 failed（3 个失败为 main 既有 WIP 测试期望，与本次无关），只读 tsc 0 error；详见 PR。
 - **客户端 Cordis 关联服务 key 迁移为冒号**：`harness/src/client/index.ts` 的 `inject` 与 `scripts/verify-client.mjs` 的 mock 服务提供改为 `remote:session`、`remote:models`、`remote:subagents`、`remote:agentTeams`（DSH 0.4 关联子服务新约定；`'remote'` 父服务与 `ctx.remote.*` 属性访问不变，兼容旧宿主）。同步重建 `harness/lib/client.js`。验证：0.4.0-rc.1 的 cordis/client-store/picker 下 `verify-client.mjs` 通过、只读 tsc 0 error、全量测试无新增失败；详见 PR。
 - **协作模式行保存宿主新会话默认值**：插件在模型菜单替换宿主原生条目的「协作模式」行对齐 DSH 0.4：`remote.agentTeams.setEnabled` 成功切换当前会话后，通过宿主 `configForms` 服务对 `agent-team` 表单调用 `set('defaultEnabled', enabled)`，把选择保存为新根会话默认值（重启后仍生效）。`setEnabled` 失败仍返回原错误且不写默认值；`configForms`/表单缺失时保持旧行为；默认值保存返回 false 或拒绝时记录 warning 并返回本地化 `team.defaultFailed` 提示（当前会话切换保持生效）。`scripts/verify-client.mjs` 增加集成断言，覆盖 true/false 写入、表单缺失兼容、false/拒绝告警与 `setEnabled` 失败不写默认值；两个 README 说明该行为及与插件 `harness.config.sessionDefaults` 的关系。验证：在 0.4.0-rc.1 的 cordis/client-store/picker 下 `verify-client.mjs` 退出码 0，只读 tsc 0 error，全量测试 605 passed / 3 failed（3 个为 main 既有 WIP 期望失败）；详见 PR。
