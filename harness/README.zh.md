@@ -63,7 +63,7 @@ Skills 控制台写出不含密钥的 `catalog.json` 快照。文件存在时，
 
 侧栏「引擎」→「引擎与模型」顶部的「新会话默认配置」将默认引擎、模型、推理档位和协作模式保存到 `harness.config.sessionDefaults`。只有新建的空白根会话会应用一次这些默认值：先校验默认模型可用，再设置协作模式并把模型选择记录为会话的初始选择。若默认模型不可用，则两种默认都不应用并记录警告。保存默认配置只影响之后新建的会话，不会同步现有存活或已持久化的空白会话，已有、复用、恢复与已绑定会话均保持不变。默认值不会绑定会话：绑定仍发生在首轮模型步骤或显式点击「锁定当前选择」时，因此带默认值的空白会话仍可修改，完整的作用域内模型目录保持可选。带历史的会话、fork 与子代理不套用默认值。
 
-模型菜单里的「协作模式」行使用 `@deepseek-ai/dsh-client-ui-primitives/client` 的原生 `Switch`（与宿主 TeamModePane 同款 row、Switch、整行点击与 hover 样式），调用 `remote.agentTeams.setEnabled` 直接切换当前会话的智能体团队协作。宿主原生的「智能体团队协作」入口由本插件隐藏。`agentTeam` 或 `modelSelectionLock` 投影缺失（含加载中）时开关禁用并等待；`modelSelectionLock` 未加载时绝不显示为未锁定。会话锁定、保存中或宿主 owner lock 时 Switch 禁用；原因由共享 Tooltip 提供。失败通过宿主 reportFailure 报告。
+模型菜单里的「协作模式」行使用 `@deepseek-ai/dsh-client-ui-primitives/client` 的原生 `Switch`（与宿主 TeamModePane 同款 row、Switch、整行点击与 hover 样式），调用 `remote.agentTeams.setEnabled` 直接切换当前会话的智能体团队协作。宿主原生的「智能体团队协作」入口由本插件隐藏。`agentTeam` 或 `modelSelectionLock` 投影缺失（含加载中）时开关禁用并等待；`modelSelectionLock` 未加载时绝不显示为未锁定。会话锁定、保存中或宿主 owner lock 时 Switch 禁用；原因由共享 Tooltip 提供。失败通过宿主 reportFailure 报告。在 DSH 0.4 中，该行还会通过宿主 `configForms` 服务（`get('agent-team').set('defaultEnabled', enabled)`）把选择保存为 `agent-team.defaultEnabled`，与宿主原生菜单一致，使新建根会话沿用该选择并在重启后仍生效。若宿主未提供 `configForms` 或其 `agent-team` 表单，开关仍只切换当前会话且不报告默认值保存失败；若保存默认值返回 false 或 Promise 拒绝（拒绝会记录 warning），当前会话切换保持生效，并通过同一 reportFailure 路径报告本地化的 `team.defaultFailed` 提示；`setEnabled` 请求失败则报告该错误且不写默认值。本行不写插件自己的 `harness.config.sessionDefaults`；「新会话默认配置」卡片与宿主 `agent-team.defaultEnabled` 是两套独立默认值。
 
 外部引擎绑定的会话仍会读取进程状态用于上下文读数与活动列表；该状态不再写入输入框下方的 dock。读取失败期间上下文占用读数沿用最近有效值，成功读到无进程时回退到宿主读数。
 

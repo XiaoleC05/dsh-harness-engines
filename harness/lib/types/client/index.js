@@ -103,7 +103,16 @@ export function apply(ctx) {
     };
     const setTeamMode = async (sessionId, enabled) => {
         const response = await ctx.remote.agentTeams.setEnabled(sessionId, enabled);
-        return response.ok ? null : response.error.message;
+        if (!response.ok)
+            return response.error.message;
+        // DSH 0.4's native row also saves the choice as the default for new root Sessions.
+        const forms = ctx.get('configForms');
+        const settings = forms?.get?.('agent-team');
+        const saved = await settings?.set('defaultEnabled', enabled).catch((error) => {
+            ctx.logger.warn(error);
+            return false;
+        });
+        return saved === false ? ctx.locale.bind(NS)('team.defaultFailed') : null;
     };
     ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
         name: 'conversation.input.model.options',

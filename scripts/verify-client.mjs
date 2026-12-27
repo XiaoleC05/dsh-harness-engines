@@ -50,11 +50,16 @@ const session = { ...createSnapshotStore({ running: false, blank: true }), proje
 const binding = { sessionId: 'test', ctx, session }
 const selected = []
 const teamCalls = []
+const teamDefaultCalls = []
+const teamFormRequests = []
+let teamEnabledResponse = { ok: true }
+let teamDefaultResult = true
+let teamFormsAvailable = true
 const remote = {
   $on: () => () => {},
   models: { catalog: async () => ({ ok: true, value: { groups, failures: [] } }) },
   session: { selectModel: async payload => { selected.push(payload); return { ok: true } } },
-  agentTeams: { setEnabled: async (sessionId, enabled) => { teamCalls.push([sessionId, enabled]); return { ok: true } } },
+  agentTeams: { setEnabled: async (sessionId, enabled) => { teamCalls.push([sessionId, enabled]); return teamEnabledResponse } },
   subagents: {},
 }
 const commands = new Map()
@@ -65,6 +70,19 @@ let processState = { engine: 'Pi', contextUsed: 101, contextWindow: 32000, child
 const services = {
   remote, 'remote:session': remote.session, 'remote:models': remote.models, 'remote:subagents': remote.subagents,
   'remote:agentTeams': remote.agentTeams,
+  configForms: {
+    get: entryId => {
+      teamFormRequests.push(entryId)
+      if (!teamFormsAvailable || entryId !== 'agent-team') return undefined
+      return {
+        set: async (field, value) => {
+          teamDefaultCalls.push([field, value])
+          if (teamDefaultResult instanceof Error) throw teamDefaultResult
+          return teamDefaultResult
+        },
+      }
+    },
+  },
   sessions: { scope: () => ctx, binding: () => binding, subagentAddress: () => undefined },
   connection: { rpc: { async call(_channel, action) {
     if (action === 'roster') return { ok: true, value: roster }
@@ -89,8 +107,35 @@ try {
   assert.ok(teamSlot, '协作模式行没有注册到模型/引擎选择列表')
   assert.equal(slots.has('conversation.composer.dock'), false, '协作模式不应再放到底部状态栏')
   const teamFace = teamSlot.inject('test')
-  await teamFace.setTeamMode(true)
+  assert.equal(await teamFace.setTeamMode(true), null)
   assert.deepEqual(teamCalls, [['test', true]])
+  assert.deepEqual(teamFormRequests, ['agent-team'])
+  assert.deepEqual(teamDefaultCalls, [['defaultEnabled', true]])
+  assert.equal(await teamFace.setTeamMode(false), null)
+  assert.deepEqual(teamCalls, [['test', true], ['test', false]])
+  assert.deepEqual(teamDefaultCalls, [['defaultEnabled', true], ['defaultEnabled', false]])
+  teamFormsAvailable = false
+  assert.equal(await teamFace.setTeamMode(true), null)
+  assert.deepEqual(teamCalls.at(-1), ['test', true])
+  assert.deepEqual(teamDefaultCalls, [['defaultEnabled', true], ['defaultEnabled', false]])
+  teamFormsAvailable = true
+  teamDefaultResult = false
+  assert.equal(await teamFace.setTeamMode(true), 'team.defaultFailed')
+  assert.deepEqual(teamCalls.at(-1), ['test', true])
+  assert.deepEqual(teamDefaultCalls.at(-1), ['defaultEnabled', true])
+  teamDefaultResult = new Error('settings unavailable')
+  assert.equal(await teamFace.setTeamMode(false), 'team.defaultFailed')
+  assert.deepEqual(teamCalls.at(-1), ['test', false])
+  assert.deepEqual(teamDefaultCalls.at(-1), ['defaultEnabled', false])
+  teamDefaultResult = true
+  teamEnabledResponse = { ok: false, error: { message: 'locked' } }
+  const defaultWritesBeforeRefusal = teamDefaultCalls.length
+  const formRequestsBeforeRefusal = teamFormRequests.length
+  assert.equal(await teamFace.setTeamMode(true), 'locked')
+  assert.deepEqual(teamCalls.at(-1), ['test', true])
+  assert.equal(teamDefaultCalls.length, defaultWritesBeforeRefusal)
+  assert.equal(teamFormRequests.length, formRequestsBeforeRefusal)
+  teamEnabledResponse = { ok: true }
   assert.ok(slots.has('harness.panel'), '引擎控制台槽没有注册')
   assert.ok(slots.has('conversation.input.model.options'), '引擎菜单行没有注册')
   const toolview = slots.get('tool.call.toolview')
