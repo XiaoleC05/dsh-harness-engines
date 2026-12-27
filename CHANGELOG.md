@@ -5,6 +5,7 @@
 ## Unreleased
 
 - **DSH 0.4.0-rc.1 兼容升级**：六个发布包统一声明 `engines.dsh: ^0.4.0-rc.1`（原 `^0.3.0-rc.3`），根 README 兼容声明同步；版本保持 `0.5.0-alpha.1`（六包同版）。已逐项核对 DSH 0.4.0-rc.1 升级指南与宿主源码，行为适配见本节的其余条目。
+- **`dsh-harness` 宿主类型与锁定守卫**：在插件自己的 `SessionProjectionMap` 声明中补回 `modelSelectionLock: SelectionLock | null`（DSH 0.4 宿主不再声明该 key），`bindingProjection` 继续注册并向客户端发布锁定视图；在 `@deepseek-ai/cordis` 的 `Events` 本地声明旧宿主事件 `api-session/model-selecting` 的拒绝监听（0.4 已移除该事件，改由 `agent.model.select` 守卫拒绝不同选择）。新增 2 条回归测试：插件自有投影在未锁定/已锁定时分别发布 `null` 与 `{ selection }`；不派发旧事件时 `agent.model.select` 在绑定前可切换、绑定后抛「已锁定」且当前选择不变，旧事件兼容拒绝保留。harness 套件 349 passed / 3 failed（3 个失败为 main 既有 WIP 测试期望，与本次无关），只读 tsc 0 error；详见 PR。
 
 ## 0.5.0-alpha.1 — 2026-12-26
 

@@ -72,9 +72,9 @@ Skills 控制台写出不含密钥的 `catalog.json` 快照。文件存在时，
 每个会话的第一个模型步骤，或用户通过引擎面板的「锁定当前选择」显式确认，都会追加同一条 `plugin:harness/bound` 记录，包含引擎、preset、提供方、模型和显式推理强度；宿主提供可读的 Agent Teams 状态时，还会记录可选的 `collaboration` 快照。快照出现前写入的旧记录仍有效；它们保留旧守卫行为，但无法校验后续协作漂移。显式锁定通过 `/harness-settings` 的 `lock` 操作提交，要求请求路由与 `agent.model.current()` 一致且可用；重复锁定同一路由保持幂等。preset 注册表本身已在首轮之后拒绝更换 preset。本服务增加模型锁定：
 
 - provider、model 或推理强度与绑定不同的模型步骤会在 `step/start` 之前以 `HARNESS_MODEL_LOCKED` 失败；Agent 循环把已领取的输入退回 inbox，因此消息保留下来，可在绑定的模型下重试。
-- Host 直接调用 `agent.model.select` 时由插件守卫拒绝不同的选择并抛出 `HARNESS_MODEL_LOCKED`；旧版 Host 的 `api-session/model-selecting` 事件也保留拒绝逻辑。原生 Web 模型菜单仍可打开，但不会记录不同的路由。
+- Host 直接调用 `agent.model.select` 时由插件守卫拒绝不同的选择并抛出 `HARNESS_MODEL_LOCKED`。DSH 0.4 已移除 `api-session/model-selecting` 事件并改走这一直接调用；监听仅为旧版 Host 保留，旧版派发该事件时仍会拒绝。原生 Web 模型菜单仍可打开，但不会记录不同的路由。
 - 绑定后协作模式也锁定：`agentTeams.setEnabled` 对与 `collaboration` 快照不同（旧记录则与当前实际状态不同）的目标以 `HARNESS_CONFIG_LOCKED` 拒绝，不追加新的 `team/mode`。绑定后每个被接纳的 pre-step 都会比较实际协作状态与快照；发现漂移时在任何模型请求运行前以 `HARNESS_CONFIG_LOCKED` 失败，读不到状态也 fail-closed。这能捕获绕过受守卫服务的直接 `team/mode` 写入。
-- `modelSelectionLock` 投影携带已绑定的选择；本插件的引擎行、引擎面板与协作按钮读取该投影并禁用修改。该投影为 undefined 时这些控件显示等待状态且不允许操作；只有明确加载出的 `null` 选择才表示未锁定。模型菜单与 /model 在锁定时仍显示完整的作用域内目录，把绑定路由标为当前选择，同时拒绝切换。DSH 0.3.0-rc.3 的原生 Web 菜单不读取该投影，因此不要通过改写 `app.asar` 禁用原生菜单：宿主升级会覆盖补丁，且不同版本通常不兼容。要把宿主原生选择器也完全锁定，需要宿主公开 per-session model-lock provider。
+- `modelSelectionLock` 投影携带已绑定的选择；本插件的引擎行、引擎面板与协作按钮读取该投影并禁用修改。DSH 0.4 不再声明该 key，插件改为在自身的投影表中声明并由 `bindingProjection` 发布。该投影为 undefined 时这些控件显示等待状态且不允许操作；只有明确加载出的 `null` 选择才表示未锁定。模型菜单与 /model 在锁定时仍显示完整的作用域内目录，把绑定路由标为当前选择，同时拒绝切换。DSH 0.4.0-rc.1 的原生 Web 菜单同样不读取本插件的该投影，因此不要通过改写 `app.asar` 禁用原生菜单：宿主升级会覆盖补丁，且不同版本通常不兼容。要把宿主原生选择器也完全锁定，需要宿主公开 per-session model-lock provider。
 
 未配置新会话默认模型时，请在首轮之前于输入框旁的模型菜单选择本会话的模型。侧栏「引擎」打开独立的全局控制台，可查看全部会话的活跃任务、引擎健康与最近调用，并保存全局引擎默认模型、空闲释放时间和外部模型设置到当前 profile；它不会改动任何当前会话。「诊断与运维」必须先显式选择目标会话。恢复会话时会从日志中还原绑定，编辑默认值不会改变已有绑定。控制台显示本机 CC Switch 供应商，可打开桌面应用切换。
 

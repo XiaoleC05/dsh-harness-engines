@@ -414,6 +414,32 @@ describe('harness binding', () => {
     expect(ctx.bail('api-session/model-selecting', agent, { provider: 'beta', model: 'b' })).toBeUndefined()
   })
 
+  it('publishes the plugin-owned modelSelectionLock projection on DSH 0.4', async () => {
+    const { ctx } = await harness()
+    const agent = await agentOn(ctx, 'projection-lock', 'standard', 'alpha', 'a')
+    // DSH 0.4 no longer declares this key in its host projection map; the plugin registers and publishes it.
+    expect(ctx.sessionProjections.getProjections(agent.session).values.modelSelectionLock).toBeNull()
+    await send(agent, 'hello')
+    expect(ctx.sessionProjections.getProjections(agent.session).values.modelSelectionLock).toEqual({
+      selection: { provider: 'alpha', model: 'a' },
+    })
+  })
+
+  it('enforces the model lock through agent.model.select when the host does not emit api-session/model-selecting', async () => {
+    const { ctx } = await harness()
+    const agent = await agentOn(ctx, 'guard-only-lock', 'standard', 'alpha', 'a')
+    expect(() => agent.model.select({ provider: 'beta', model: 'b' })).not.toThrow()
+    expect(agent.model.current()).toMatchObject({ provider: 'beta', model: 'b' })
+    await send(agent, 'hello')
+    expect(ctx.harness.bindingOf(agent.session)).toEqual({ engine: 'deepseek-harness', preset: 'standard', provider: 'beta', model: 'b' })
+    // The 0.4 Host calls agent.model.select directly; no api-session/model-selecting event is dispatched.
+    expect(() => agent.model.select({ provider: 'alpha', model: 'a' })).toThrow('已锁定')
+    expect(agent.model.current()).toMatchObject({ provider: 'beta', model: 'b' })
+    // Older Hosts still dispatch the removed event, which keeps its refusal.
+    expect(ctx.bail('api-session/model-selecting', agent, { provider: 'alpha', model: 'a' }))
+      .toEqual({ reason: expect.stringContaining('已锁定为 DeepSeek Harness · beta/b') })
+  })
+
   it('explicitly locks the current selection before the first step and keeps the existing guards', async () => {
     const { ctx } = await harness()
     const modes = new WeakMap<Agent, boolean>()

@@ -55,6 +55,15 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     harness: HarnessService
   }
+
+  interface Events {
+    /**
+     * Model selection veto of older Hosts, which dispatched this event before selecting.
+     * DSH 0.4 removed the event and calls `agent.model.select` directly; the guard installed by
+     * `HarnessService` keeps that path locked, and this listener remains only for older Hosts.
+     */
+    'api-session/model-selecting'(agent: Agent, selection: ModelSelection): { reason: string } | undefined
+  }
 }
 
 /** Engine identity recorded for Sessions whose model steps run on the native Agent loop. */
