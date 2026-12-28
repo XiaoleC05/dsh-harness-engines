@@ -71,6 +71,277 @@ var AcpTurnNarrative = class {
 	}
 };
 //#endregion
+//#region lib/types/subagent-tracker.js
+/** Settled dispatches kept beyond the active rows, matching the native engines' recent window. */
+const RECENT_LIMIT = 8;
+/** Longest child prompt or report text carried into the read-only child log. */
+const CHILD_TEXT_CLIP = 64e3;
+/** A `lody.task` epoch-seconds reading below this cannot be a real timestamp (before 2001-09). */
+const MIN_EPOCH_SECONDS = 1e9;
+/** Safe short engine-supplied names: letters, numbers, spaces, and a little punctuation. */
+const SAFE_LABEL = /^[\p{L}\p{N}_.: -]{1,64}$/u;
+function recordOf(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value) ? value : void 0;
+}
+function text$1(value) {
+	return typeof value === "string" && value.trim().length > 0 ? value : void 0;
+}
+function count(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
+}
+/** Wire epoch-seconds (the adapter normalizes ISO and millisecond sources) onto epoch milliseconds. */
+function epochMs(value) {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_EPOCH_SECONDS) return void 0;
+	return Math.floor(value * 1e3);
+}
+function label(value) {
+	const candidate = text$1(value)?.trim();
+	return candidate !== void 0 && SAFE_LABEL.test(candidate) ? candidate : void 0;
+}
+/** First non-blank line of a bounded text, for name candidates taken from prompts or titles. */
+function firstLine(value) {
+	const line = text$1(value)?.split(/\r?\n/u).map((part) => part.trim()).find(Boolean);
+	return line === void 0 ? void 0 : line;
+}
+function clipped(textValue) {
+	return textValue.length <= CHILD_TEXT_CLIP ? textValue : `${textValue.slice(0, CHILD_TEXT_CLIP)}…[已截断 ${textValue.length - CHILD_TEXT_CLIP} 字符]`;
+}
+function finished(status) {
+	return status === "completed" || status === "failed" || status === "stopped";
+}
+/** The adapter's own dispatch badge: a result metadata record needs one recognized field. */
+function isDispatchResult(value) {
+	const record = recordOf(value);
+	return record?.agentId !== void 0 || record?.tokens !== void 0;
+}
+/** The real brief handed to the child, from the dispatch input's own fields in adapter order. */
+function childPromptOf(input) {
+	const record = recordOf(input);
+	const candidate = record === void 0 ? void 0 : text$1(record.prompt) ?? text$1(record.task) ?? text$1(record.description);
+	return candidate === void 0 ? void 0 : clipped(candidate);
+}
+/** Strip the adapter's dispatch footer markers (`agentId:` line, `<usage>` blocks) from a result text. */
+function cleanResultText(value) {
+	return value.replace(/<usage>[\s\S]*?<\/usage>/gu, "").split(/\r?\n/u).filter((line) => !/^\s*agentId:\s*agent_[A-Za-z0-9-]+/u.test(line)).join("\n").trim();
+}
+/** The child's final report, from the terminal update's raw output or text content blocks. */
+function resultTextOf(update) {
+	const raw = update.rawOutput;
+	if (typeof raw === "string") return cleanResultText(raw);
+	const rawRecord = recordOf(raw);
+	if (typeof rawRecord?.content === "string") return cleanResultText(rawRecord.content);
+	const content = update.content;
+	if (!Array.isArray(content)) return void 0;
+	const parts = [];
+	for (const item of content) {
+		const block = recordOf(recordOf(item)?.content);
+		if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) parts.push(block.text);
+	}
+	return parts.length > 0 ? cleanResultText(parts.join("\n")) : void 0;
+}
+/**
+* Read-only subagent tracking for one ACP conversation. Feed every tool-call session update to
+* {@link observe}; read the parent rows from {@link snapshot} and forward {@link subscribe} events
+* to the host's subagent-session channel. Unknown update shapes, unmarked ordinary tools, and late
+* updates of a settled dispatch are ignored, so tracking never breaks the turn stream.
+*/
+var AcpSubagents = class {
+	now;
+	onListenerError;
+	dispatches = /* @__PURE__ */ new Map();
+	listeners = /* @__PURE__ */ new Set();
+	/**
+	* @param now - clock for snapshot timestamps.
+	* @param onListenerError - receives an observer failure; tracking continues regardless.
+	*/
+	constructor(now = Date.now, onListenerError) {
+		this.now = now;
+		this.onListenerError = onListenerError;
+	}
+	/** Active dispatches first, then the most recent settled ones, both in observation order. */
+	snapshot() {
+		const active = [];
+		const recent = [];
+		for (const [id, dispatch] of this.dispatches) {
+			const row = {
+				id,
+				status: dispatch.status,
+				...dispatch.name === void 0 ? {} : { name: dispatch.name },
+				...dispatch.role === void 0 ? {} : { role: dispatch.role },
+				...dispatch.startedAt === void 0 ? {} : { startedAt: dispatch.startedAt },
+				...dispatch.finishedAt === void 0 ? {} : { finishedAt: dispatch.finishedAt },
+				...dispatch.durationMs === void 0 ? {} : { durationMs: dispatch.durationMs },
+				...dispatch.tokens === void 0 ? {} : { tokens: dispatch.tokens },
+				...dispatch.background === void 0 ? {} : { background: dispatch.background }
+			};
+			(finished(dispatch.status) ? recent : active).push(row);
+		}
+		return [...active, ...recent];
+	}
+	/**
+	* Subscribe to read-only child transcript events, delivered synchronously in protocol order.
+	* @param listener - called for each child start, prompt, report text, and terminal event.
+	* @returns an unsubscribe function; a released listener receives nothing further.
+	*/
+	subscribe(listener) {
+		this.listeners.add(listener);
+		return () => {
+			this.listeners.delete(listener);
+		};
+	}
+	publish(event) {
+		for (const listener of [...this.listeners]) try {
+			listener(event);
+		} catch (error) {
+			this.onListenerError?.(error);
+		}
+	}
+	/** Announce a dispatch before its first content, carrying only coarse metadata. */
+	announce(id, dispatch) {
+		if (dispatch.announced) return;
+		dispatch.announced = true;
+		this.publish({
+			kind: "start",
+			subagentId: id,
+			...dispatch.name === void 0 ? {} : { name: dispatch.name },
+			...dispatch.role === void 0 ? {} : { role: dispatch.role },
+			...dispatch.startedAt === void 0 ? {} : { startedAt: dispatch.startedAt }
+		});
+	}
+	/** Emit one observed prompt ahead of the dispatch's content; it never repeats within a flight. */
+	emitPrompt(id, dispatch) {
+		if (dispatch.promptSent || dispatch.prompt === void 0) return;
+		dispatch.promptSent = true;
+		this.publish({
+			kind: "prompt",
+			subagentId: id,
+			text: dispatch.prompt
+		});
+	}
+	/**
+	* Feed one session update from the conversation's notification stream. Only `tool_call` and
+	* `tool_call_update` notifications carrying a real dispatch marker are tracked; every other
+	* update kind and every unmarked ordinary tool call is ignored.
+	*/
+	observe(update) {
+		const record = recordOf(update);
+		if (record === void 0) return;
+		const kind = record.sessionUpdate;
+		if (kind !== "tool_call" && kind !== "tool_call_update") return;
+		const id = text$1(record.toolCallId);
+		if (id === void 0) return;
+		const meta = recordOf(record._meta);
+		const task = recordOf(recordOf(meta?.lody)?.task);
+		const badge = meta?.subagent;
+		if (task?.kind !== "subagent" && badge !== true && !isDispatchResult(badge)) return;
+		const known = this.dispatches.get(id);
+		const created = known === void 0;
+		const dispatch = known ?? {
+			status: kind === "tool_call" ? "starting" : "running",
+			announced: false,
+			promptSent: false,
+			answered: false,
+			sealed: false
+		};
+		if (dispatch.sealed) return;
+		const input = recordOf(record.rawInput);
+		if (dispatch.name === void 0) dispatch.name = label(input?.description) ?? label(input?.name) ?? label(task?.description) ?? label(firstLine(record.title));
+		if (dispatch.role === void 0) dispatch.role = label(input?.subagent_type) ?? label(input?.agent_type) ?? label(input?.subagentType);
+		if (dispatch.prompt === void 0) dispatch.prompt = childPromptOf(input);
+		if (recordOf(meta?.backgroundTask) !== void 0) dispatch.background = true;
+		if (recordOf(badge)?.background === true) dispatch.background = true;
+		const usage = recordOf(task?.usage);
+		const tokens = count(recordOf(badge)?.tokens) ?? count(usage?.totalTokens);
+		if (tokens !== void 0) dispatch.tokens = tokens;
+		const reportedDuration = count(recordOf(badge)?.durationMs) ?? count(usage?.durationMs);
+		if (reportedDuration !== void 0 && reportedDuration >= 0) dispatch.durationMs = reportedDuration;
+		const status = dispatchStatus(meta, record.status, kind);
+		if (status !== void 0) dispatch.status = status;
+		if (dispatch.startedAt === void 0) dispatch.startedAt = epochMs(task?.startedAtEpochSeconds) ?? (created ? this.now() : void 0);
+		const terminal = finished(dispatch.status);
+		this.dispatches.delete(id);
+		this.dispatches.set(id, dispatch);
+		this.announce(id, dispatch);
+		this.emitPrompt(id, dispatch);
+		if (!terminal) return;
+		if (!dispatch.answered) {
+			const report = resultTextOf(record) ?? text$1(task?.summary);
+			if (report !== void 0 && report.length > 0) {
+				dispatch.answered = true;
+				this.publish({
+					kind: "text",
+					subagentId: id,
+					text: clipped(report),
+					phase: "answer"
+				});
+			}
+		}
+		if (dispatch.finishedAt === void 0) dispatch.finishedAt = epochMs(task?.endedAtEpochSeconds) ?? this.now();
+		if (dispatch.durationMs === void 0 && dispatch.startedAt !== void 0) dispatch.durationMs = Math.max(0, dispatch.finishedAt - dispatch.startedAt);
+		dispatch.sealed = true;
+		this.publish({
+			kind: "end",
+			subagentId: id,
+			status: dispatch.status === "completed" ? "completed" : dispatch.status === "failed" ? "failed" : "stopped",
+			finishedAt: dispatch.finishedAt,
+			...dispatch.durationMs === void 0 ? {} : { durationMs: dispatch.durationMs },
+			...dispatch.tokens === void 0 ? {} : { tokens: dispatch.tokens }
+		});
+		this.trim();
+	}
+	/**
+	* The conversation's process or connection ended: every still-running dispatch is stopped and its
+	* transcript is sealed. Settled dispatches keep their status.
+	*/
+	settle() {
+		for (const [id, dispatch] of [...this.dispatches]) {
+			if (finished(dispatch.status)) continue;
+			dispatch.status = "stopped";
+			dispatch.finishedAt = dispatch.finishedAt ?? this.now();
+			if (dispatch.durationMs === void 0 && dispatch.startedAt !== void 0) dispatch.durationMs = Math.max(0, dispatch.finishedAt - dispatch.startedAt);
+			this.announce(id, dispatch);
+			this.emitPrompt(id, dispatch);
+			dispatch.sealed = true;
+			this.publish({
+				kind: "end",
+				subagentId: id,
+				status: "stopped",
+				finishedAt: dispatch.finishedAt,
+				...dispatch.durationMs === void 0 ? {} : { durationMs: dispatch.durationMs }
+			});
+		}
+	}
+	/** Keep the recent window bounded; the oldest settled dispatch row drops out of the snapshot. */
+	trim() {
+		if (this.dispatches.size <= RECENT_LIMIT) return;
+		const settled = [...this.dispatches].filter(([, dispatch]) => finished(dispatch.status));
+		if (settled.length > RECENT_LIMIT) this.dispatches.delete(settled[0][0]);
+	}
+};
+/** Map one dispatch update's status spellings onto the snapshot status; unknown spellings change nothing. */
+function dispatchStatus(meta, wire, kind) {
+	if (recordOf(meta?.backgroundTask)?.cancelled === true) return "stopped";
+	const lodyStatus = recordOf(recordOf(meta?.lody)?.task)?.status;
+	const fromTask = taskStatus(lodyStatus);
+	if (fromTask !== void 0) return fromTask;
+	if (typeof wire === "string") switch (wire) {
+		case "pending": return "starting";
+		case "in_progress": return "running";
+		case "completed": return "completed";
+		case "failed": return "failed";
+	}
+	return kind === "tool_call" ? "starting" : void 0;
+}
+function taskStatus(value) {
+	switch (value) {
+		case "pending": return "starting";
+		case "in_progress": return "running";
+		case "completed": return "completed";
+		case "failed": return "failed";
+		default: return;
+	}
+}
+//#endregion
 //#region lib/types/conversation.js
 /**
 * One Session's persistent ACP conversation: a long-lived agent process, one ACP session created or resumed when the
@@ -709,6 +980,7 @@ async function openAcpConversation(spec, request) {
 		}
 	};
 	let sessionCost = request.resume ? void 0 : 0;
+	const subagents = new AcpSubagents();
 	const receiveModes = (options, legacy) => {
 		const selector = options?.find((option) => option.category === "mode" && option.type === "select");
 		if (selector?.type === "select") {
@@ -778,6 +1050,7 @@ async function openAcpConversation(spec, request) {
 			if (turn !== void 0 && isToolCallTerminal(turn.request, update.toolCallId)) return Promise.resolve();
 			if (update.status === "completed" || update.status === "failed") executions.delete(update.toolCallId);
 			else if (turn !== void 0 && update.kind === "execute") executions.add(update.toolCallId);
+			subagents.observe(update);
 		}
 		if (turn !== void 0) forwardUpdate(update, turn.request);
 		return Promise.resolve();
@@ -793,6 +1066,7 @@ async function openAcpConversation(spec, request) {
 	const agent = connection.agent;
 	let disposal;
 	const close = () => disposal ??= (async () => {
+		subagents.settle();
 		connection.close();
 		child.stdin?.end();
 		let quiescent = false;
@@ -1119,6 +1393,10 @@ async function openAcpConversation(spec, request) {
 		get childCount() {
 			return executions.size;
 		},
+		get subagents() {
+			return subagents.snapshot();
+		},
+		observeSubagentSessions: (listener) => subagents.subscribe(listener),
 		get contextUsed() {
 			return occupancy?.used ?? lastPromptUsed;
 		},

@@ -40,6 +40,7 @@ import type {
 } from 'dsh-harness'
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { AcpTurnNarrative, type AcpNarrativeSegment } from './narrative.ts'
+import { AcpSubagents } from './subagent-tracker.ts'
 
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
@@ -803,6 +804,7 @@ export async function openAcpConversation(
     try { spec.onModelReceipt?.(receipt) } catch (error: unknown) { spec.warn(`${spec.displayName} model receipt observer failed`, error) }
   }
   let sessionCost: number | undefined = request.resume ? undefined : 0
+  const subagents = new AcpSubagents()
   const receiveModes = (options?: SessionConfigOption[] | null, legacy?: SessionModeState | null): void => {
     const selector = options?.find(option => option.category === 'mode' && option.type === 'select')
     if (selector?.type === 'select') {
@@ -878,6 +880,8 @@ export async function openAcpConversation(
         if (turn !== undefined && isToolCallTerminal(turn.request, update.toolCallId)) return Promise.resolve()
         if (update.status === 'completed' || update.status === 'failed') executions.delete(update.toolCallId)
         else if (turn !== undefined && update.kind === 'execute') executions.add(update.toolCallId)
+        // Agent/Task dispatches carry _meta.subagent markers; feed every live update so the tracker sees both ends.
+        subagents.observe(update)
       }
       if (turn !== undefined) forwardUpdate(update, turn.request)
       return Promise.resolve()
@@ -898,6 +902,7 @@ export async function openAcpConversation(
 
   let disposal: Promise<void> | undefined
   const close = (): Promise<void> => (disposal ??= (async () => {
+    subagents.settle()
     connection.close()
     child.stdin?.end()
     let quiescent = false
@@ -1175,6 +1180,8 @@ export async function openAcpConversation(
     get mode() { return mode },
     get modes() { return modes },
     get childCount() { return executions.size },
+    get subagents() { return subagents.snapshot() },
+    observeSubagentSessions: listener => subagents.subscribe(listener),
     get contextUsed() { return occupancy?.used ?? lastPromptUsed },
     get contextWindow() { return occupancy?.size },
     get modelReceipt() { return modelReceipt },

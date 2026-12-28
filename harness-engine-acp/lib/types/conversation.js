@@ -8,6 +8,7 @@ import { client as createAcpClientApp, methods, ndJsonStream, PROTOCOL_VERSION, 
 import { HarnessError } from '@deepseek-ai/dsh-error';
 import { z } from 'zod';
 import { AcpTurnNarrative } from "./narrative.js";
+import { AcpSubagents } from "./subagent-tracker.js";
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
  * `dsh-harness` at runtime; installed hosts load that plugin by file path.
@@ -698,6 +699,7 @@ export async function openAcpConversation(spec, request) {
         }
     };
     let sessionCost = request.resume ? undefined : 0;
+    const subagents = new AcpSubagents();
     const receiveModes = (options, legacy) => {
         const selector = options?.find(option => option.category === 'mode' && option.type === 'select');
         if (selector?.type === 'select') {
@@ -782,6 +784,8 @@ export async function openAcpConversation(spec, request) {
                 executions.delete(update.toolCallId);
             else if (turn !== undefined && update.kind === 'execute')
                 executions.add(update.toolCallId);
+            // Agent/Task dispatches carry _meta.subagent markers; feed every live update so the tracker sees both ends.
+            subagents.observe(update);
         }
         if (turn !== undefined)
             forwardUpdate(update, turn.request);
@@ -800,6 +804,7 @@ export async function openAcpConversation(spec, request) {
     const agent = connection.agent;
     let disposal;
     const close = () => (disposal ??= (async () => {
+        subagents.settle();
         connection.close();
         child.stdin?.end();
         let quiescent = false;
@@ -1106,6 +1111,8 @@ export async function openAcpConversation(spec, request) {
         get mode() { return mode; },
         get modes() { return modes; },
         get childCount() { return executions.size; },
+        get subagents() { return subagents.snapshot(); },
+        observeSubagentSessions: listener => subagents.subscribe(listener),
         get contextUsed() { return occupancy?.used ?? lastPromptUsed; },
         get contextWindow() { return occupancy?.size; },
         get modelReceipt() { return modelReceipt; },

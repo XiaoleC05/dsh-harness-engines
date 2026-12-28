@@ -54,6 +54,8 @@ With the default partial-message stream enabled, each top-level `message_start �
 
 If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine closes the process. The next turn resumes the recorded conversation.
 
+Subagent Task runs that the CLI reports (`parent_tool_use_id` sidechains) appear in the Session's native 子智能体 section, each with its own read-only child transcript; the parent rows carry only coarse metadata, and child prompts, words, and tool activity never enter the parent body.
+
 An optional `auxiliaryRoute: { provider, model }` selects the native route for Session titles, compaction, and plugin auxiliary calls. When omitted, the Harness selects the host's native model; these calls neither start nor occupy the Claude CLI process.
 
 -----

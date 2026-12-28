@@ -93,6 +93,8 @@ ZCode can report the CLI's initial 200K placeholder in `usage_update.size`. When
 
 The first step of a Session starts the agent, initializes ACP without client file or terminal capabilities, creates an ACP session in the Session's directory, and applies the model and effort. Each step preserves the order of text and supported image blocks. Agent message chunks become answer text, thought chunks become reasoning, and tool calls are recorded live as native tool-card events (`harness_external`; bridged `dsh.*` tools keep their own names). Context occupancy uses the agent's `usage_update`; without that notification it uses the latest single-call response usage (uncached input + cache reads + cache writes, excluding output). Grok 2.x places usage in the private `_meta.usage` of the `session/prompt` response: a single-call reading is normalized for both occupancy and charges, while a `modelCalls > 1` turn aggregate is used only for charges and never as the latest call or occupancy. Occupancy stays absent there so the Host estimate applies. A permission request is answered by the harness policy; `allow` and `reject` select the agent's one-time option, and cancel if that option is unavailable.
 
+ZCode dispatches reach the Session's native 子智能体 section: Agent/Task dispatch cards marked by the third-party adapter (`_meta.lody.task` with `kind: "subagent"`, plus `_meta.subagent` result metadata) are turned by `src/subagent-tracker.ts` into a dispatch row with its own read-only child transcript (the dispatch prompt and the final report). Agents that never mark a dispatch — and unmarked ordinary tool calls — produce no rows, and streamed child words, reasoning, or per-child tool cards do not exist on the ACP stream.
+
 If the model selector offers an exact `<model>-<effort>` variant and there is no separate configured effort selector, the engine selects the variant when opening or resuming the Session.
 
 ### Failure and recovery
@@ -114,6 +116,7 @@ An agent that answers `auth_required` is authenticated once with `authenticate`;
 | [`src/index.ts`](src/index.ts) | Plugin entry: config schema and engine registration |
 | [`src/model-catalog.ts`](src/model-catalog.ts) | Read-only Antigravity model catalog reader and CC Switch/agy config discovery |
 | [`src/conversation.ts`](src/conversation.ts) | One Session's ACP process, handshake, session reopening, turns, update mapping, and teardown |
+| [`src/subagent-tracker.ts`](src/subagent-tracker.ts) | Subagent dispatch rows and read-only child transcripts derived from Agent/Task dispatch markers |
 
 ### Process and teardown
 
