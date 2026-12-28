@@ -109,6 +109,8 @@ CC Switch 供应商条目除向后兼容的 `engine`、`name`、`current` 外，
 
 ### 失败与恢复
 
+每轮内，同一工具调用的首次明确结果决定工具卡与活动列表的状态。如果本轮正常结束但工具没有单独报告结果，卡片会说明缺失情况。工具报错、非零退出码和中断仍会显示为失败。
+
 每个失败都携带 [`src/error.ts`](src/error.ts) 中 `HARNESS_ERROR_CODES` 的一个代码，该文件逐条说明各个条件。启动与登录失败以 `HARNESS_ENGINE_START_FAILED` 或 `HARNESS_ENGINE_AUTH_REQUIRED` 结束该轮；无法恢复已记录对话的引擎以 `HARNESS_ENGINE_SESSION_LOST` 结束该轮，而不会悄悄开启新对话；回答模式为 Chat/Plan 或状态不可读时，外部引擎以 `HARNESS_ANSWER_MODE_RESTRICTED` 拒绝新一轮且不启动或复用旧对话。
 
 -----

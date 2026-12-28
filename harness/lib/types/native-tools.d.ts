@@ -31,8 +31,13 @@ export interface ExternalToolRecord {
     /** Replace the pending detail snapshot with a newer engine state; appends nothing. */
     update(detail: HarnessEngineToolDetail): void;
     /** Append the result once; later states of the same call are ignored. */
-    finish(status: 'completed' | 'failed', detail?: HarnessEngineToolDetail): void;
+    finish(status: 'completed' | 'failed' | 'unreported', detail?: HarnessEngineToolDetail): void;
 }
+/** Keep live status and the tool result consistent when a backend omits the terminal update. */
+export declare function unfinishedToolFailed(completed: boolean, detail?: {
+    readonly error?: string;
+    readonly exitCode?: number;
+}): boolean;
 /** Bound and copy the latest engine tool snapshot; undefined when the engine supplied nothing structured. */
 export declare function sanitizeToolDetail(detail: HarnessEngineToolDetail | undefined): HarnessEngineToolDetail | undefined;
 /** A one-line, bounded summary for status rows; falls back to the engine title. */

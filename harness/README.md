@@ -109,6 +109,8 @@ The default list is `memory_*`, `confluence_*`, `skill`, `web_search`, `web_fetc
 
 ### Failure and recovery
 
+The first terminal event for a tool call determines its card and activity status for the turn. If a successful turn ends without an individual tool result, the card reports that missing information. Errors, nonzero exit codes and interrupted calls still appear as failures.
+
 Every failure carries one code from `HARNESS_ERROR_CODES` in [`src/error.ts`](src/error.ts), which documents each condition. Startup and sign-in failures end the turn with `HARNESS_ENGINE_START_FAILED` or `HARNESS_ENGINE_AUTH_REQUIRED`; an engine that cannot resume the recorded conversation ends it with `HARNESS_ENGINE_SESSION_LOST` instead of starting a new conversation silently; Chat/Plan answer modes (or unreadable answer-mode state) reject an external engine step with `HARNESS_ANSWER_MODE_RESTRICTED` without starting or reusing a conversation.
 
 -----

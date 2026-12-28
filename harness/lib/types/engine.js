@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { brandString } from '@deepseek-ai/dsh-brand';
 import { appendHostRecord, resolveCredentialValue } from "./host.js";
-import { currentStep, summarizeToolDetail, waitForSnapshot } from "./native-tools.js";
+import { currentStep, summarizeToolDetail, unfinishedToolFailed, waitForSnapshot } from "./native-tools.js";
 import { EngineTurnStream } from "./engine-stream.js";
 import { SubagentSessionBridge } from "./subagent-sessions.js";
 import { applyStepRecord, applyTurnUsage, emptyTurnStats, harnessStepRecord, HARNESS_STEP_RECORD, HARNESS_TURN_RECORD, } from "./stats.js";
@@ -419,6 +419,8 @@ export class EngineRoute {
         let costUsd;
         let status = 'failed';
         const native = active.native;
+        // The live list is capped at 64. Retain settled ids across every step of this turn.
+        const settledTools = new Set();
         let opened;
         const host = currentStep(agent.session) ?? { turn: 0, step: ++this.untrackedCalls };
         const turnNumber = host.turn;
@@ -504,11 +506,12 @@ export class EngineRoute {
                     let emittedTitle;
                     if (event.kind === 'tool') {
                         const id = event.callId;
+                        if (settledTools.has(id))
+                            return;
                         const previous = entry.tools.get(id);
                         const terminal = event.status === 'completed' || event.status === 'failed';
-                        // A settled call never reopens: late non-terminal updates must not downgrade status or resume its timer.
-                        if ((previous?.status === 'completed' || previous?.status === 'failed') && !terminal)
-                            return;
+                        if (terminal)
+                            settledTools.add(id);
                         const title = safeTitle(event.title || previous?.title || event.toolKind || '工具');
                         emittedTitle = title;
                         if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title))
@@ -568,7 +571,8 @@ export class EngineRoute {
                 // Close interrupted cards so no tool stays running after its turn settles.
                 for (const [id, tool] of opened.tools) {
                     if (tool.status === 'pending' || tool.status === 'in_progress') {
-                        opened.tools.set(id, { ...tool, status: status === 'completed' ? 'completed' : 'failed', finishedAt: Date.now() });
+                        const failed = unfinishedToolFailed(row.status === 'completed', tool);
+                        opened.tools.set(id, { ...tool, status: failed ? 'failed' : 'completed', finishedAt: Date.now() });
                     }
                 }
                 const info = this.turnInfo.get(agent.id);

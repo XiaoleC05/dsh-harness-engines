@@ -662,6 +662,10 @@ function beginTool(session, call) {
 		});
 	};
 }
+/** Keep live status and the tool result consistent when a backend omits the terminal update. */
+function unfinishedToolFailed(completed, detail) {
+	return !completed || !!detail?.error || detail?.exitCode !== void 0 && detail.exitCode !== 0;
+}
 const INPUT_CLIP = 24e3;
 const OUTPUT_CLIP = 32e3;
 const STRING_CLIP = 8e3;
@@ -837,14 +841,16 @@ function beginExternalTool(session, engine, tool) {
 				const clean = sanitizeToolDetail(detail);
 				if (clean) pending = mergeDetail$1(pending, clean);
 			}
-			const output = pending?.output || pending?.error;
+			const failed = status === "failed" || status === "unreported" && unfinishedToolFailed(true, pending);
+			const fallback = failed ? pending?.exitCode ? `命令退出码为 ${pending.exitCode}` : "执行失败" : status === "unreported" ? "本轮已结束，引擎未报告该工具的最终结果。" : "已完成";
+			const output = pending?.output || pending?.error || fallback;
 			const message = createToolResultMessage({
 				callId: call.id,
 				content: [{
 					type: "text",
-					text: output || (status === "completed" ? "已完成" : "执行失败")
+					text: output
 				}],
-				isError: status === "failed"
+				isError: failed
 			});
 			session.append("tool/result", {
 				...step,
@@ -1424,8 +1430,8 @@ var EngineTurnStream = class {
 		if (event.status === "completed" || event.status === "failed") record?.finish(event.status, event.detail);
 		else if (event.detail !== void 0) record?.update(event.detail);
 	}
-	finishOpenTools(round) {
-		for (const record of round.toolRecords.values()) record.finish("failed");
+	finishOpenTools(round, completed = false) {
+		for (const record of round.toolRecords.values()) record.finish(completed ? "unreported" : "failed");
 	}
 	pushUsage(round) {
 		if (round.usage !== void 0) round.queue.push({
@@ -1465,7 +1471,7 @@ var EngineTurnStream = class {
 		round.delivered = true;
 		const outcome = round.finalOutcome;
 		if (outcome === void 0) return;
-		this.finishOpenTools(round);
+		this.finishOpenTools(round, outcome.kind === "completed" && !this.aborting);
 		round.writer.close();
 		if (outcome.kind === "completed" || outcome.kind === "max-tokens") {
 			this.pushUsage(round);
@@ -3152,6 +3158,7 @@ var EngineRoute = class {
 		let costUsd;
 		let status = "failed";
 		const native = active.native;
+		const settledTools = /* @__PURE__ */ new Set();
 		let opened;
 		const host = currentStep(agent.session) ?? {
 			turn: 0,
@@ -3230,9 +3237,10 @@ var EngineRoute = class {
 					let emittedTitle;
 					if (event.kind === "tool") {
 						const id = event.callId;
+						if (settledTools.has(id)) return;
 						const previous = entry.tools.get(id);
 						const terminal = event.status === "completed" || event.status === "failed";
-						if ((previous?.status === "completed" || previous?.status === "failed") && !terminal) return;
+						if (terminal) settledTools.add(id);
 						const title = safeTitle(event.title || previous?.title || event.toolKind || "工具");
 						emittedTitle = title;
 						if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title)) native.add(id);
@@ -3295,11 +3303,14 @@ var EngineRoute = class {
 			};
 			this.records.report?.(row);
 			if (opened) {
-				for (const [id, tool] of opened.tools) if (tool.status === "pending" || tool.status === "in_progress") opened.tools.set(id, {
-					...tool,
-					status: status === "completed" ? "completed" : "failed",
-					finishedAt: Date.now()
-				});
+				for (const [id, tool] of opened.tools) if (tool.status === "pending" || tool.status === "in_progress") {
+					const failed = unfinishedToolFailed(row.status === "completed", tool);
+					opened.tools.set(id, {
+						...tool,
+						status: failed ? "failed" : "completed",
+						finishedAt: Date.now()
+					});
+				}
 				const info = this.turnInfo.get(agent.id);
 				if (info) {
 					info.lastActiveAt = Date.now();
