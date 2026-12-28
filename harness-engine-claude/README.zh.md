@@ -54,6 +54,8 @@ kind: "package-reference"
 
 如果 CLI 在 `cancelGraceMs` 内仍未响应取消，引擎会关闭进程。下一轮会恢复已记录的对话。
 
+CLI 上报的子代理 Task 运行（`parent_tool_use_id` sidechain）显示在会话的原生「子智能体」分区，每个子代理有独立的只读子会话记录；父行仅保留粗粒度元数据，子代理的提示、正文与工具活动不会进入父会话。
+
 可选的 `auxiliaryRoute: { provider, model }` 指定会话标题、压缩和插件辅助调用使用的原生路由。省略时由 Harness 选择宿主原生模型；这些调用不启动或占用 Claude CLI 进程。
 
 -----

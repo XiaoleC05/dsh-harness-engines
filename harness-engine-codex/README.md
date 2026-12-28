@@ -55,6 +55,8 @@ The thread is started with `approvalPolicy: on-request` and `sandbox: workspace-
 
 If the CLI does not acknowledge cancellation within `cancelGraceMs`, the engine closes the process. The next turn resumes the recorded thread.
 
+Child threads the app-server reports (spawned Agent work and collaboration threads) appear in the Session's native 子智能体 section, each with its own read-only child transcript; the parent rows carry only coarse metadata, and child prompts, words, and tool activity never enter the parent body.
+
 An optional `auxiliaryRoute: { provider, model }` selects the native route for Session titles, compaction, and plugin auxiliary calls. When omitted, the Harness selects the host's native model; these calls neither start nor occupy the Codex app-server thread.
 
 -----

@@ -4,6 +4,8 @@ Pi Coding Agent 的 DSH 引擎插件。每个会话拥有一个常驻 `pi --mode
 
 每个助手模型的 `message_start` → `message_end` 记为一次 Harness 内部模型请求步骤；`message_end` 同时上报该请求的 usage 与整轮累计桶，供 DSH 原生输入框统计栏显示轮次、步骤、速度与缓存命中。
 
+Pi 的 RPC 事件流没有子代理记录（见 `src/conversation.ts` 中 `PiSession` 上方的注释）：唯一的嵌套是 `parentToolCallId` 标记的工具调用嵌套，仍属于同一会话。因此 Pi 会话不上报 `subagents`，会话面板的「子智能体」分区不会显示 Pi 子代理；嵌套工具调用只显示为普通工具卡，而不是虚构的子代理行。
+
 ## 认证
 
 - **Pi 原生登录**：不配置 `ccswitchCredential`。Pi 自己读取 `agentDir/auth.json`；DSH 不读取、不写回登录凭据。DSH 会话的 MCP 通过 Pi 临时扩展注册，不依赖用户的全局 `mcp.json`。

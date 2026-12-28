@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **ACP 子代理派发跟踪与只读子 transcript**：`harness-engine-acp` 新增 `AcpSubagents`，仅识别携带 `_meta.lody.task`（`kind:'subagent'`，Agent/Task）或 `_meta.subagent` 标记的工具调用，将其投影为「子智能体」派发行并提供只读子 transcript；对话关闭时 `settle()` 收尾，向宿主暴露 `subagents` 快照与 `observeSubagentSessions` 订阅。新增 `subagent-tracker.spec.ts` 11 例；ACP/Claude/Codex/Pi README 同步说明（其余引擎无行为变更）。
 - **ACP 旁白折叠进 reasoning**：`harness-engine-acp` 的 `narrativeEvent` 将 `commentary` 段改以 `kind:'reasoning'` 发出，仅仍在最终回答中保持 `kind:'text'` + `phase:'answer'`；相邻 thought 与 commentary 由宿主按类型合并为连贯 reasoning 块。`narrative.ts`、`harness/src/types.ts` 同步注释，`specs/parity-v2-contract.md` 记录 v2.1 决策 1A；更新 ACP narrative 测试与 `narrative-segments.spec.ts`。
 - **移除外部引擎后台任务行**：客户端不再注册 `harness-process` 活动行及其图标、悬停/展开详情与 stop 回调，只保留原生样式的 `harness-agents` 子智能体活动；删除 `processDescription` 与后台任务 children 文案，运行时投影不再为外部引擎展示「后台任务」。`scripts/verify-client.mjs` 同步断言无 `harness-process`、改用 `harness-agents` 且无子代理时快照为空；`processes.client.spec.ts` 相应改写；根 README 同步侧栏活动说明（「后台任务」留给宿主原生面板）。
 - **外部工具卡片与记录去引擎身份**：`dsh-harness` 的 `native-tools`/`engine-stream`/`subagent-sessions` 不再把 `engine`/`engineName` 写入 `harness_external` 调用参数与子会话 transcript 记录，只保留 action/kind/tool/input/description 等工具事实；客户端 `ExternalToolCard`、`external-tool-model` 与 `tool-locales` 移除引擎徽标、字段与 `tool.engine.*` 文案。同步更新 harness、ACP、Claude 与客户端组件测试断言。

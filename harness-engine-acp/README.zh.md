@@ -93,6 +93,8 @@ ZCode 的 `usage_update.size` 可能沿用 CLI 启动时的 200K 占位值。若
 
 会话的第一个步骤启动 Agent，在不提供客户端文件或终端能力的情况下初始化 ACP，在会话目录中创建 ACP 会话，并应用模型与推理强度。每个步骤按顺序发送文本块与受支持的图片块。Agent 的消息 chunk 成为回答正文，思考 chunk 成为推理，工具调用实时记录为原生工具卡事件（`harness_external`；桥接的 `dsh.*` 工具保留原名）。上下文占用采用 Agent 上报的 `usage_update`；没有该通知时采用最近一次单次模型调用的响应用量（未缓存输入 + 缓存读取 + 缓存写入，不含输出）。Grok 2.x 把用量放在 `session/prompt` 响应的私有 `_meta.usage` 中：单调用归一化后用于占位与计费；`modelCalls > 1` 的整轮累计只用于计费，不当作最近调用或上下文占用，此时占位留空交给宿主估算。权限请求由 Harness 策略应答；`allow` 与 `reject` 选择 Agent 提供的一次性选项，没有匹配的单次选项时取消请求。
 
+ZCode 的子代理派发显示在会话的原生「子智能体」分区：第三方适配器标记的 Agent/Task 派发卡（`_meta.lody.task` 的 `kind: "subagent"`，以及 `_meta.subagent` 结果元数据）由 `src/subagent-tracker.ts` 转成派发行及其只读子会话记录（派发提示与最终报告）。不标记派发的 ACP 代理与未标记的普通工具调用不产生任何行；ACP 流里也不存在子代理的流式正文、推理或逐工具卡。
+
 如果代理未提供配置中指定的独立推理强度选项，且模型选项里明确列出了 `<模型>-<强度>`，引擎在创建和恢复会话时会选择该档位。
 
 ### 失败与恢复
@@ -114,6 +116,7 @@ ZCode 的 `usage_update.size` 可能沿用 CLI 启动时的 200K 占位值。若
 | [`src/index.ts`](src/index.ts) | 插件入口：配置 schema 与引擎注册 |
 | [`src/model-catalog.ts`](src/model-catalog.ts) | 只读 Antigravity 模型目录读取器，以及 CC Switch/agy 配置发现 |
 | [`src/conversation.ts`](src/conversation.ts) | 单个会话的 ACP 进程、握手、会话重新打开、轮次、更新映射与清理 |
+| [`src/subagent-tracker.ts`](src/subagent-tracker.ts) | 从 Agent/Task 派发标记生成「子智能体」行与只读子会话记录 |
 
 ### 进程与清理
 
