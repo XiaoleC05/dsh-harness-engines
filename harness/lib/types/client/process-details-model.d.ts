@@ -53,8 +53,6 @@ export declare function processDotState(engine: EngineProcessStatus): ProcessDot
 export declare function processElapsedMs(engine: EngineProcessStatus, now?: number): number | undefined;
 /** Localized one-line process state for hover cards and the drawer header. */
 export declare function processStatusText(engine: EngineProcessStatus, t: ProcessTranslate): string;
-/** Hover description lines for a process: only real fields are listed, followed by plan steps. */
-export declare function processDescription(engine: EngineProcessStatus, t: ProcessTranslate): string[];
 /** Short display name of a subagent, preferring its real name and role. */
 export declare function agentTitle(agent: HarnessSubagent): string;
 /**

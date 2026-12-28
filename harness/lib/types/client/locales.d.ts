@@ -190,7 +190,6 @@ export declare const zh: {
     'process.section.process': "后台任务";
     'process.section.plan': "计划";
     'process.label.context': "上下文";
-    'process.text.children': "子进程 {n}";
     'process.noChildren': "无子进程";
     'process.background': "后台";
     'process.status.running': "运行中";
@@ -757,7 +756,6 @@ export declare const en: {
     "process.section.process": string;
     "process.section.plan": string;
     "process.label.context": string;
-    "process.text.children": string;
     "process.noChildren": string;
     "process.background": string;
     "process.status.running": string;

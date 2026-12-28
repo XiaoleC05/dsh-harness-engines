@@ -36,8 +36,6 @@ export interface ActivityProjectionOptions {
     readonly now?: number;
     /** First-observation timestamp for an item, kept stable across snapshots by the observer. */
     readonly observedAt?: (id: string) => number | undefined;
-    /** Stop callback attached only while the process is active. */
-    readonly stop?: () => Promise<boolean>;
     /** Host sub-session facts; absent when the host bridge is unavailable, keeping every row expand-only. */
     readonly bridge?: SubagentBridge | undefined;
 }
@@ -56,7 +54,5 @@ export interface SubagentBridge {
 }
 /** Project the engine's subagents into native session-panel activity items. */
 export declare function subagentActivities(engine: EngineProcessStatus, options?: ActivityProjectionOptions): SessionPanelActivityItem[];
-/** Project the engine process into its single native session-panel activity item. */
-export declare function processActivity(engine: EngineProcessStatus, options?: ActivityProjectionOptions): SessionPanelActivityItem;
 export declare function registerActivities(ctx: Context): void;
 //# sourceMappingURL=processes.d.ts.map

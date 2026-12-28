@@ -4,7 +4,6 @@ declare const zh: {
     readonly 'process.section.process': "后台任务";
     readonly 'process.section.plan': "计划";
     readonly 'process.label.context': "上下文";
-    readonly 'process.text.children': "子进程 {n}";
     readonly 'process.noChildren': "无子进程";
     readonly 'process.background': "后台";
     readonly 'process.status.running': "运行中";
@@ -72,7 +71,6 @@ export declare const processLocales: {
         readonly 'process.section.process': "后台任务";
         readonly 'process.section.plan': "计划";
         readonly 'process.label.context': "上下文";
-        readonly 'process.text.children': "子进程 {n}";
         readonly 'process.noChildren': "无子进程";
         readonly 'process.background': "后台";
         readonly 'process.status.running': "运行中";
@@ -133,7 +131,7 @@ export declare const processLocales: {
         readonly 'process.code.unwrap': "不换行";
         readonly 'process.empty.detail': "没有可显示的详情。";
     };
-    en: Record<"process.section.agents" | "process.section.process" | "process.section.plan" | "process.label.context" | "process.text.children" | "process.noChildren" | "process.background" | "process.status.running" | "process.status.waiting" | "process.status.completed" | "process.status.failed" | "process.status.stopped" | "process.status.canceled" | "process.status.ready" | "process.status.runningTool" | "process.status.modelWorking" | "process.status.childrenRunning" | "process.status.lastRun" | "process.agent.starting" | "process.agent.running" | "process.agent.waiting" | "process.agent.completed" | "process.agent.failed" | "process.agent.stopped" | "process.field.engine" | "process.field.model" | "process.field.mode" | "process.field.context" | "process.field.children" | "process.field.role" | "process.field.activity" | "process.field.source" | "process.metric.tokens" | "process.metric.duration" | "process.metric.exitCode" | "process.tools.current" | "process.tools.recent" | "process.tools.empty" | "process.tool.pending" | "process.tool.inProgress" | "process.tool.completed" | "process.tool.failed" | "process.tool.view" | "process.tool.hide" | "process.tool.rawOutput" | "process.tool.error" | "process.terminal.commandLine" | "process.terminal.signal" | "process.terminal.exitCode" | "process.terminal.noExitCode" | "process.terminal.running" | "process.terminal.failed" | "process.terminal.done" | "process.terminal.copy" | "process.terminal.copied" | "process.terminal.noOutput" | "process.terminal.collapseAria" | "process.terminal.collapse" | "process.terminal.expandAria" | "process.terminal.expand" | "process.code.label" | "process.code.wrap" | "process.code.unwrap" | "process.empty.detail", string>;
+    en: Record<"process.section.agents" | "process.section.process" | "process.section.plan" | "process.label.context" | "process.noChildren" | "process.background" | "process.status.running" | "process.status.waiting" | "process.status.completed" | "process.status.failed" | "process.status.stopped" | "process.status.canceled" | "process.status.ready" | "process.status.runningTool" | "process.status.modelWorking" | "process.status.childrenRunning" | "process.status.lastRun" | "process.agent.starting" | "process.agent.running" | "process.agent.waiting" | "process.agent.completed" | "process.agent.failed" | "process.agent.stopped" | "process.field.engine" | "process.field.model" | "process.field.mode" | "process.field.context" | "process.field.children" | "process.field.role" | "process.field.activity" | "process.field.source" | "process.metric.tokens" | "process.metric.duration" | "process.metric.exitCode" | "process.tools.current" | "process.tools.recent" | "process.tools.empty" | "process.tool.pending" | "process.tool.inProgress" | "process.tool.completed" | "process.tool.failed" | "process.tool.view" | "process.tool.hide" | "process.tool.rawOutput" | "process.tool.error" | "process.terminal.commandLine" | "process.terminal.signal" | "process.terminal.exitCode" | "process.terminal.noExitCode" | "process.terminal.running" | "process.terminal.failed" | "process.terminal.done" | "process.terminal.copy" | "process.terminal.copied" | "process.terminal.noOutput" | "process.terminal.collapseAria" | "process.terminal.collapse" | "process.terminal.expandAria" | "process.terminal.expand" | "process.code.label" | "process.code.wrap" | "process.code.unwrap" | "process.empty.detail", string>;
 };
 /** Every process panel copy key. */
 export type ProcessKey = keyof typeof zh;

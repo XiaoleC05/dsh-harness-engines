@@ -162,7 +162,11 @@ export function SubagentPanelBody({ agent, t }) {
     const hasMeta = role !== undefined || model !== undefined || activity !== undefined || source !== undefined || background;
     return (_jsxs("div", { className: css.panel, "data-process-details": "agent", "data-agent-id": agent.id, children: [_jsxs("header", { className: css.header, children: [_jsxs("div", { className: css.headerTop, children: [_jsx("span", { className: css.headerDot, children: _jsx(StateDot, { state: agentDotState(agent.status), size: 14 }) }), _jsx("span", { className: css.headerTitle, children: title }), _jsx("span", { className: css.headerStatus, "data-agent-status": agent.status, children: statusText })] }), (duration !== undefined || tokens !== undefined) && (_jsxs("div", { className: css.chips, children: [duration !== undefined && _jsx("span", { className: css.chip, "data-agent-duration": "", children: t('process.metric.duration', { value: formatDuration(duration) }) }), tokens !== undefined && _jsx("span", { className: css.chip, "data-agent-tokens": "", children: t('process.metric.tokens', { value: formatTokensCompact(tokens) }) })] }))] }), hasMeta && (_jsxs("div", { className: css.metaCard, "data-agent-meta": "", children: [role !== undefined && _jsx("div", { className: css.metaLine, children: t('process.field.role', { value: role }) }), model !== undefined && _jsx("div", { className: css.metaLine, children: t('process.field.model', { value: model }) }), activity !== undefined && _jsx("div", { className: css.metaLine, children: t('process.field.activity', { value: activity }) }), source !== undefined && _jsx("div", { className: css.metaLine, children: t('process.field.source', { value: source }) }), background && _jsx("div", { className: css.metaLine, children: t('process.background') })] }))] }));
 }
-/** Hover slot entry keyed by `harness-process`. */
+/**
+ * Hover slot body for the engine process row, keyed by the process activity id.
+ * The session panel no longer registers a process row itself; the component is
+ * kept for the engine center's process details surface.
+ */
 export function ProcessHoverDetails({ sessionId, itemId, observe, t }) {
     const snapshot = useProcessSnapshot(observe, sessionId);
     const engine = snapshot.engine;
@@ -178,7 +182,11 @@ export function SubagentDetailsPanel({ sessionId, itemId, observe, t }) {
         return _jsx("div", { className: css.empty, "data-process-empty": "", children: t('process.empty.detail') });
     return _jsx(SubagentPanelBody, { agent: agent, t: t });
 }
-/** Expanded slot entry keyed by `harness-process`. */
+/**
+ * Expanded slot body for the engine process row, keyed by the process activity
+ * id. The session panel no longer registers a process row itself; the component
+ * is kept for the engine center's process details surface.
+ */
 export function ProcessDetailsPanel({ sessionId, itemId, observe, t }) {
     const snapshot = useProcessSnapshot(observe, sessionId);
     const engine = snapshot.engine;

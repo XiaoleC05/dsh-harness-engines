@@ -1,12 +1,12 @@
 /** 外部引擎只报告自己的活动，原生任务由 DSH 管理。 */
 import { createElement } from 'react';
-import { IconAgentsOutlineRegular, IconTerminalOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
+import { IconAgentsOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client';
 import { SETTINGS_CHANNEL } from "../preferences.js";
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store';
 import { activeEngine, engineChoices, NATIVE_ENGINE_ID } from "./route.js";
 import { NS } from "./locales.js";
-import { ProcessDetailsPanel, ProcessHoverDetails, SubagentCatalogEnrichment, SubagentDetailsPanel } from "./process-details.js";
-import { agentDescription, agentStatusText, agentTitle, agentUsage, childSessionIdOf, clean, currentProcessTool, PROCESS_ITEM_ID, processDescription, processEngineLabel, processStatusText, realNumber, toolTitle, validTime, } from "./process-details-model.js";
+import { SubagentCatalogEnrichment, SubagentDetailsPanel } from "./process-details.js";
+import { agentDescription, agentStatusText, agentTitle, agentUsage, childSessionIdOf, validTime, } from "./process-details-model.js";
 import { translateProcessZh } from "./process-locales.js";
 /** Delays after consecutive failed reads; no further automatic attempt follows the last one. */
 export const PROCESS_RETRY_DELAYS = [1000, 2000, 4000];
@@ -278,39 +278,6 @@ export function subagentActivities(engine, options = {}) {
     }
     return items;
 }
-/** Project the engine process into its single native session-panel activity item. */
-export function processActivity(engine, options = {}) {
-    const t = options.t ?? translateProcessZh;
-    const now = options.now ?? Date.now();
-    const name = processEngineLabel(engine);
-    const current = currentProcessTool(engine);
-    const active = engine.busy || engine.children > 0;
-    const suffix = engine.busy && current !== undefined
-        ? ` · ${clean(current.summary) ?? toolTitle(current)}`
-        : engine.children > 0 ? ` · ${t('process.text.children', { n: engine.children })}` : '';
-    const time = validTime(engine.startedAt) ?? validTime(engine.lastActiveAt) ?? options.observedAt?.(PROCESS_ITEM_ID) ?? now;
-    const tokens = realNumber(engine.turnTokens);
-    const durationMs = engine.busy ? undefined : realNumber(engine.turnDurationMs);
-    const usage = {
-        ...(tokens === undefined ? {} : { tokens }),
-        ...(durationMs === undefined ? {} : { durationMs }),
-    };
-    const details = {
-        title: name,
-        statusText: processStatusText(engine, t),
-        description: processDescription(engine, t),
-        ...(tokens === undefined && durationMs === undefined ? {} : { usage }),
-    };
-    return {
-        id: PROCESS_ITEM_ID,
-        text: name + suffix,
-        status: active ? 'running' : 'inactive',
-        time,
-        action: { kind: 'expand' },
-        details,
-        ...(active && options.stop !== undefined ? { onStop: options.stop } : {}),
-    };
-}
 function readLocale(ctx) {
     try {
         return ctx.get('locale');
@@ -355,10 +322,6 @@ function bridgeOf(sessionId, list, workspace) {
 function observeActivity(ctx, rows) {
     return sessionId => {
         const source = observeProcesses(ctx, sessionId);
-        const stop = async () => {
-            const connection = ctx.get('connection');
-            return (await connection.rpc.call(SETTINGS_CHANNEL, 'stop', sessionId)).ok;
-        };
         const hostList = readHostList(ctx);
         let previous = null;
         let previousRevision;
@@ -406,7 +369,7 @@ function observeActivity(ctx, rows) {
                     revisionInitialized = true;
                     previousListSnapshot = listSnapshot;
                     items = engine
-                        ? rows(engine, stop, translator(), observedAt, bridgeOf(sessionId, listSnapshot, readWorkspace(ctx)))
+                        ? rows(engine, translator(), observedAt, bridgeOf(sessionId, listSnapshot, readWorkspace(ctx)))
                         : [];
                 }
                 return items;
@@ -415,15 +378,14 @@ function observeActivity(ctx, rows) {
     };
 }
 export function registerActivities(ctx) {
+    // Only the 子智能体 fallback row is registered here; the native host panel owns
+    // 后台任务 (real jobs only), so external engines contribute no permanent row.
+    // Engine stop/details stay in the engine center and `processStatus()`.
     const activities = [
         {
-            // Mirror the native 子智能体 and 后台任务 sections; raw tool calls stay in the transcript.
+            // Mirror the native 子智能体 section; raw tool calls stay in the transcript.
             id: 'harness-agents', title: () => '子智能体', order: 205,
-            observe: observeActivity(ctx, (engine, _stop, t, observedAt, bridge) => subagentActivities(engine, { t, observedAt, bridge })),
-        },
-        {
-            id: 'harness-process', title: () => '后台任务', order: 305, uncounted: true,
-            observe: observeActivity(ctx, (engine, stop, t, observedAt) => [processActivity(engine, { t, observedAt, stop })]),
+            observe: observeActivity(ctx, (engine, t, observedAt, bridge) => subagentActivities(engine, { t, observedAt, bridge })),
         },
     ];
     ctx.inject(['sessionPanelActivities'], child => {
@@ -431,17 +393,11 @@ export function registerActivities(ctx) {
             child.effect(() => child.sessionPanelActivities.register(activity), activity.id);
         }
     });
-    for (const activity of activities) {
-        const icon = activity.id === 'harness-agents' ? IconAgentsOutlineRegular : IconTerminalOutlineRegular;
-        ctx.slots.inject('conversation.session.panel.activity.icon', () => ctx.slots.register({
-            name: 'conversation.session.panel.activity.icon',
-            key: activity.id,
-        }, () => createElement(icon, { size: 16 })));
-    }
+    ctx.slots.inject('conversation.session.panel.activity.icon', () => ctx.slots.register({
+        name: 'conversation.session.panel.activity.icon',
+        key: 'harness-agents',
+    }, () => createElement(IconAgentsOutlineRegular, { size: 16 })));
     const injectDetails = () => ({ observe: sessionId => observeProcesses(ctx, sessionId) });
-    ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
-        name: 'conversation.session.panel.activity.item.details', key: 'harness-process', locale: NS, inject: injectDetails,
-    }, ProcessHoverDetails));
     // The native Subagents section renders the catalog rows; this adds only the engine facts it lacks.
     ctx.slots.inject('conversation.session.panel.activity.item.details', () => ctx.slots.register({
         name: 'conversation.session.panel.activity.item.details', key: 'subagents', locale: NS, inject: injectDetails,
@@ -449,8 +405,5 @@ export function registerActivities(ctx) {
     ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
         name: 'conversation.session.panel.activity.item.content', key: 'harness-agents', locale: NS, inject: injectDetails,
     }, SubagentDetailsPanel));
-    ctx.slots.inject('conversation.session.panel.activity.item.content', () => ctx.slots.register({
-        name: 'conversation.session.panel.activity.item.content', key: 'harness-process', locale: NS, inject: injectDetails,
-    }, ProcessDetailsPanel));
 }
 //# sourceMappingURL=processes.js.map
