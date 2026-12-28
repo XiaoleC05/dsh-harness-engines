@@ -285,6 +285,11 @@ function selectValues(option: SessionConfigOption | undefined): string[] | undef
   return option.options.flatMap(item => 'options' in item ? item.options.map(entry => entry.value) : [item.value])
 }
 
+/** Whether the snapshot advertises a config option with this id. */
+function advertises(options: readonly SessionConfigOption[] | null | undefined, id: string): boolean {
+  return Array.isArray(options) && options.some(option => option.id === id)
+}
+
 /** Check that an advertised option is a select and offers the exact target value. */
 function advertisedIssue(
   options: readonly SessionConfigOption[] | null | undefined,
@@ -1068,16 +1073,23 @@ export async function openAcpConversation(
         // A model config option can change the thought vocabulary: ZCode advertises low/high/max in session/new and
         // only after switching to GLM-5.4 replaces them with disabled/enabled. Validate against the snapshot echoed by
         // the target model selection (below) instead of the initial model's choices.
-        if (modelPlan === undefined) {
-          const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort)
-          if (issue !== undefined) selectionError(`effort: ${issue}`)
+        if (modelPlan === undefined && !advertises(advertised, options.effort)) {
+          // The agent advertises no effort option at all for the model argv already selected: the requested effort
+          // cannot be applied. Start without it instead of failing the session; the receipt keeps the requested
+          // effort while accepted/completed record no effort step.
+          spec.warn(`${spec.displayName} ignored the requested effort "${request.reasoningEffort}"`, `no "${options.effort}" option advertised`)
+        } else {
+          if (modelPlan === undefined) {
+            const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort)
+            if (issue !== undefined) selectionError(`effort: ${issue}`)
+          }
+          effortPlan = { id: options.effort, value: request.reasoningEffort }
         }
-        effortPlan = { id: options.effort, value: request.reasoningEffort }
       } else if (!effortViaArgv) {
         selectionError(`no effort selector or matching model variant was advertised for "${request.reasoningEffort}"`)
       }
     }
-    const acceptedPlan: AcpModelPlan = {
+    let acceptedPlan: AcpModelPlan = {
       transport: modelPlan === undefined ? 'argv' : 'config',
       ...modelPlan === undefined ? { modelValue: request.model } : { modelOptionId: modelPlan.id, modelValue: modelPlan.value },
       ...effortPlan === undefined ? {} : { effortOptionId: effortPlan.id, effortValue: effortPlan.value },
@@ -1100,17 +1112,27 @@ export async function openAcpConversation(
       advertisedOptions = result.configOptions
       receiveModes(result.configOptions)
       if (effortPlan !== undefined) {
-        const offeredEffortIssue = advertisedIssue(advertisedOptions, effortPlan.id, effortPlan.value)
-        if (offeredEffortIssue !== undefined) selectionError(`effort: ${offeredEffortIssue}`)
-        const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
-          sessionId: current, configId: effortPlan.id, value: effortPlan.value,
-        }), `effort selection (${effortPlan.value})`)
-        const modelAfterEffort = echoIssue(effortResult.configOptions, modelPlan.id, modelPlan.value)
-        if (modelAfterEffort !== undefined) selectionError(`model after effort: ${modelAfterEffort}`)
-        const effortIssue = echoIssue(effortResult.configOptions, effortPlan.id, effortPlan.value)
-        if (effortIssue !== undefined) selectionError(`effort: ${effortIssue}`)
-        advertisedOptions = effortResult.configOptions
-        receiveModes(effortResult.configOptions)
+        const effortId = effortPlan.id
+        if (!advertises(advertisedOptions, effortId)) {
+          // The target model has no thought dimension: agy drops `thought_level` from the echo for models such as
+          // gemini-4-helium that run at a fixed effort. Start without an effort step instead of failing the session;
+          // the receipt keeps the requested effort while accepted/completed record no effort step.
+          effortPlan = undefined
+          acceptedPlan = { transport: 'config', modelOptionId: modelPlan.id, modelValue: modelPlan.value }
+          spec.warn(`${spec.displayName} ignored the requested effort "${request.reasoningEffort}"`, `no "${effortId}" option advertised for ${modelPlan.value}`)
+        } else {
+          const offeredEffortIssue = advertisedIssue(advertisedOptions, effortPlan.id, effortPlan.value)
+          if (offeredEffortIssue !== undefined) selectionError(`effort: ${offeredEffortIssue}`)
+          const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
+            sessionId: current, configId: effortPlan.id, value: effortPlan.value,
+          }), `effort selection (${effortPlan.value})`)
+          const modelAfterEffort = echoIssue(effortResult.configOptions, modelPlan.id, modelPlan.value)
+          if (modelAfterEffort !== undefined) selectionError(`model after effort: ${modelAfterEffort}`)
+          const effortIssue = echoIssue(effortResult.configOptions, effortPlan.id, effortPlan.value)
+          if (effortIssue !== undefined) selectionError(`effort: ${effortIssue}`)
+          advertisedOptions = effortResult.configOptions
+          receiveModes(effortResult.configOptions)
+        }
       }
       completedPlan = { ...acceptedPlan, transport: 'config' }
     } else if (effortPlan !== undefined) {
@@ -1124,7 +1146,7 @@ export async function openAcpConversation(
       completedPlan = { ...acceptedPlan, transport: 'argv' }
     }
     if (completedPlan !== null) {
-      recordModelReceipt({ ...baseReceipt, completed: completedPlan })
+      recordModelReceipt({ ...baseReceipt, accepted: acceptedPlan, completed: completedPlan })
     }
     // ZCode-style adapters publish the complete model directory only after the session is materialized and the model
     // selection has been echoed. Report that final snapshot, never the incomplete session/new advertisement.

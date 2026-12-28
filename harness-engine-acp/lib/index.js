@@ -519,6 +519,10 @@ function selectValues(option) {
 	if (option?.type !== "select") return void 0;
 	return option.options.flatMap((item) => "options" in item ? item.options.map((entry) => entry.value) : [item.value]);
 }
+/** Whether the snapshot advertises a config option with this id. */
+function advertises(options, id) {
+	return Array.isArray(options) && options.some((option) => option.id === id);
+}
 /** Check that an advertised option is a select and offers the exact target value. */
 function advertisedIssue(options, id, value, isCatalogModel) {
 	if (!Array.isArray(options)) return `advertised configOptions are missing; cannot verify option "${id}"`;
@@ -1239,7 +1243,8 @@ async function openAcpConversation(spec, request) {
 		} else if (spec.discoverModel) selectionError("no model selector (category \"model\" or id \"model\") was advertised");
 		else if (!modelViaArgv) selectionError("no model selector or model arguments are configured");
 		if (request.reasoningEffort !== void 0 && variant === void 0) {
-			if (options?.effort !== void 0) {
+			if (options?.effort !== void 0) if (modelPlan === void 0 && !advertises(advertised, options.effort)) spec.warn(`${spec.displayName} ignored the requested effort "${request.reasoningEffort}"`, `no "${options.effort}" option advertised`);
+			else {
 				if (modelPlan === void 0) {
 					const issue = advertisedIssue(advertised, options.effort, request.reasoningEffort);
 					if (issue !== void 0) selectionError(`effort: ${issue}`);
@@ -1248,9 +1253,10 @@ async function openAcpConversation(spec, request) {
 					id: options.effort,
 					value: request.reasoningEffort
 				};
-			} else if (!effortViaArgv) selectionError(`no effort selector or matching model variant was advertised for "${request.reasoningEffort}"`);
+			}
+			else if (!effortViaArgv) selectionError(`no effort selector or matching model variant was advertised for "${request.reasoningEffort}"`);
 		}
-		const acceptedPlan = {
+		let acceptedPlan = {
 			transport: modelPlan === void 0 ? "argv" : "config",
 			...modelPlan === void 0 ? { modelValue: request.model } : {
 				modelOptionId: modelPlan.id,
@@ -1284,19 +1290,30 @@ async function openAcpConversation(spec, request) {
 			advertisedOptions = result.configOptions;
 			receiveModes(result.configOptions);
 			if (effortPlan !== void 0) {
-				const offeredEffortIssue = advertisedIssue(advertisedOptions, effortPlan.id, effortPlan.value);
-				if (offeredEffortIssue !== void 0) selectionError(`effort: ${offeredEffortIssue}`);
-				const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
-					sessionId: current,
-					configId: effortPlan.id,
-					value: effortPlan.value
-				}), `effort selection (${effortPlan.value})`);
-				const modelAfterEffort = echoIssue(effortResult.configOptions, modelPlan.id, modelPlan.value);
-				if (modelAfterEffort !== void 0) selectionError(`model after effort: ${modelAfterEffort}`);
-				const effortIssue = echoIssue(effortResult.configOptions, effortPlan.id, effortPlan.value);
-				if (effortIssue !== void 0) selectionError(`effort: ${effortIssue}`);
-				advertisedOptions = effortResult.configOptions;
-				receiveModes(effortResult.configOptions);
+				const effortId = effortPlan.id;
+				if (!advertises(advertisedOptions, effortId)) {
+					effortPlan = void 0;
+					acceptedPlan = {
+						transport: "config",
+						modelOptionId: modelPlan.id,
+						modelValue: modelPlan.value
+					};
+					spec.warn(`${spec.displayName} ignored the requested effort "${request.reasoningEffort}"`, `no "${effortId}" option advertised for ${modelPlan.value}`);
+				} else {
+					const offeredEffortIssue = advertisedIssue(advertisedOptions, effortPlan.id, effortPlan.value);
+					if (offeredEffortIssue !== void 0) selectionError(`effort: ${offeredEffortIssue}`);
+					const effortResult = await during(agent.request(methods.agent.session.setConfigOption, {
+						sessionId: current,
+						configId: effortPlan.id,
+						value: effortPlan.value
+					}), `effort selection (${effortPlan.value})`);
+					const modelAfterEffort = echoIssue(effortResult.configOptions, modelPlan.id, modelPlan.value);
+					if (modelAfterEffort !== void 0) selectionError(`model after effort: ${modelAfterEffort}`);
+					const effortIssue = echoIssue(effortResult.configOptions, effortPlan.id, effortPlan.value);
+					if (effortIssue !== void 0) selectionError(`effort: ${effortIssue}`);
+					advertisedOptions = effortResult.configOptions;
+					receiveModes(effortResult.configOptions);
+				}
 			}
 			completedPlan = {
 				...acceptedPlan,
@@ -1319,6 +1336,7 @@ async function openAcpConversation(spec, request) {
 		}
 		if (completedPlan !== null) recordModelReceipt({
 			...baseReceipt,
+			accepted: acceptedPlan,
 			completed: completedPlan
 		});
 		if (spec.modelsFromAcpConfigOptions === true && Array.isArray(advertisedOptions)) try {

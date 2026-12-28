@@ -1316,16 +1316,71 @@ describe('harness ACP engine', () => {
     }
   })
 
-  it('fails closed when the effort option is missing or its target is not advertised', { timeout: TIMEOUT }, async () => {
+  it('starts without an effort step when the agent never advertises the effort option', { timeout: TIMEOUT }, async () => {
     const missing = await rig({ env: { MOCK_MODELS: 'm1,m2' }, engine: { configOptions: { model: 'model', effort: 'thought_level' } } })
     const missingHandle = await missing.create('acp-missing-effort', 'high')
     await send(missingHandle.agent, 'hello')
-    await expectFailedBeforePrompt(missingHandle.agent, missing.state)
+    expect(textOf(assistants(missingHandle.agent)[0])).toBe('turn 1: hello model=m1 effort=-')
+    expect(prompts(missing.state)).toEqual(['"hello"'])
+  })
 
+  it('fails closed when the effort option exists but its target is not offered', { timeout: TIMEOUT }, async () => {
     const invalid = await rig({ env: { MOCK_MODELS: 'm1,m2', MOCK_EFFORTS: 'low' }, engine: { configOptions: { model: 'model', effort: 'thought_level' } } })
     const invalidHandle = await invalid.create('acp-invalid-effort', 'high')
     await send(invalidHandle.agent, 'hello')
     await expectFailedBeforePrompt(invalidHandle.agent, invalid.state)
+  })
+
+  it('records the requested effort as unapplied when the echo drops the effort option', { timeout: TIMEOUT }, async () => {
+    const { ctx, state } = await rig({ env: { MOCK_MODELS: 'm1,m2' }, engine: { configOptions: { model: 'model', effort: 'thought_level' } } })
+    const receipts: AcpModelSelectionReceipt[] = []
+    const runtime = (ctx as unknown as { subprocess: { spawn: AcpConversationSpec['spawn'] } }).subprocess
+    const spec: AcpConversationSpec = {
+      displayName: 'Mock ACP', command: process.execPath, args: [mockAgent],
+      configOptions: { model: 'model', effort: 'thought_level' }, resume: ['resume', 'load'],
+      startTimeoutMs: 60_000, cancelGraceMs: 10_000, disposeEofGraceMs: 6000, disposeGraceMs: 3000,
+      spawn: request => runtime.spawn(request), warn: () => {},
+      onModelReceipt: receipt => receipts.push(receipt),
+    }
+    const conversation = await openAcpConversation(spec, {
+      provider: 'mock', model: 'm1', reasoningEffort: brandString<ReasoningEffortId>('high'),
+      cwd: state, env: { MOCK_STATE_DIR: state, MOCK_MODELS: 'm1,m2' },
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof openAcpConversation>[1])
+    try {
+      expect(receipts.map(receipt => receipt.completed === null ? 'accepted' : 'completed')).toEqual(['accepted', 'completed'])
+      expect(conversation.modelReceipt).toEqual({
+        provider: 'mock', requested: { model: 'm1', reasoningEffort: 'high' },
+        accepted: { transport: 'config', modelOptionId: 'model', modelValue: 'm1' },
+        completed: { transport: 'config', modelOptionId: 'model', modelValue: 'm1' },
+        upstreamConfirmed: false,
+      })
+    } finally { await conversation.close() }
+  })
+
+  it('starts without an effort step when argv carries the model and no effort option is advertised', { timeout: TIMEOUT }, async () => {
+    const { ctx, state } = await rig({ env: { MOCK_MODELS: 'm1,m2' }, engine: { configOptions: { model: 'model', effort: 'thought_level' } } })
+    const runtime = (ctx as unknown as { subprocess: { spawn: AcpConversationSpec['spawn'] } }).subprocess
+    const conversation = await openAcpConversation({
+      displayName: 'Mock ACP', command: process.execPath, args: [mockAgent],
+      modelArgs: { insertAt: 1, model: ['-m', '{model}'], effort: [] },
+      configOptions: { effort: 'thought_level' }, resume: ['resume', 'load'],
+      startTimeoutMs: 60_000, cancelGraceMs: 10_000, disposeEofGraceMs: 6000, disposeGraceMs: 3000,
+      spawn: request => runtime.spawn(request), warn: () => {},
+    }, {
+      provider: 'mock', model: 'm1', reasoningEffort: brandString<ReasoningEffortId>('high'),
+      cwd: state, env: { MOCK_STATE_DIR: state, MOCK_MODELS: 'm1,m2' },
+      signal: new AbortController().signal,
+    } as unknown as Parameters<typeof openAcpConversation>[1])
+    try {
+      expect(conversation.modelReceipt).toEqual({
+        provider: 'mock', requested: { model: 'm1', reasoningEffort: 'high' },
+        accepted: { transport: 'argv', modelValue: 'm1' },
+        completed: null,
+        upstreamConfirmed: false,
+      })
+      expect(readFileSync(join(state, 'starts.log'), 'utf8')).toContain('-m m1')
+    } finally { await conversation.close() }
   })
 
   it('fails closed when the effort echo is old or resets the model in the final snapshot', { timeout: TIMEOUT }, async () => {
