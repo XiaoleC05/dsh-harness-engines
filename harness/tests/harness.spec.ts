@@ -1309,6 +1309,34 @@ describe('harness mcp bridge', () => {
     expect(prompt).not.toContain('only direct tool')
   })
 
+  it('executes each queued program once through the live registry and preserves the native result pairs', async () => {
+    const { ctx, log } = await harness()
+    let active = false
+    const runs: string[] = []
+    ctx.tools.register({
+      ...memorySearchTool(), name: 'cua_run_code',
+      execute: async args => {
+        if (active) throw new Error('overlapping programs')
+        active = true
+        const { query } = args as { query: string }
+        runs.push(query)
+        await new Promise(resolve => setTimeout(resolve, 30))
+        active = false
+        return query
+      },
+    })
+    const agent = await agentOn(ctx, 'program-queue', 'harness-fake', 'fake', 'm1')
+    const replies: string[] = []
+    log.invoke = async url => {
+      replies.push(...await Promise.all(['one', 'two', 'three'].map(query => callTool(url, 'cua_run_code', { query }))))
+    }
+    await send(agent, 'parallel')
+    expect(replies).toEqual(['one', 'two', 'three'])
+    expect(runs.sort()).toEqual(['one', 'three', 'two'])
+    const calls = await events(agent, 'tool/call')
+    expect(calls).toHaveLength(3)
+    expect((await events(agent, 'tool/result')).map(row => row.data.message.toolCallId)).toEqual(calls.map(row => row.data.callId))
+  })
   it('keeps parallel MCP calls paired in the history even when the last one finishes first', async () => {
     const { ctx, log } = await harness()
     const slow = Promise.withResolvers<void>()
@@ -1385,7 +1413,8 @@ describe('harness mcp bridge', () => {
     } finally {
       list.mockRestore()
     }
-    expect(log.opens[0]?.instructions).toContain('mounted as the MCP server `dsh`')
+    expect(log.opens[0]?.instructions).toContain('exact MCP tool names')
+    expect(log.opens[0]?.instructions).not.toContain('Use tools/list')
   })
 
   it.each([{}, { mcp: { enabled: true } }])('follows native tools being mounted and unmounted with %j', async config => {

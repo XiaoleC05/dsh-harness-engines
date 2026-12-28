@@ -106,13 +106,16 @@ function restrictedMessage(displayName, mode) {
  */
 function engineNotice(displayName, mcpMounted) {
     const tools = mcpMounted
-        ? 'DeepSeek Harness tools are mounted as the MCP server `dsh`. Use tools/list for the current session. Availability depends on its plugins, preset and permissions.'
+        ? 'Use the exact MCP tool names and argument schemas exposed by this engine for the current DeepSeek Harness session. Call SDK bindings inside the program tool that declares them. Session permissions and approvals apply.'
         : 'DeepSeek Harness plugin tools are not mounted in this engine.';
     return [
         '## Execution environment',
         '',
         `This Session runs on the ${displayName} engine. The rules, stages, and acceptance standards above still govern your work and take precedence over your harness defaults.`,
         tools,
+        ...process.platform === 'win32' ? [
+            'When using PowerShell, quote literal paths and read UTF-8 files with Get-Content -Encoding utf8. With rg, pass directories and -g patterns separately. An rg exit code of 1 means no matches. Check diagnostics before retrying.',
+        ] : [],
     ].join('\n');
 }
 /** Latest real user input id, ignoring the empty runtime-context continuation that only opens a native step. */
@@ -682,19 +685,26 @@ export class EngineRoute {
      * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
      * native loop. Several engines keep their own system prompt: the rendered text is appended there.
      * @param agent - Agent whose Session and preset the prompt describes.
-     * @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
+     * @param endpoint - the Host tool endpoint exposed to this conversation, if enabled.
      * @param capabilities - resolved Skills Console capabilities; when present the unified skills section is appended.
      * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
      */
-    async instructionsOf(agent, mcpMounted, capabilities) {
+    async instructionsOf(agent, endpoint, capabilities) {
         const systemPrompt = this.ctx.get('systemPrompt');
         if (systemPrompt === undefined)
             return undefined;
         try {
-            const text = renderPrompt(await systemPrompt.assemble({ agent, session: agent.session })).trim();
+            // The host emits SDK declarations only for a step that can call the program entry.
+            // Its transport restriction applies to native model calls, not the engine's own tools.
+            const assembly = await systemPrompt.assemble({
+                agent, session: agent.session, ...endpoint && { toolStep: endpoint.captureTools() },
+            });
+            const text = renderPrompt({
+                ...assembly, sections: assembly.sections.filter(section => section.name !== 'tools:ptc-only'),
+            }).trim();
             if (text.length === 0)
                 return undefined;
-            const notice = `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`;
+            const notice = `${text}\n\n${engineNotice(this.engine.displayName, endpoint !== undefined)}`;
             return capabilities === undefined ? notice : `${notice}\n\n${renderCapabilitySkills(this.engine.displayName, capabilities)}`;
         }
         catch (error) {
@@ -721,7 +731,7 @@ export class EngineRoute {
         const endpoint = await this.bridge?.endpointFor(agent);
         let conversation;
         try {
-            const instructions = await this.instructionsOf(agent, endpoint !== undefined, capabilities);
+            const instructions = await this.instructionsOf(agent, endpoint, capabilities);
             signal.throwIfAborted();
             conversation = await this.engine.open({
                 agent,

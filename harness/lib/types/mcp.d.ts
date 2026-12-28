@@ -8,6 +8,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 /** Settings one bridge instance runs with. */
 export interface HarnessMcpOptions {
     /** Candidate tool names; a name no tool registers for the Agent is skipped at listing time. */
@@ -26,6 +27,8 @@ export interface HarnessMcpEndpoint {
     readonly url: string;
     /** Headers that bind the connection to this Session. */
     readonly headers: Readonly<Record<string, string>>;
+    /** Capture the same visible definitions as tools/list for the engine's initial instructions. */
+    captureTools(): ToolStep;
     /** Drop the token and every live protocol connection of this endpoint. */
     close(): Promise<void>;
 }
@@ -60,8 +63,10 @@ export declare class HarnessMcpBridge {
     private handle;
     /** The protocol connection of one request: tool listing and calls for the token's Agent. */
     private connection;
+    /** A malformed or cyclic schema must not prevent the client from loading unrelated tools. */
+    private asMcpTool;
     /** Definitions of the configured names the Agent can call right now, as MCP tools. */
-    private tools;
+    private definitions;
     /** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
     private visible;
     private definition;

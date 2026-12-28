@@ -14,8 +14,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { ToolDefinition, ToolsService, ToolBatchResult } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node'
 import { Server as McpServer, type CallToolResult, type Tool } from '@modelcontextprotocol/server'
+import { z } from 'zod'
 
 /** Settings one bridge instance runs with. */
 export interface HarnessMcpOptions {
@@ -36,6 +38,8 @@ export interface HarnessMcpEndpoint {
   readonly url: string
   /** Headers that bind the connection to this Session. */
   readonly headers: Readonly<Record<string, string>>
+  /** Capture the same visible definitions as tools/list for the engine's initial instructions. */
+  captureTools(): ToolStep
   /** Drop the token and every live protocol connection of this endpoint. */
   close(): Promise<void>
 }
@@ -48,13 +52,22 @@ interface EndpointRecord {
   readonly servers: Set<McpServer>
   readonly endpoint: HarnessMcpEndpoint
   readonly abort: AbortController
+  readonly programs: Map<string, Promise<void>>
+  lastListed: readonly string[]
   closed: boolean
 }
 
 const MCP_PATH = '/mcp'
 const SERVER_NAME = 'dsh_harness'
 
-const INSTRUCTIONS = 'Use tools/list to discover tools available to this DSH session. Session permissions and approvals apply.'
+const INSTRUCTIONS = 'Use the exact MCP tool names and argument schemas supplied by your client. Session permissions and approvals apply.'
+
+// Raw registrations can omit the root type. Keep JSON Schema extensions such as $defs intact.
+const mcpInputSchema = z.object({
+  type: z.literal('object').default('object'),
+  properties: z.record(z.string(), z.json()).optional(),
+  required: z.array(z.string()).optional(),
+}).catchall(z.json())
 
 /** The bearer token of a request, from the Authorization header or the `token` query parameter. */
 function tokenOf(request: IncomingMessage, url: URL): string {
@@ -122,9 +135,15 @@ export class HarnessMcpBridge {
       // The token rides the query too: clients that configure no headers can mount the same endpoint.
       url: `${origin}${MCP_PATH}?token=${token}`,
       headers: { authorization: `Bearer ${token}` },
+      captureTools: () => ToolStep.capture({
+        getAll: () => this.definitions(record).filter(tool => this.asMcpTool(tool) !== undefined),
+      }, agent),
       close: async () => { await this.closeRecord(record) },
     }
-    const record: EndpointRecord = { token, agent, tools: this.options.tools, servers: new Set(), endpoint, abort: new AbortController(), closed: false }
+    const record: EndpointRecord = {
+      token, agent, tools: this.options.tools, servers: new Set(), endpoint, abort: new AbortController(),
+      programs: new Map(), lastListed: [], closed: false,
+    }
     this.records.set(token, record)
     this.byAgent.set(agent.id, endpoint)
     return endpoint
@@ -190,7 +209,9 @@ export class HarnessMcpBridge {
       response.writeHead(401).end('unknown token')
       return
     }
-    const server = this.connection(record)
+    const disconnected = new AbortController()
+    response.once('close', () => { if (!response.writableEnded) disconnected.abort() })
+    const server = this.connection(record, disconnected.signal)
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
     try {
       await server.connect(transport)
@@ -203,24 +224,49 @@ export class HarnessMcpBridge {
   }
 
   /** The protocol connection of one request: tool listing and calls for the token's Agent. */
-  private connection(record: EndpointRecord): McpServer {
+  private connection(record: EndpointRecord, disconnected: AbortSignal): McpServer {
     const server = new McpServer({ name: SERVER_NAME, version: '1.0.0' }, {
       capabilities: { tools: {} },
       instructions: INSTRUCTIONS,
     })
     record.servers.add(server)
-    server.setRequestHandler('tools/list', () => ({ tools: this.tools(record) }))
-    server.setRequestHandler('tools/call', (request, extra) => this.call(record, request.params.name, request.params.arguments ?? {}, extra.mcpReq.signal))
+    server.setRequestHandler('tools/list', () => ({
+      tools: this.definitions(record).flatMap(definition => this.asMcpTool(definition) ?? []),
+    }))
+    server.setRequestHandler('tools/call', (request, extra) => this.call(record, request.params.name, request.params.arguments ?? {},
+      AbortSignal.any([extra.mcpReq.signal, disconnected, record.abort.signal])))
     return server
   }
 
+  /** A malformed or cyclic schema must not prevent the client from loading unrelated tools. */
+  private asMcpTool(definition: ToolDefinition): Tool | undefined {
+    try {
+      const inputSchema = mcpInputSchema.parse(definition.parameters)
+      // Zod accepts cyclic JSON-shaped objects. Test the wire encoding in isolation.
+      JSON.stringify(inputSchema)
+      return { name: definition.name, description: definition.description, inputSchema }
+    } catch {
+      this.options.warn('harness mcp: skipping invalid input schema', definition.name)
+      return undefined
+    }
+  }
+
   /** Definitions of the configured names the Agent can call right now, as MCP tools. */
-  private tools(record: EndpointRecord): Tool[] {
+  private definitions(record: EndpointRecord): readonly ToolDefinition[] {
     const tools = this.ctx.get('tools')
-    if (tools === undefined) return []
-    return tools.getAll(record.agent)
-      .filter(({ name }) => this.visible(record, name))
-      .map(({ name, description, parameters }) => ({ name, description, inputSchema: parameters as Tool['inputSchema'] }))
+    if (tools === undefined || record.closed) return []
+    try {
+      const visible = tools.getAll(record.agent).filter(({ name }) => this.visible(record, name))
+      record.lastListed = visible.map(tool => tool.name)
+      return visible
+    } catch (error) {
+      // A collision can break enumeration. Only reuse names, never stale definitions or permissions.
+      this.options.warn('harness mcp: cannot enumerate tools, checking known names individually', error)
+      return [...new Set(record.tools ?? record.lastListed)].flatMap(name => {
+        if (!this.visible(record, name)) return []
+        return this.definition(tools, name, record.agent) ?? []
+      })
+    }
   }
 
   /** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
@@ -247,30 +293,46 @@ export class HarnessMcpBridge {
   }
 
   private async call(record: EndpointRecord, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> {
-    const tools = this.ctx.get('tools')
+    let tools = this.ctx.get('tools')
     if (tools === undefined) return { content: [{ type: 'text', text: 'The Host has no tool registry.' }], isError: true }
-    if (record.closed || !this.visible(record, name)
-      || this.definition(tools, name, record.agent) === undefined) {
-      return { content: [{ type: 'text', text: `unknown tool ${JSON.stringify(name)}` }], isError: true }
-    }
+    const unavailable: CallToolResult = { content: [{ type: 'text', text: `unknown tool ${JSON.stringify(name)}` }], isError: true }
+    if (record.closed || !this.visible(record, name)) return unavailable
+    const definition = this.definition(tools, name, record.agent)
+    if (!definition || !this.asMcpTool(definition)) return unavailable
+    // Independent HTTP calls bypass the host's batch scheduler. Each persistent program
+    // runtime accepts one execution per Agent. Queue before dispatch, never replay a program.
+    const program = name === 'run_code' || name === 'cua_run_code'
+    const previous = program ? record.programs.get(name) : undefined
+    const slot = program ? Promise.withResolvers<void>() : undefined
+    if (slot) record.programs.set(name, slot.promise)
     try {
-      const combined = AbortSignal.any([signal, record.abort.signal])
-      combined.throwIfAborted()
+      if (previous) {
+        await previous
+        tools = this.ctx.get('tools')
+        if (!tools || record.closed || !this.visible(record, name)
+          || this.definition(tools, name, record.agent) !== definition) return unavailable
+      }
+      signal.throwIfAborted()
       const call = toolCall(name, args)
       const finish = beginTool(record.agent.session, call)
       let batch: ToolBatchResult | undefined
       try {
-        batch = await tools.execute({ calls: [call], agent: record.agent, signal: combined })
+        batch = await tools.execute({ calls: [call], agent: record.agent, signal })
       } finally {
         finish?.(batch?.results[0]?.result)
       }
       const outcome = batch.results[0]
       if (outcome === undefined) return { content: [{ type: 'text', text: 'The tool registry settled without a result.' }], isError: true }
       const content = [...outcome.result.content, ...batch.additionalContexts.flatMap(message => message.content)]
-      return await callResult(this.ctx, record.agent, content, outcome.result.isError, combined)
+      return await callResult(this.ctx, record.agent, content, outcome.result.isError, signal)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
       return { content: [{ type: 'text', text: `The tool call failed: ${message}` }], isError: true }
+    } finally {
+      if (slot) {
+        slot.resolve()
+        if (record.programs.get(name) === slot.promise) record.programs.delete(name)
+      }
     }
   }
 }

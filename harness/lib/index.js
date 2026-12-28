@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { LlmAdapter, LlmError, assistantStreamFirstTokenTime, createAssistantMessage, createToolResultMessage, createUserMessage, isAgentLoopRequest, lastAssistantStreamChunk, resolveRetryPolicy } from "@deepseek-ai/dsh-llm";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { brandString } from "@deepseek-ai/dsh-brand";
-import { ToolExecutionPipeline, executeToolBatch } from "@deepseek-ai/dsh-tools/pipeline";
+import { ToolExecutionPipeline, ToolStep, executeToolBatch } from "@deepseek-ai/dsh-tools/pipeline";
 import { Service } from "@deepseek-ai/cordis";
 import z$1 from "@deepseek-ai/schemastery";
 import { MAX_TIMER_DELAY_MS } from "@deepseek-ai/dsh-timeout";
@@ -2888,12 +2888,13 @@ function restrictedMessage(displayName, mode) {
 * @returns the adapter note.
 */
 function engineNotice(displayName, mcpMounted) {
-	const tools = mcpMounted ? "DeepSeek Harness tools are mounted as the MCP server `dsh`. Use tools/list for the current session. Availability depends on its plugins, preset and permissions." : "DeepSeek Harness plugin tools are not mounted in this engine.";
+	const tools = mcpMounted ? "Use the exact MCP tool names and argument schemas exposed by this engine for the current DeepSeek Harness session. Call SDK bindings inside the program tool that declares them. Session permissions and approvals apply." : "DeepSeek Harness plugin tools are not mounted in this engine.";
 	return [
 		"## Execution environment",
 		"",
 		`This Session runs on the ${displayName} engine. The rules, stages, and acceptance standards above still govern your work and take precedence over your harness defaults.`,
-		tools
+		tools,
+		...process.platform === "win32" ? ["When using PowerShell, quote literal paths and read UTF-8 files with Get-Content -Encoding utf8. With rg, pass directories and -g patterns separately. An rg exit code of 1 means no matches. Check diagnostics before retrying."] : []
 	].join("\n");
 }
 /** Latest real user input id, ignoring the empty runtime-context continuation that only opens a native step. */
@@ -3412,20 +3413,25 @@ var EngineRoute = class {
 	* Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
 	* native loop. Several engines keep their own system prompt: the rendered text is appended there.
 	* @param agent - Agent whose Session and preset the prompt describes.
-	* @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
+	* @param endpoint - the Host tool endpoint exposed to this conversation, if enabled.
 	* @param capabilities - resolved Skills Console capabilities; when present the unified skills section is appended.
 	* @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
 	*/
-	async instructionsOf(agent, mcpMounted, capabilities) {
+	async instructionsOf(agent, endpoint, capabilities) {
 		const systemPrompt = this.ctx.get("systemPrompt");
 		if (systemPrompt === void 0) return void 0;
 		try {
-			const text = renderPrompt(await systemPrompt.assemble({
+			const assembly = await systemPrompt.assemble({
 				agent,
-				session: agent.session
-			})).trim();
+				session: agent.session,
+				...endpoint && { toolStep: endpoint.captureTools() }
+			});
+			const text = renderPrompt({
+				...assembly,
+				sections: assembly.sections.filter((section) => section.name !== "tools:ptc-only")
+			}).trim();
 			if (text.length === 0) return void 0;
-			const notice = `${text}\n\n${engineNotice(this.engine.displayName, mcpMounted)}`;
+			const notice = `${text}\n\n${engineNotice(this.engine.displayName, endpoint !== void 0)}`;
 			return capabilities === void 0 ? notice : `${notice}\n\n${renderCapabilitySkills(this.engine.displayName, capabilities)}`;
 		} catch (error) {
 			this.ctx.logger.warn(`harness ${this.engine.id}: system prompt assembly failed: %o`, error);
@@ -3447,7 +3453,7 @@ var EngineRoute = class {
 		const endpoint = await this.bridge?.endpointFor(agent);
 		let conversation;
 		try {
-			const instructions = await this.instructionsOf(agent, endpoint !== void 0, capabilities);
+			const instructions = await this.instructionsOf(agent, endpoint, capabilities);
 			signal.throwIfAborted();
 			conversation = await this.engine.open({
 				agent,
@@ -4260,7 +4266,12 @@ function enginesProjection(read) {
 */
 const MCP_PATH = "/mcp";
 const SERVER_NAME = "dsh_harness";
-const INSTRUCTIONS = "Use tools/list to discover tools available to this DSH session. Session permissions and approvals apply.";
+const INSTRUCTIONS = "Use the exact MCP tool names and argument schemas supplied by your client. Session permissions and approvals apply.";
+const mcpInputSchema = z.object({
+	type: z.literal("object").default("object"),
+	properties: z.record(z.string(), z.json()).optional(),
+	required: z.array(z.string()).optional()
+}).catchall(z.json());
 /** The bearer token of a request, from the Authorization header or the `token` query parameter. */
 function tokenOf(request, url) {
 	const header = request.headers.authorization;
@@ -4340,6 +4351,7 @@ var HarnessMcpBridge = class {
 		const endpoint = {
 			url: `${origin}${MCP_PATH}?token=${token}`,
 			headers: { authorization: `Bearer ${token}` },
+			captureTools: () => ToolStep.capture({ getAll: () => this.definitions(record).filter((tool) => this.asMcpTool(tool) !== void 0) }, agent),
 			close: async () => {
 				await this.closeRecord(record);
 			}
@@ -4351,6 +4363,8 @@ var HarnessMcpBridge = class {
 			servers: /* @__PURE__ */ new Set(),
 			endpoint,
 			abort: new AbortController(),
+			programs: /* @__PURE__ */ new Map(),
+			lastListed: [],
 			closed: false
 		};
 		this.records.set(token, record);
@@ -4418,7 +4432,11 @@ var HarnessMcpBridge = class {
 			response.writeHead(401).end("unknown token");
 			return;
 		}
-		const server = this.connection(record);
+		const disconnected = new AbortController();
+		response.once("close", () => {
+			if (!response.writableEnded) disconnected.abort();
+		});
+		const server = this.connection(record, disconnected.signal);
 		const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: void 0 });
 		try {
 			await server.connect(transport);
@@ -4430,7 +4448,7 @@ var HarnessMcpBridge = class {
 		}
 	}
 	/** The protocol connection of one request: tool listing and calls for the token's Agent. */
-	connection(record) {
+	connection(record, disconnected) {
 		const server = new Server({
 			name: SERVER_NAME,
 			version: "1.0.0"
@@ -4439,19 +4457,44 @@ var HarnessMcpBridge = class {
 			instructions: INSTRUCTIONS
 		});
 		record.servers.add(server);
-		server.setRequestHandler("tools/list", () => ({ tools: this.tools(record) }));
-		server.setRequestHandler("tools/call", (request, extra) => this.call(record, request.params.name, request.params.arguments ?? {}, extra.mcpReq.signal));
+		server.setRequestHandler("tools/list", () => ({ tools: this.definitions(record).flatMap((definition) => this.asMcpTool(definition) ?? []) }));
+		server.setRequestHandler("tools/call", (request, extra) => this.call(record, request.params.name, request.params.arguments ?? {}, AbortSignal.any([
+			extra.mcpReq.signal,
+			disconnected,
+			record.abort.signal
+		])));
 		return server;
 	}
+	/** A malformed or cyclic schema must not prevent the client from loading unrelated tools. */
+	asMcpTool(definition) {
+		try {
+			const inputSchema = mcpInputSchema.parse(definition.parameters);
+			JSON.stringify(inputSchema);
+			return {
+				name: definition.name,
+				description: definition.description,
+				inputSchema
+			};
+		} catch {
+			this.options.warn("harness mcp: skipping invalid input schema", definition.name);
+			return;
+		}
+	}
 	/** Definitions of the configured names the Agent can call right now, as MCP tools. */
-	tools(record) {
+	definitions(record) {
 		const tools = this.ctx.get("tools");
-		if (tools === void 0) return [];
-		return tools.getAll(record.agent).filter(({ name }) => this.visible(record, name)).map(({ name, description, parameters }) => ({
-			name,
-			description,
-			inputSchema: parameters
-		}));
+		if (tools === void 0 || record.closed) return [];
+		try {
+			const visible = tools.getAll(record.agent).filter(({ name }) => this.visible(record, name));
+			record.lastListed = visible.map((tool) => tool.name);
+			return visible;
+		} catch (error) {
+			this.options.warn("harness mcp: cannot enumerate tools, checking known names individually", error);
+			return [...new Set(record.tools ?? record.lastListed)].flatMap((name) => {
+				if (!this.visible(record, name)) return [];
+				return this.definition(tools, name, record.agent) ?? [];
+			});
+		}
 	}
 	/** Whether the allowlist and the Agent's capability filter both admit one tool; a throwing filter hides it. */
 	visible(record, name) {
@@ -4474,7 +4517,7 @@ var HarnessMcpBridge = class {
 		}
 	}
 	async call(record, name, args, signal) {
-		const tools = this.ctx.get("tools");
+		let tools = this.ctx.get("tools");
 		if (tools === void 0) return {
 			content: [{
 				type: "text",
@@ -4482,16 +4525,27 @@ var HarnessMcpBridge = class {
 			}],
 			isError: true
 		};
-		if (record.closed || !this.visible(record, name) || this.definition(tools, name, record.agent) === void 0) return {
+		const unavailable = {
 			content: [{
 				type: "text",
 				text: `unknown tool ${JSON.stringify(name)}`
 			}],
 			isError: true
 		};
+		if (record.closed || !this.visible(record, name)) return unavailable;
+		const definition = this.definition(tools, name, record.agent);
+		if (!definition || !this.asMcpTool(definition)) return unavailable;
+		const program = name === "run_code" || name === "cua_run_code";
+		const previous = program ? record.programs.get(name) : void 0;
+		const slot = program ? Promise.withResolvers() : void 0;
+		if (slot) record.programs.set(name, slot.promise);
 		try {
-			const combined = AbortSignal.any([signal, record.abort.signal]);
-			combined.throwIfAborted();
+			if (previous) {
+				await previous;
+				tools = this.ctx.get("tools");
+				if (!tools || record.closed || !this.visible(record, name) || this.definition(tools, name, record.agent) !== definition) return unavailable;
+			}
+			signal.throwIfAborted();
 			const call = toolCall(name, args);
 			const finish = beginTool(record.agent.session, call);
 			let batch;
@@ -4499,7 +4553,7 @@ var HarnessMcpBridge = class {
 				batch = await tools.execute({
 					calls: [call],
 					agent: record.agent,
-					signal: combined
+					signal
 				});
 			} finally {
 				finish?.(batch?.results[0]?.result);
@@ -4513,7 +4567,7 @@ var HarnessMcpBridge = class {
 				isError: true
 			};
 			const content = [...outcome.result.content, ...batch.additionalContexts.flatMap((message) => message.content)];
-			return await callResult(this.ctx, record.agent, content, outcome.result.isError, combined);
+			return await callResult(this.ctx, record.agent, content, outcome.result.isError, signal);
 		} catch (error) {
 			return {
 				content: [{
@@ -4522,6 +4576,11 @@ var HarnessMcpBridge = class {
 				}],
 				isError: true
 			};
+		} finally {
+			if (slot) {
+				slot.resolve();
+				if (record.programs.get(name) === slot.promise) record.programs.delete(name);
+			}
 		}
 	}
 };
