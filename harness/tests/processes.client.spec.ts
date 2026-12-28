@@ -5,11 +5,12 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { SessionPanelActivity } from '@deepseek-ai/dsh-client-ui-session-panel/client'
-import { observeProcesses, processActivity, registerActivities, subagentActivities, type ProcessSnapshot, type SubagentBridge } from '../src/client/processes.ts'
+import { observeProcesses, registerActivities, subagentActivities, type ProcessSnapshot, type SubagentBridge } from '../src/client/processes.ts'
 import { contextReadings } from '../src/client/context.ts'
 import { processLocales, translateProcess, type ProcessTranslate } from '../src/client/process-locales.ts'
 import type { EngineProcessStatus, HarnessSubagent } from '../src/preferences.ts'
-import { ProcessDetailsPanel, ProcessHoverDetails, SubagentCatalogEnrichment, SubagentDetailsPanel } from '../src/client/process-details.tsx'
+import { SubagentCatalogEnrichment, SubagentDetailsPanel } from '../src/client/process-details.tsx'
+import { processStatusText } from '../src/client/process-details-model.ts'
 
 const idle: ProcessSnapshot = { engine: null, status: 'idle', error: null, updatedAt: null, retrying: false }
 
@@ -271,7 +272,7 @@ it('publishes agent-only transitions while the parent turn is idle', async () =>
   }
 })
 
-it('uses native-style activities for external agents and processes without listing every tool', async () => {
+it('uses native-style activities for external agents without listing every tool', async () => {
   vi.useFakeTimers()
   vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   const id = brandString<SessionId>('activity')
@@ -302,13 +303,11 @@ it('uses native-style activities for external agents and processes without listi
     },
   } as unknown as Context
   registerActivities(ctx)
-  expect(items.map(entry => [entry.id, entry.title()])).toEqual([
-    ['harness-agents', '子智能体'], ['harness-process', '后台任务'],
-  ])
-  const group = (key: string) => items.find(entry => entry.id === key)!.observe(id)
-  const agents = group('harness-agents')
-  const processes = group('harness-process')
-  const dispose = [agents, processes].map(source => source.subscribe(() => {}))
+  // The 后台任务 section belongs to the native host panel: the plugin registers no process row.
+  expect(items.map(entry => [entry.id, entry.title()])).toEqual([['harness-agents', '子智能体']])
+  expect(items.some(entry => entry.id === 'harness-process' || entry.title() === '后台任务')).toBe(false)
+  const agents = items.find(entry => entry.id === 'harness-agents')!.observe(id)
+  const dispose = agents.subscribe(() => {})
   try {
     expect(call).not.toHaveBeenCalled()
     retention.set(true)
@@ -323,18 +322,6 @@ it('uses native-style activities for external agents and processes without listi
     expect(agent.time).toEqual(expect.any(Number))
     expect(agent.onStop).toBeUndefined()
     expect(agent.details?.usage).toBeUndefined()
-    let process = processes.getSnapshot()[0]!
-    expect(process).toMatchObject({
-      id: 'process', status: 'running', text: 'Pi · 读取', action: { kind: 'expand' },
-      details: {
-        title: 'Pi', statusText: '运行中 · 读取',
-        description: ['引擎 · Pi', '模式 · work', '子进程 · 2', '检查代码'],
-      },
-    })
-    expect(process.time).toEqual(expect.any(Number))
-    expect(process.details?.usage).toBeUndefined()
-    expect(process.onStop).toBeTypeOf('function')
-    const observedProcessTime = process.time
     const observedAgentTime = agent.time
     engine.subagents[0]!.status = 'waiting'
     engine.tools[0]!.status = 'completed'
@@ -342,22 +329,57 @@ it('uses native-style activities for external agents and processes without listi
     await vi.advanceTimersByTimeAsync(1000)
     const waiting = agents.getSnapshot()[0]!
     expect(waiting).toMatchObject({ status: 'waiting', time: observedAgentTime, details: { statusText: '等待中' } })
-    process = processes.getSnapshot()[0]!
-    expect(process).toMatchObject({
-      status: 'running', text: 'Pi · 子进程 2', time: observedProcessTime,
-      details: {
-        statusText: '模型处理中',
-        description: ['引擎 · Pi', '模式 · plan', '子进程 · 2', '检查代码'],
-      },
-    })
-    expect(process.onStop).toBeTypeOf('function')
-    expect(await process.onStop?.()).toBe(true)
-    expect(call).toHaveBeenLastCalledWith('/harness-settings', 'stop', id)
     lock.set(null)
     expect(agents.getSnapshot()).toEqual([])
-    expect(processes.getSnapshot()).toEqual([])
   } finally {
-    dispose.forEach(stop => stop())
+    dispose()
+  }
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('leaves 后台任务 empty for an external engine session even while the engine runs tools', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const id = brandString<SessionId>('no-process-row')
+  const lock = createSnapshotStore<{ selection: { provider: string } } | null>({ selection: { provider: 'custom' } })
+  const session = {
+    ...createSnapshotStore({ running: true }),
+    projections: { faceOf: () => lock },
+  }
+  // A busy engine with live tools but no subagents: the native jobs section must stay empty.
+  const call = vi.fn(async () => ({
+    ok: true, value: {
+      engine: 'Codex', engineName: 'Codex', busy: true, children: 0,
+      tools: [{ id: 't1', title: '执行', status: 'in_progress' }],
+    },
+  }))
+  const items: SessionPanelActivity[] = []
+  const retention = createSnapshotStore(false)
+  const ctx = {
+    get: () => ({ rpc: { call } }),
+    on: () => () => {},
+    slots: { inject: () => {} },
+    inject: (_keys: string[], apply: (context: unknown) => void) => apply({
+      effect: (run: () => void) => run(),
+      sessionPanelActivities: { register: (entry: SessionPanelActivity) => items.push(entry) },
+    }),
+    sessions: {
+      binding: () => retention.getSnapshot() ? { session } : undefined,
+      retainInfo: () => retention,
+    },
+  } as unknown as Context
+  registerActivities(ctx)
+  expect(items.map(entry => entry.id)).toEqual(['harness-agents'])
+  expect(items.some(entry => entry.title() === '后台任务')).toBe(false)
+  const agents = items[0]!.observe(id)
+  const dispose = agents.subscribe(() => {})
+  try {
+    retention.set(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(call).toHaveBeenCalledWith('/harness-settings', 'processes', id, expect.any(AbortSignal))
+    expect(agents.getSnapshot()).toEqual([])
+  } finally {
+    dispose()
   }
   expect(vi.getTimerCount()).toBe(0)
 })
@@ -560,85 +582,22 @@ it('mirrors the native catalog: covered agents yield, bridged children navigate 
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it('projects the engine process with current-tool text, active-only stop and real usage', () => {
-  const stop = vi.fn(async () => true)
-  const running: EngineProcessStatus = {
-    engine: 'codex', engineName: 'Codex', provider: 'openai', model: 'gpt-5', busy: true, children: 3, mode: 'work',
-    plan: ['检查', '  ', '提交'], contextUsed: 12000, contextWindow: 200000, turnTokens: 12345, turnDurationMs: 5000,
-    startedAt: 1000, lastActiveAt: 2000,
-    tools: [
-      { id: 't1', title: '执行', kind: 'execute', status: 'in_progress', summary: 'npm test', startedAt: 100 },
-      { id: 't0', title: '读取', kind: 'read', status: 'in_progress', summary: 'a.ts', startedAt: 50 },
-    ],
-  }
-  const active = processActivity(running, { t: zhT, stop, now: 9999 })
-  expect(active).toMatchObject({
-    id: 'process', status: 'running', text: 'Codex · npm test', time: 1000, action: { kind: 'expand' },
-    details: {
-      title: 'Codex', statusText: '运行中 · 执行',
-      description: ['引擎 · Codex', '模型 · openai/gpt-5', '模式 · work', '子进程 · 3', '上下文 · 12K / 200K', '检查', '提交'],
-      usage: { tokens: 12345 },
-    },
-  })
-  expect(active.details?.usage).toEqual({ tokens: 12345 })
-  expect(active.onStop).toBe(stop)
-
-  const waitingChildren: EngineProcessStatus = {
-    engine: 'codex', engineName: 'Codex', busy: false, children: 2, turnTokens: 4200, turnDurationMs: 6500, lastActiveAt: 9000,
-    tools: [{ id: 'done', title: '读取配置', kind: 'read', status: 'completed', startedAt: 100, finishedAt: 200 }],
-  }
-  const childActive = processActivity(waitingChildren, { t: zhT, stop })
-  expect(childActive).toMatchObject({
-    status: 'running', text: 'Codex · 子进程 2', time: 9000,
-    details: { statusText: '子进程运行中', usage: { tokens: 4200, durationMs: 6500 } },
-  })
-  expect(childActive.onStop).toBe(stop)
-
-  const idle: EngineProcessStatus = {
-    engine: 'codex', engineName: 'Codex', busy: false, children: 0, lastActiveAt: 9000, turnTokens: 500, turnDurationMs: 0,
-  }
-  const settled = processActivity(idle, { t: zhT, stop })
-  expect(settled).toMatchObject({
-    status: 'inactive', text: 'Codex', time: 9000,
-    details: { statusText: '已就绪 · 上次运行 0ms', usage: { tokens: 500, durationMs: 0 } },
-  })
-  expect(settled.onStop).toBeUndefined()
-  expect('onStop' in settled).toBe(false)
-
-  const bare = processActivity({ engine: 'Pi', busy: false, children: 0 }, { t: zhT, observedAt: () => 4242, now: 9999, stop })
-  expect(bare).toMatchObject({
-    status: 'inactive', text: 'Pi', time: 4242,
-    details: { title: 'Pi', statusText: '已就绪', description: ['引擎 · Pi'] },
-  })
-  expect(bare.details?.usage).toBeUndefined()
-  expect(bare.onStop).toBeUndefined()
-  expect('onStop' in bare).toBe(false)
-})
-
-it('derives process status text and description only from real fields', () => {
+it('derives process status text only from real fields for the kept details drawer', () => {
+  // processStatusText stays in use by ProcessPanelBody (engine-center-facing details).
   const modelBusy: EngineProcessStatus = { engine: 'Pi', busy: true, children: 0, turnTokens: 10 }
-  expect(processActivity(modelBusy, { t: zhT })).toMatchObject({
-    status: 'running', text: 'Pi', details: { statusText: '模型处理中', usage: { tokens: 10 } },
-  })
-  expect(processActivity(modelBusy, { t: zhT }).details?.description).toEqual(['引擎 · Pi'])
+  expect(processStatusText(modelBusy, zhT)).toBe('模型处理中')
 
   const pendingTool: EngineProcessStatus = {
     engine: 'Pi', busy: true, children: 0,
     tools: [{ id: 'p', title: '读取配置', status: 'pending' }],
   }
-  expect(processActivity(pendingTool, { t: zhT })).toMatchObject({
-    text: 'Pi · 读取配置', details: { statusText: '运行中 · 读取配置' },
-  })
-  const english = processActivity({ ...modelBusy, model: 'm1', contextUsed: 1500 }, { t: enT })
-  expect(english.details).toMatchObject({
-    statusText: 'Model working',
-    description: ['Engine · Pi', 'Model · m1', 'Context · 1.5K'],
-  })
-  const idleEnglish = processActivity({ engine: 'Pi', busy: false, children: 1 }, { t: enT })
-  expect(idleEnglish).toMatchObject({ text: 'Pi · 1 subprocesses', details: { statusText: 'Subprocesses running' } })
+  expect(processStatusText(pendingTool, zhT)).toBe('运行中 · 读取配置')
+  expect(processStatusText({ engine: 'Pi', busy: false, children: 1 }, enT)).toBe('Subprocesses running')
+  expect(processStatusText({ engine: 'Pi', busy: false, children: 0, turnDurationMs: 0 }, zhT)).toBe('已就绪 · 上次运行 0ms')
+  expect(processStatusText({ engine: 'Pi', busy: false, children: 0 }, zhT)).toBe('已就绪')
 })
 
-it('registers hover/details and expanded/content slots for both activity ids with the shared observer', async () => {
+it('registers the agents activity plus its hover/content slots with the shared observer, and no process row', async () => {
   const slots: { name: string; options: Record<string, unknown>; component: unknown }[] = []
   const inject = vi.fn((name: string, run: () => unknown) => { run() })
   const register = vi.fn((options: Record<string, unknown>, component: unknown) => {
@@ -656,28 +615,23 @@ it('registers hover/details and expanded/content slots for both activity ids wit
   } as unknown as Context
   registerActivities(ctx)
   expect(registered.map(entry => [entry.id, entry.title(), entry.order])).toEqual([
-    ['harness-agents', '子智能体', 205], ['harness-process', '后台任务', 305],
+    ['harness-agents', '子智能体', 205],
   ])
   expect(inject.mock.calls.map(call => call[0])).toEqual([
     'conversation.session.panel.activity.icon',
-    'conversation.session.panel.activity.icon',
     'conversation.session.panel.activity.item.details',
-    'conversation.session.panel.activity.item.details',
-    'conversation.session.panel.activity.item.content',
     'conversation.session.panel.activity.item.content',
   ])
   expect(slots.map(slot => [slot.name, slot.options.key, slot.options.locale ?? null])).toEqual([
     ['conversation.session.panel.activity.icon', 'harness-agents', null],
-    ['conversation.session.panel.activity.icon', 'harness-process', null],
-    ['conversation.session.panel.activity.item.details', 'harness-process', 'harness'],
     ['conversation.session.panel.activity.item.details', 'subagents', 'harness'],
     ['conversation.session.panel.activity.item.content', 'harness-agents', 'harness'],
-    ['conversation.session.panel.activity.item.content', 'harness-process', 'harness'],
   ])
+  expect(slots.some(slot => slot.options.key === 'harness-process')).toBe(false)
   const detailComponents = slots.filter(slot => slot.name === 'conversation.session.panel.activity.item.details')
-  expect(detailComponents.map(slot => slot.component)).toEqual([ProcessHoverDetails, SubagentCatalogEnrichment])
+  expect(detailComponents.map(slot => slot.component)).toEqual([SubagentCatalogEnrichment])
   const contentComponents = slots.filter(slot => slot.name === 'conversation.session.panel.activity.item.content')
-  expect(contentComponents.map(slot => slot.component)).toEqual([SubagentDetailsPanel, ProcessDetailsPanel])
+  expect(contentComponents.map(slot => slot.component)).toEqual([SubagentDetailsPanel])
   for (const slot of [...detailComponents, ...contentComponents]) {
     expect(typeof slot.options.inject).toBe('function')
     const injected = (slot.options.inject as () => { observe: (id: SessionId) => { getSnapshot: () => ProcessSnapshot; subscribe: (listener: () => void) => () => void } })()

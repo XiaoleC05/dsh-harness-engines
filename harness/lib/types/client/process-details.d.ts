@@ -43,11 +43,19 @@ export declare function SubagentPanelBody({ agent, t }: {
     readonly agent: HarnessSubagent;
     readonly t: ProcessTranslate;
 }): ReactNode;
-/** Hover slot entry keyed by `harness-process`. */
+/**
+ * Hover slot body for the engine process row, keyed by the process activity id.
+ * The session panel no longer registers a process row itself; the component is
+ * kept for the engine center's process details surface.
+ */
 export declare function ProcessHoverDetails({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode;
 /** Expanded slot entry keyed by `harness-agents`. */
 export declare function SubagentDetailsPanel({ sessionId, itemId, observe, t }: ProcessDetailsPanelProps): ReactNode;
-/** Expanded slot entry keyed by `harness-process`. */
+/**
+ * Expanded slot body for the engine process row, keyed by the process activity
+ * id. The session panel no longer registers a process row itself; the component
+ * is kept for the engine center's process details surface.
+ */
 export declare function ProcessDetailsPanel({ sessionId, itemId, observe, t }: ProcessDetailsPanelProps): ReactNode;
 export {};
 //# sourceMappingURL=process-details.d.ts.map

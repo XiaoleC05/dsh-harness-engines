@@ -178,22 +178,6 @@ export function processStatusText(engine: EngineProcessStatus, t: ProcessTransla
   return t('process.status.ready')
 }
 
-/** Hover description lines for a process: only real fields are listed, followed by plan steps. */
-export function processDescription(engine: EngineProcessStatus, t: ProcessTranslate): string[] {
-  const lines: string[] = []
-  const name = processEngineLabel(engine)
-  if (name !== '') lines.push(t('process.field.engine', { value: name }))
-  const model = processModelLabel(engine)
-  if (model !== undefined) lines.push(t('process.field.model', { value: model }))
-  const mode = clean(engine.mode)
-  if (mode !== undefined) lines.push(t('process.field.mode', { value: mode }))
-  if (engine.children > 0) lines.push(t('process.field.children', { value: engine.children }))
-  const context = formatContext(engine)
-  if (context !== undefined) lines.push(t('process.field.context', { value: context }))
-  lines.push(...planSteps(engine))
-  return lines
-}
-
 /** Short display name of a subagent, preferring its real name and role. */
 export function agentTitle(agent: HarnessSubagent): string {
   return clean(agent.name) ?? clean(agent.role) ?? agent.id

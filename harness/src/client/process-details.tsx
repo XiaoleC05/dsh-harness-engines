@@ -379,7 +379,11 @@ export function SubagentPanelBody({ agent, t }: { readonly agent: HarnessSubagen
   )
 }
 
-/** Hover slot entry keyed by `harness-process`. */
+/**
+ * Hover slot body for the engine process row, keyed by the process activity id.
+ * The session panel no longer registers a process row itself; the component is
+ * kept for the engine center's process details surface.
+ */
 export function ProcessHoverDetails({ sessionId, itemId, observe, t }: ProcessHoverDetailsProps): ReactNode {
   const snapshot = useProcessSnapshot(observe, sessionId)
   const engine = snapshot.engine
@@ -395,7 +399,11 @@ export function SubagentDetailsPanel({ sessionId, itemId, observe, t }: ProcessD
   return <SubagentPanelBody agent={agent} t={t} />
 }
 
-/** Expanded slot entry keyed by `harness-process`. */
+/**
+ * Expanded slot body for the engine process row, keyed by the process activity
+ * id. The session panel no longer registers a process row itself; the component
+ * is kept for the engine center's process details surface.
+ */
 export function ProcessDetailsPanel({ sessionId, itemId, observe, t }: ProcessDetailsPanelProps): ReactNode {
   const snapshot = useProcessSnapshot(observe, sessionId)
   const engine = snapshot.engine
