@@ -2,6 +2,11 @@
 
 在 DeepSeek Harness 里为每个会话选择 DeepSeek、Claude Code、Codex、Pi、Antigravity（ACP）、Grok Build（ACP）、OpenCode（ACP）、Oh My Pi（ACP）、Kimi Code（ACP）、MiniMax Code（ACP）或 ZCode（ACP 适配器），并在首轮后锁定引擎和模型。
 
+[![repo-check](https://github.com/XiaoleC05/dsh-harness-engines/actions/workflows/repo-check.yml/badge.svg)](https://github.com/XiaoleC05/dsh-harness-engines/actions/workflows/repo-check.yml)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[![会话引擎绑定与上下文占用](docs/assets/composer-context.png)](docs/assets/composer-context.png)
+
 > 兼容 DSH 0.4.0-rc.1 · 发布版本 0.5.0（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
@@ -157,4 +162,4 @@ ZCode 用 Node 直接运行第三方 Apache-2.0 ACP 适配器 `acp-extension-zco
 
 ## 变更与许可
 
-六包均为 MIT 许可，各自附带 `LICENSE`：`harness-bundle/LICENSE`、`harness/LICENSE`、`harness-engine-acp/LICENSE`、`harness-engine-claude/LICENSE`、`harness-engine-codex/LICENSE`、`harness-engine-pi/LICENSE`。变更见 [CHANGELOG.md](CHANGELOG.md)；发布与验证限制同时记录在 [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)。源码与问题跟踪：[XiaoleC05/dsh-workbench](https://github.com/XiaoleC05/dsh-workbench)。
+六包均为 MIT 许可，各自附带 `LICENSE`：`harness-bundle/LICENSE`、`harness/LICENSE`、`harness-engine-acp/LICENSE`、`harness-engine-claude/LICENSE`、`harness-engine-codex/LICENSE`、`harness-engine-pi/LICENSE`；根目录亦提供同一 MIT [LICENSE](LICENSE)。变更见 [CHANGELOG.md](CHANGELOG.md)；发布与验证限制同时记录在 [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)。源码与问题跟踪：[XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines/issues)。
