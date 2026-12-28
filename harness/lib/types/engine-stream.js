@@ -424,9 +424,9 @@ export class EngineTurnStream {
         else if (event.detail !== undefined)
             record?.update(event.detail);
     }
-    finishOpenTools(round) {
+    finishOpenTools(round, completed = false) {
         for (const record of round.toolRecords.values())
-            record.finish('failed');
+            record.finish(completed ? 'unreported' : 'failed');
     }
     pushUsage(round) {
         if (round.usage !== undefined)
@@ -457,7 +457,7 @@ export class EngineTurnStream {
         const outcome = round.finalOutcome;
         if (outcome === undefined)
             return;
-        this.finishOpenTools(round);
+        this.finishOpenTools(round, outcome.kind === 'completed' && !this.aborting);
         round.writer.close();
         if (outcome.kind === 'completed' || outcome.kind === 'max-tokens') {
             this.pushUsage(round);

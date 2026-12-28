@@ -76,6 +76,10 @@ export function beginTool(session, call) {
         }, { surfaceOp: 'append', sourceEventSeqs: [seq] });
     };
 }
+/** Keep live status and the tool result consistent when a backend omits the terminal update. */
+export function unfinishedToolFailed(completed, detail) {
+    return !completed || !!detail?.error || (detail?.exitCode !== undefined && detail.exitCode !== 0);
+}
 const INPUT_CLIP = 24_000;
 const OUTPUT_CLIP = 32_000;
 const STRING_CLIP = 8_000;
@@ -283,10 +287,14 @@ export function beginExternalTool(session, engine, tool) {
                 if (clean)
                     pending = mergeDetail(pending, clean);
             }
-            const output = pending?.output || pending?.error;
+            const failed = status === 'failed' || (status === 'unreported' && unfinishedToolFailed(true, pending));
+            const fallback = failed
+                ? pending?.exitCode ? `命令退出码为 ${pending.exitCode}` : '执行失败'
+                : status === 'unreported' ? '本轮已结束，引擎未报告该工具的最终结果。' : '已完成';
+            const output = pending?.output || pending?.error || fallback;
             const message = createToolResultMessage({
-                callId: call.id, content: [{ type: 'text', text: output || (status === 'completed' ? '已完成' : '执行失败') }],
-                isError: status === 'failed',
+                callId: call.id, content: [{ type: 'text', text: output }],
+                isError: failed,
             });
             session.append('tool/result', {
                 ...step, message,

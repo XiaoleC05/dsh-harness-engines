@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { appendHostRecord, resolveCredentialValue } from './host.ts'
-import { currentStep, summarizeToolDetail, waitForSnapshot } from './native-tools.ts'
+import { currentStep, summarizeToolDetail, unfinishedToolFailed, waitForSnapshot } from './native-tools.ts'
 import { EngineTurnStream } from './engine-stream.ts'
 import { SubagentSessionBridge } from './subagent-sessions.ts'
 import {
@@ -499,6 +499,8 @@ export class EngineRoute {
     let costUsd: number | undefined
     let status = 'failed'
     const native = active.native
+    // The live list is capped at 64. Retain settled ids across every step of this turn.
+    const settledTools = new Set<string>()
     let opened: PoolEntry | undefined
     const host = currentStep(agent.session) ?? { turn: 0, step: ++this.untrackedCalls }
     const turnNumber = host.turn
@@ -575,10 +577,10 @@ export class EngineRoute {
           let emittedTitle: string | undefined
           if (event.kind === 'tool') {
             const id = event.callId
+            if (settledTools.has(id)) return
             const previous = entry.tools.get(id)
             const terminal = event.status === 'completed' || event.status === 'failed'
-            // A settled call never reopens: late non-terminal updates must not downgrade status or resume its timer.
-            if ((previous?.status === 'completed' || previous?.status === 'failed') && !terminal) return
+            if (terminal) settledTools.add(id)
             const title = safeTitle(event.title || previous?.title || event.toolKind || '工具')
             emittedTitle = title
             if (/^(?:mcp__)?dsh(?:_[a-f0-9]{12})?(?:__|\.)/iu.test(title)) native.add(id)
@@ -634,7 +636,8 @@ export class EngineRoute {
         // Close interrupted cards so no tool stays running after its turn settles.
         for (const [id, tool] of opened.tools) {
           if (tool.status === 'pending' || tool.status === 'in_progress') {
-            opened.tools.set(id, { ...tool, status: status === 'completed' ? 'completed' : 'failed', finishedAt: Date.now() })
+            const failed = unfinishedToolFailed(row.status === 'completed', tool)
+            opened.tools.set(id, { ...tool, status: failed ? 'failed' : 'completed', finishedAt: Date.now() })
           }
         }
         const info = this.turnInfo.get(agent.id)

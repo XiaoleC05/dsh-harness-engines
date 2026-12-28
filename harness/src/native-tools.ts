@@ -101,7 +101,12 @@ export interface ExternalToolRecord {
   /** Replace the pending detail snapshot with a newer engine state; appends nothing. */
   update(detail: HarnessEngineToolDetail): void
   /** Append the result once; later states of the same call are ignored. */
-  finish(status: 'completed' | 'failed', detail?: HarnessEngineToolDetail): void
+  finish(status: 'completed' | 'failed' | 'unreported', detail?: HarnessEngineToolDetail): void
+}
+
+/** Keep live status and the tool result consistent when a backend omits the terminal update. */
+export function unfinishedToolFailed(completed: boolean, detail?: { readonly error?: string; readonly exitCode?: number }): boolean {
+  return !completed || !!detail?.error || (detail?.exitCode !== undefined && detail.exitCode !== 0)
 }
 
 const INPUT_CLIP = 24_000
@@ -265,10 +270,14 @@ export function beginExternalTool(session: Session, engine: string, tool: Extern
         const clean = sanitizeToolDetail(detail)
         if (clean) pending = mergeDetail(pending, clean)
       }
-      const output = pending?.output || pending?.error
+      const failed = status === 'failed' || (status === 'unreported' && unfinishedToolFailed(true, pending))
+      const fallback = failed
+        ? pending?.exitCode ? `命令退出码为 ${pending.exitCode}` : '执行失败'
+        : status === 'unreported' ? '本轮已结束，引擎未报告该工具的最终结果。' : '已完成'
+      const output = pending?.output || pending?.error || fallback
       const message = createToolResultMessage({
-        callId: call.id, content: [{ type: 'text', text: output || (status === 'completed' ? '已完成' : '执行失败') }],
-        isError: status === 'failed',
+        callId: call.id, content: [{ type: 'text', text: output }],
+        isError: failed,
       })
       session.append('tool/result', {
         ...step, message,

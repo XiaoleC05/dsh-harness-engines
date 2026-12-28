@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **工具结果缺失与首终结状态**：`dsh-harness` 的引擎工具记录新增 `unreported` 终态；本轮正常完成（非取消）仍缺最终报告时，工具结果以说明性文本收尾（`本轮已结束，引擎未报告该工具的最终结果。`），带 error 或非零 exitCode 的缺失报告判为失败并给出退出码；`engine-stream` 仅对正常完成且未取消的轮次使用 `unreported`，中断仍为 `failed`；`engine` 路由用跨步骤的 `settledTools` 集合保留每个 callId 的首次终结结果并忽略迟到/矛盾事件，回合结束时以 `unfinishedToolFailed` 决定未关闭卡片状态。新增回归：缺失最终通知与失败命令的区分、跨步骤首终结结果。两 README 同步失败恢复语义。
+
 ## 0.5.0-alpha.2 — 2026-12-28
 
 - **DSH 0.4.0-rc.1 兼容升级与发布版本推进**：六个发布包统一声明 `engines.dsh: ^0.4.0-rc.1`（原 `^0.3.0-rc.3`），根 README 兼容声明同步；六包版本统一从 `0.5.0-alpha.1` 推进到 `0.5.0-alpha.2`（原 `engines-v0.5.0-alpha.1` tag/Release 已被旧兼容版占用，本次发布包含下方 DSH 0.4.0-rc.1 适配）。已逐项核对 DSH 0.4.0-rc.1 升级指南与宿主源码，行为适配见本节的其余条目。
