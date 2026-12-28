@@ -457,6 +457,91 @@ async function callTool(url: string, name: string, args: Record<string, unknown>
 }
 
 describe('HarnessMcpBridge visible filter', () => {
+  it('normalizes missing object types and isolates malformed schemas from the SDK and MCP list', async () => {
+    const cycle: Record<string, unknown> = {}
+    cycle.self = cycle
+    const rows = [
+      echoTool('ok'),
+      { ...echoTool('untyped'), parameters: { properties: { path: { type: 'string' } }, additionalProperties: false } },
+      { ...echoTool('array'), parameters: { type: 'array' } },
+      { ...echoTool('required'), parameters: { type: 'object', required: [7] } },
+      { ...echoTool('invalid'), parameters: { type: 'object', properties: [] } },
+      { ...echoTool('cycle'), parameters: { type: 'object', properties: cycle } },
+    ]
+    const warn = vi.fn()
+    const bridge = new HarnessMcpBridge(bridgeContext({
+      getAll: () => rows, get: (name: string) => rows.find(row => row.name === name),
+    }), { tools: undefined, warn })
+    bridges.push(bridge)
+    const endpoint = (await bridge.endpointFor(agentStub('schema')))!
+    expect(await toolsOf(endpoint.url)).toEqual([
+      expect.objectContaining({ name: 'ok' }),
+      expect.objectContaining({ name: 'untyped', inputSchema: {
+        type: 'object', properties: { path: { type: 'string' } }, additionalProperties: false,
+      } }),
+    ])
+    expect(endpoint.captureTools().declarations.map(tool => tool.name)).toEqual(['ok', 'untyped'])
+    expect(await callTool(endpoint.url, 'invalid', {})).toContain('unknown tool')
+    expect(warn).toHaveBeenCalled()
+  })
+
+  it('isolates an ambiguous definition when listing allowed tools', async () => {
+    const warn = vi.fn()
+    const bridge = new HarnessMcpBridge(bridgeContext({
+      getAll() { throw new Error('ambiguous registry') },
+      get(name: string) {
+        if (name === 'collision') throw new Error('ambiguous tool')
+        return echoTool(name)
+      },
+    }), { tools: ['collision', 'safe', 'hidden'], visible: (_, name) => name !== 'hidden', warn })
+    bridges.push(bridge)
+    const endpoint = (await bridge.endpointFor(agentStub('duplicates')))!
+    expect((await toolsOf(endpoint.url)).map(tool => tool.name)).toEqual(['safe'])
+    expect(warn).toHaveBeenCalled()
+    expect(await callTool(endpoint.url, 'collision', {})).toContain('unknown tool')
+  })
+
+  it.each(['run_code', 'cua_run_code'])('serializes %s per session, rechecks visibility and releases the queue after errors', async name => {
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const order: string[] = []
+    let visible = true
+    const checked = Promise.withResolvers<void>()
+    let checks = 0
+    const bridge = new HarnessMcpBridge(bridgeContext({
+      get: echoTool,
+      execute: async ({ agent }: { agent: Agent }) => {
+        order.push(agent.id)
+        if (order.length === 1) {
+          started.resolve()
+          await resume.promise
+          throw new Error('first execution failed')
+        }
+        return { results: [{ result: { content: [{ type: 'text', text: 'ok' }], isError: false } }], additionalContexts: [] }
+      },
+    }), { tools: undefined, warn: vi.fn(), visible: agent => {
+      if (agent.id === 'first' && ++checks === 2) checked.resolve()
+      return visible
+    } })
+    bridges.push(bridge)
+    const first = (await bridge.endpointFor(agentStub('first')))!.url
+    const second = (await bridge.endpointFor(agentStub('second')))!.url
+    const a = callTool(first, name, {})
+    await started.promise
+    const b = callTool(first, name, {})
+    try {
+      await checked.promise
+      expect(await callTool(second, name, {})).toBe('ok')
+      expect(order).toEqual(['first', 'second'])
+      visible = false
+    } finally { resume.resolve() }
+    expect(await a).toContain('first execution failed')
+    expect(await b).toContain('unknown tool')
+    visible = true
+    expect(await callTool(first, name, {})).toBe('ok')
+    expect(order).toEqual(['first', 'second', 'first'])
+  })
+
   const caps: HarnessEngineCapabilities = {
     engine: 'codex',
     skills: [{ id: 'n', name: 'native', description: '', path: '/native/SKILL.md', origin: 'claude-code' }],

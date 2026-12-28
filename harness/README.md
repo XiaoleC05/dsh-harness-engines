@@ -105,7 +105,9 @@ An engine plugin calls `ctx.harness.registerEngine(engine)` for its lifetime wit
 
 A Session whose engine conversation opens also receives a loopback MCP endpoint that serves the Host's tool registry for that Session. The bridge listens on `127.0.0.1` at a free port, answers stateless streamable HTTP at `/mcp`, and accepts only its own bearer token, sent as an `Authorization` header or a `token` query parameter, so one engine cannot address another Session's tools.
 
-The default list is `memory_*`, `confluence_*`, `skill`, `web_search`, `web_fetch`, `github_workflow`, and `todo_write`. File, shell, subagent, goal, and presentation tools stay with the Host, because an engine already runs equivalents. A name no tool registers for that Session is skipped instead of failing the list. Every call runs through `ctx.tools.execute` against the Session's Agent, so approvals, permission presets, and records behave as in a native step. The endpoint is dropped with the conversation.
+At startup the Host generates program declarations from the tools visible to the Session. Set `mcp.tools` to narrow the list. The Host checks permissions and records each call. If a naming collision prevents enumeration, the bridge checks the allowlisted or previously visible names individually.
+
+Calls to `run_code` run in order within a Session. Calls to `cua_run_code` have their own queue. Ordinary tools and other Sessions can still run in parallel. Queued calls are refused if access changes, the tool is replaced, or the connection closes. Programs are never replayed automatically.
 
 ### Failure and recovery
 

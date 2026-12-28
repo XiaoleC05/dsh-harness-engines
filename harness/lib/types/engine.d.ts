@@ -92,7 +92,7 @@ export declare class EngineRoute {
      * Render the prompt the Session's preset assembled, so an engine model runs the same mode as the
      * native loop. Several engines keep their own system prompt: the rendered text is appended there.
      * @param agent - Agent whose Session and preset the prompt describes.
-     * @param mcpMounted - whether this conversation also mounts the Host's plugin tools.
+     * @param endpoint - the Host tool endpoint exposed to this conversation, if enabled.
      * @param capabilities - resolved Skills Console capabilities; when present the unified skills section is appended.
      * @returns the rendered prompt with the adapter note, or undefined when the host assembles none.
      */
