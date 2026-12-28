@@ -22,6 +22,9 @@ import { z as z$1 } from "zod";
 * - a different explicit `messageId` proves the agent started a new message (`commentary`);
 * - the turn settling with the run still open makes it the trailing answer (`answer`).
 *
+* Projection: `reasoning` and `commentary` both emit as `reasoning` events (commentary collapses per user
+* decision 1A); only `answer` stays a `text` event. Classification here is unchanged.
+*
 * `agent_thought_chunk` never buffers and never splits a run: thoughts are reasoning wherever they appear,
 * and a final answer may interleave text and thought blocks.
 */
@@ -365,21 +368,26 @@ function clearNarrativeState(request) {
 	narratives.delete(request);
 }
 /**
-* Project one narrative segment onto the host contract. Narration and the answer both stay native `text`
-* blocks, classified by `phase`: `commentary` marks progress narration, `answer` marks the trailing final
-* answer. Commentary is never re-emitted as reasoning; only real `agent_thought_chunk` prose is reasoning.
+* Project one narrative segment onto the host contract. The trailing answer always stays a native `text`
+* block (`phase:'answer'`) — genuine final-answer prose is never collapsed. Commentary — a message run the
+* protocol interrupted with a tool event or a new message — is re-emitted as `reasoning`: ZCode-class agents
+* stream thinking-like working notes through the message channel, and those notes must collapse into the
+* reasoning block instead of rendering as answer body text (user decision 1A, superseding the old
+* "never re-emit commentary as reasoning" rule for this adapter). {@link AcpTurnNarrative} still classifies
+* the channels by protocol order; only this projection changed. The host's RoundWriter continues same-type
+* blocks, so adjacent thought and commentary segments merge into one coherent reasoning block.
 * @param segment - one classified prose segment.
 * @returns the host event.
 */
 function narrativeEvent(segment) {
-	if (segment.channel === "reasoning") return {
-		kind: "reasoning",
-		text: segment.text
-	};
-	return {
+	if (segment.channel === "answer") return {
 		kind: "text",
 		text: segment.text,
-		phase: segment.channel
+		phase: "answer"
+	};
+	return {
+		kind: "reasoning",
+		text: segment.text
 	};
 }
 /** Emit classified prose segments onto the turn in order. */
@@ -582,7 +590,9 @@ function toolDetailOf(state, status) {
 *
 * Prose is classified by protocol order, never by content: message chunks buffer into the turn's one open
 * message run (`AcpTurnNarrative`) and become the answer only when the turn settles with the run still open.
-* Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order.
+* Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order
+* and is itself emitted as reasoning (collapsed, per user decision 1A), so only the trailing answer renders
+* as body text.
 * @param update - the ACP session update.
 * @param request - the active turn.
 */

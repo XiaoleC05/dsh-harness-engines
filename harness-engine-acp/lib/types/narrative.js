@@ -12,6 +12,9 @@
  * - a different explicit `messageId` proves the agent started a new message (`commentary`);
  * - the turn settling with the run still open makes it the trailing answer (`answer`).
  *
+ * Projection: `reasoning` and `commentary` both emit as `reasoning` events (commentary collapses per user
+ * decision 1A); only `answer` stays a `text` event. Classification here is unchanged.
+ *
  * `agent_thought_chunk` never buffers and never splits a run: thoughts are reasoning wherever they appear,
  * and a final answer may interleave text and thought blocks.
  */

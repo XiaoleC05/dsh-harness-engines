@@ -1633,14 +1633,16 @@ describe('harness ACP engine', () => {
     const { agent } = await create('acp-narrative')
     await send(agent, 'narrative')
     // The host turns each narration run into its own native step, so one engine turn yields several
-    // assistant messages: the thought with its narration, the mid-turn narration, then the answer.
+    // assistant messages. Narration collapses into the reasoning block of its round (user decision 1A):
+    // the thought and the narration run before the first tool merge into one reasoning block, the two
+    // mid-turn narration runs merge into the next round's reasoning block, and only the summary that was
+    // still open at settle time renders as the final body text, after the failed tool.
     const messages = assistants(agent)
     expect(messages).toHaveLength(3)
-    expect(textOf(messages[0], 'reasoning')).toBe('我想先看看文件')
-    expect(textOf(messages[0])).toBe('我先查看一下目录结构。')
-    expect(textOf(messages[1], 'reasoning')).toBe('')
-    expect(textOf(messages[1])).toBe('目录里有 3 个文件。接下来检查配置。')
-    // Only the summary that was still open at settle time is the final body, after the failed tool.
+    expect(textOf(messages[0], 'reasoning')).toBe('我想先看看文件我先查看一下目录结构。')
+    expect(textOf(messages[0])).toBe('')
+    expect(textOf(messages[1], 'reasoning')).toBe('目录里有 3 个文件。接下来检查配置。')
+    expect(textOf(messages[1])).toBe('')
     expect(textOf(messages.at(-1))).toBe('读取失败，我总结一下：配置缺失。')
   })
 
@@ -1659,11 +1661,12 @@ describe('harness ACP engine', () => {
       const events: HarnessEngineEvent[] = []
       const outcome = await conversation.turn(turnOf(events, ['narrative'], new AbortController().signal))
       expect(outcome).toEqual({ kind: 'completed' })
-      expect(events.map(event => event.kind)).toEqual(['reasoning', 'text', 'tool', 'tool', 'text', 'text', 'tool', 'tool', 'text'])
+      expect(events.map(event => event.kind)).toEqual(['reasoning', 'reasoning', 'tool', 'tool', 'reasoning', 'reasoning', 'tool', 'tool', 'text'])
       expect(events[0]).toEqual({ kind: 'reasoning', text: '我想先看看文件' })
-      expect(events[1]).toEqual({ kind: 'text', text: '我先查看一下目录结构。', phase: 'commentary' })
-      expect(events[4]).toEqual({ kind: 'text', text: '目录里有 3 个文件。', phase: 'commentary' })
-      expect(events[5]).toEqual({ kind: 'text', text: '接下来检查配置。', phase: 'commentary' })
+      // Narration runs interrupted by tool calls collapse into reasoning (user decision 1A).
+      expect(events[1]).toEqual({ kind: 'reasoning', text: '我先查看一下目录结构。' })
+      expect(events[4]).toEqual({ kind: 'reasoning', text: '目录里有 3 个文件。' })
+      expect(events[5]).toEqual({ kind: 'reasoning', text: '接下来检查配置。' })
       expect(events[7]).toMatchObject({ kind: 'tool', callId: 'narr-config', status: 'failed', detail: { exitCode: 1, error: 'ENOENT: config.json' } })
       // The settle flush runs after the last chunk was buffered, so the trailing answer is complete, not raced.
       expect(events.at(-1)).toEqual({ kind: 'text', text: '读取失败，我总结一下：配置缺失。', phase: 'answer' })
