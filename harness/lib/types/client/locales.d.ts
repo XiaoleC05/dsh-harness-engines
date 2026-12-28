@@ -256,11 +256,6 @@ export declare const zh: {
     "tool.variant.search": string;
     "tool.variant.web": string;
     "tool.variant.generic": string;
-    "tool.engine.codex": string;
-    "tool.engine.claude": string;
-    "tool.engine.acp": string;
-    "tool.engine.pi": string;
-    "tool.engine.unknown": string;
     "tool.status.running": string;
     "tool.status.completed": string;
     "tool.status.failed": string;
@@ -828,11 +823,6 @@ export declare const en: {
     "tool.variant.search": string;
     "tool.variant.web": string;
     "tool.variant.generic": string;
-    "tool.engine.codex": string;
-    "tool.engine.claude": string;
-    "tool.engine.acp": string;
-    "tool.engine.pi": string;
-    "tool.engine.unknown": string;
     "tool.status.running": string;
     "tool.status.completed": string;
     "tool.status.failed": string;

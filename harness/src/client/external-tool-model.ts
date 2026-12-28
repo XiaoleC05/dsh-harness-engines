@@ -55,12 +55,8 @@ export interface ExternalToolView {
   toolName: string
   /** Human action/title recorded in the synthetic arguments. */
   action: string
-  /** Best human title to show beside the engine badge. */
+  /** Best human title to show for the call. */
   title: string
-  engine: string
-  engineName: string | undefined
-  /** Codex / Claude Code / ACP / Pi / engineName / raw engine id, or undefined when unknown. */
-  engineLabel: string | undefined
   kind: string
   description: string | undefined
   input: unknown
@@ -316,21 +312,6 @@ export function classifyExternalTool(input: ExternalToolClassifyInput): External
     if (byAction !== undefined) return byAction
   }
   return 'generic'
-}
-
-/** Resolve a display badge for an engine id / engine name without inventing an identity. */
-export function engineLabelFor(engine: string | undefined, engineName: string | undefined): string | undefined {
-  const named = nonEmptyString(engineName)?.trim()
-  if (named !== undefined) return named
-  const raw = nonEmptyString(engine)?.trim()
-  if (raw === undefined) return undefined
-  const words = toWords(raw)
-  const joined = words.join('')
-  if (joined.includes('codex')) return 'Codex'
-  if (joined.includes('claude')) return 'Claude Code'
-  if (joined === 'acp' || joined.startsWith('acp')) return 'ACP'
-  if (joined === 'pi' || joined === 'piai' || joined === 'piagent') return 'Pi'
-  return raw
 }
 
 /**
@@ -662,10 +643,6 @@ function primitiveInputSummary(input: unknown): string | undefined {
   return undefined
 }
 
-function engineIdFrom(value: unknown): string {
-  return nonEmptyString(value) ?? ''
-}
-
 /**
  * Build the complete display view for one toolview phase/block pair.
  * @param phase - toolview phase (preparing/start/result); inferred from the block when absent or unknown.
@@ -689,9 +666,6 @@ export function externalToolView(phase: unknown, block: unknown, now?: number | 
   const nameForClassify = detailName ?? toolFromArgs ?? syntheticName
   const toolName = detailName ?? toolFromArgs ?? syntheticName ?? rawBlockName ?? ''
 
-  const engine = engineIdFrom(fallbackArgs['engine'])
-  const engineNameRaw = nonEmptyString(fallbackArgs['engineName'])
-  const engineLabel = engineLabelFor(engine, engineNameRaw)
   const action = nonEmptyString(fallbackArgs['action']) ?? ''
   const kind = nonEmptyString(fallbackArgs['kind']) ?? ''
   const description = nonEmptyString(detail?.description) ?? nonEmptyString(fallbackArgs['description'])
@@ -813,7 +787,7 @@ export function externalToolView(phase: unknown, block: unknown, now?: number | 
 
   const running = status === 'running'
   return {
-    stage, variant, toolName, action, title, engine, engineName: engineNameRaw, engineLabel, kind, description,
+    stage, variant, toolName, action, title, kind, description,
     input, hasInput, inputRecord: fieldRecord ?? (input === undefined && Object.keys(fallbackArgs).length > 0 ? fallbackArgs : undefined),
     output, structuredOutput: hasRawOutput ? rawOutputValue : undefined,
     rawInputText: inputClip?.text, rawOutputText: outputClip?.text,

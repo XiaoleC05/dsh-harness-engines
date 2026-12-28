@@ -408,11 +408,10 @@ export class EngineTurnStream {
             return;
         let record = round.toolRecords.get(event.callId);
         if (record === undefined) {
-            record = beginExternalTool(this.options.session, this.options.engineId, {
+            record = beginExternalTool(this.options.session, {
                 callId: event.callId,
                 title: event.title,
                 status: event.status,
-                engineName: this.options.engineName,
                 ...event.toolKind === undefined ? {} : { toolKind: event.toolKind },
                 ...event.detail === undefined ? {} : { detail: event.detail },
             });

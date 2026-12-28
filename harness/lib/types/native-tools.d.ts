@@ -22,8 +22,6 @@ export interface ExternalTool {
     readonly title: string;
     readonly toolKind?: string | undefined;
     readonly status: EngineTool['status'];
-    /** Display name of the engine, carried into the card when detail is present. */
-    readonly engineName?: string | undefined;
     /** Engine tool name, input, output, exit status, and diffs for this state. */
     readonly detail?: HarnessEngineToolDetail | undefined;
 }
@@ -45,11 +43,12 @@ export declare function summarizeToolDetail(detail: HarnessEngineToolDetail | un
 /**
  * Mirror one engine-run tool as native observation events. It never enters the model tool list,
  * so the host only renders the card and cannot execute the operation a second time.
+ * The arguments carry only tool facts (action/kind/tool/input/description); engine identity
+ * stays in the engine center and is never embedded in the durable call record.
  * @param session - active Session with a recorded request step.
- * @param engine - engine identity shown in the arguments body.
  * @param tool - engine-reported state; later states reuse the returned record.
  * @returns the result writer, or undefined outside a model step.
  */
-export declare function beginExternalTool(session: Session, engine: string, tool: ExternalTool): ExternalToolRecord | undefined;
+export declare function beginExternalTool(session: Session, tool: ExternalTool): ExternalToolRecord | undefined;
 export {};
 //# sourceMappingURL=native-tools.d.ts.map

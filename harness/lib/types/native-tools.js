@@ -237,24 +237,23 @@ export function summarizeToolDetail(detail, fallback) {
 /**
  * Mirror one engine-run tool as native observation events. It never enters the model tool list,
  * so the host only renders the card and cannot execute the operation a second time.
+ * The arguments carry only tool facts (action/kind/tool/input/description); engine identity
+ * stays in the engine center and is never embedded in the durable call record.
  * @param session - active Session with a recorded request step.
- * @param engine - engine identity shown in the arguments body.
  * @param tool - engine-reported state; later states reuse the returned record.
  * @returns the result writer, or undefined outside a model step.
  */
-export function beginExternalTool(session, engine, tool) {
+export function beginExternalTool(session, tool) {
     const step = steps.get(session);
     const route = session.requestContext();
     if (!step || !route)
         return undefined;
     let pending = sanitizeToolDetail(tool.detail);
     const args = {
-        action: tool.title || tool.toolKind || '工具', engine,
+        action: tool.title || tool.toolKind || '工具',
         ...tool.toolKind === undefined ? {} : { kind: tool.toolKind },
     };
     if (pending) {
-        if (tool.engineName)
-            args.engineName = tool.engineName;
         if (pending.name !== undefined)
             args.tool = pending.name;
         if (pending.input !== undefined)

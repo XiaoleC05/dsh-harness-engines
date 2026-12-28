@@ -47,12 +47,8 @@ export interface ExternalToolView {
     toolName: string;
     /** Human action/title recorded in the synthetic arguments. */
     action: string;
-    /** Best human title to show beside the engine badge. */
+    /** Best human title to show for the call. */
     title: string;
-    engine: string;
-    engineName: string | undefined;
-    /** Codex / Claude Code / ACP / Pi / engineName / raw engine id, or undefined when unknown. */
-    engineLabel: string | undefined;
     kind: string;
     description: string | undefined;
     input: unknown;
@@ -109,8 +105,6 @@ export interface ExternalToolClassifyInput {
  * Unknown tools stay generic; only explicit diffs or a recognized edit/write family becomes edit.
  */
 export declare function classifyExternalTool(input: ExternalToolClassifyInput): ExternalToolVariant;
-/** Resolve a display badge for an engine id / engine name without inventing an identity. */
-export declare function engineLabelFor(engine: string | undefined, engineName: string | undefined): string | undefined;
 /**
  * Build the complete display view for one toolview phase/block pair.
  * @param phase - toolview phase (preparing/start/result); inferred from the block when absent or unknown.

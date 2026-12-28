@@ -91,8 +91,6 @@ export interface ExternalTool {
   readonly title: string
   readonly toolKind?: string | undefined
   readonly status: EngineTool['status']
-  /** Display name of the engine, carried into the card when detail is present. */
-  readonly engineName?: string | undefined
   /** Engine tool name, input, output, exit status, and diffs for this state. */
   readonly detail?: HarnessEngineToolDetail | undefined
 }
@@ -230,22 +228,22 @@ export function summarizeToolDetail(detail: HarnessEngineToolDetail | undefined,
 /**
  * Mirror one engine-run tool as native observation events. It never enters the model tool list,
  * so the host only renders the card and cannot execute the operation a second time.
+ * The arguments carry only tool facts (action/kind/tool/input/description); engine identity
+ * stays in the engine center and is never embedded in the durable call record.
  * @param session - active Session with a recorded request step.
- * @param engine - engine identity shown in the arguments body.
  * @param tool - engine-reported state; later states reuse the returned record.
  * @returns the result writer, or undefined outside a model step.
  */
-export function beginExternalTool(session: Session, engine: string, tool: ExternalTool): ExternalToolRecord | undefined {
+export function beginExternalTool(session: Session, tool: ExternalTool): ExternalToolRecord | undefined {
   const step = steps.get(session)
   const route = session.requestContext()
   if (!step || !route) return undefined
   let pending = sanitizeToolDetail(tool.detail)
   const args: Record<string, unknown> = {
-    action: tool.title || tool.toolKind || '工具', engine,
+    action: tool.title || tool.toolKind || '工具',
     ...tool.toolKind === undefined ? {} : { kind: tool.toolKind },
   }
   if (pending) {
-    if (tool.engineName) args.engineName = tool.engineName
     if (pending.name !== undefined) args.tool = pending.name
     if (pending.input !== undefined) args.input = pending.input
     if (pending.description !== undefined) args.description = pending.description

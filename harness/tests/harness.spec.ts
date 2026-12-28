@@ -735,7 +735,8 @@ describe('harness engines', () => {
     const results = await events(agent, 'tool/result')
     expect(calls).toHaveLength(2)
     expect(results).toHaveLength(2)
-    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read file', engine: 'fake', kind: 'read' }) })
+    // The durable call record carries tool facts only — no engine identity.
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read file', kind: 'read' }) })
     expect(results[0]?.data.message).toMatchObject({ role: 'tool', isError: false, content: [{ type: 'text', text: '已完成' }] })
     const all = agent.session.deriveMessages().filter((message): message is Extract<Message, { role: 'assistant' }> => message.role === 'assistant')
     expect(all.flatMap(message => message.content.flatMap(block => block.type === 'reasoning' ? [block.text] : []))).toEqual([])
@@ -750,7 +751,7 @@ describe('harness engines', () => {
     const calls = await events(agent, 'tool/call')
     const results = await events(agent, 'tool/result')
     expect(calls).toHaveLength(1)
-    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Long command', engine: 'fake', kind: 'execute' }) })
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Long command', kind: 'execute' }) })
     expect(results).toHaveLength(1)
     expect(results[0]?.data.message).toMatchObject({ isError: true, content: [{ type: 'text', text: '执行失败' }] })
     expect((await events(agent, 'plugin:harness/turn')).at(-1)?.data).toMatchObject({
@@ -806,7 +807,7 @@ describe('harness engines', () => {
     expect(calls).toHaveLength(2)
     expect(results).toHaveLength(2)
     expect(JSON.parse(calls[0]!.data.arguments as string)).toMatchObject({
-      action: 'Run tests', engine: 'fake', engineName: 'Fake Engine', kind: 'execute', tool: 'bash', description: 'Run tests',
+      action: 'Run tests', kind: 'execute', tool: 'bash', description: 'Run tests',
       input: { command: 'npm test', cwd: 'D:/repo' },
     })
     expect(results[0]?.data.message).toMatchObject({ isError: false, content: [{ type: 'text', text: 'all good' }] })
@@ -1907,6 +1908,8 @@ describe('engine step grammar and subagent child sessions', () => {
     const ownACall = ownACalls[0]?.data as ToolCallData
     expect(ownACall).toMatchObject({ turn: 1, step: 1, name: 'harness_external' })
     expect(ownACall.arguments).toContain('Read file')
+    // Child transcript call records carry tool facts only — no engine identity.
+    expect(ownACall.arguments).not.toContain('engine')
     expect(JSON.stringify(ownACall.arguments)).not.toContain('SECRET_CHILD_REPLY')
     expect((ownAResults[0]?.data as ToolResultData).message).toMatchObject({ toolCallId: ownACall.callId, isError: false })
     expect((ownAResults[0]?.data as { meta?: { harnessExternal?: { detail?: { output?: string } } } }).meta?.harnessExternal?.detail?.output).toBe('SECRET_TOOL_OUTPUT')

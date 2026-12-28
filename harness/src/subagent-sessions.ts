@@ -292,7 +292,8 @@ class ChildTranscriptWriter {
       if (this.stepHasTool && this.tools.size === 0 && this.stepHasAssistant) { this.closeStep(); this.openStep() }
       const detail = sanitizeToolDetail(event.detail)
       const title = (event.title ?? detail?.name ?? event.toolKind ?? '工具').slice(0, 256)
-      const actionArgs: Record<string, unknown> = { action: title, engine: this.engineId }
+      // Tool facts only; engine identity stays out of the child transcript's call record.
+      const actionArgs: Record<string, unknown> = { action: title }
       if (event.toolKind !== undefined) actionArgs.kind = event.toolKind
       if (detail !== undefined) {
         if (detail.name !== undefined) actionArgs.tool = detail.name
