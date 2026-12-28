@@ -2,6 +2,10 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
+## Unreleased
+
+- **ACP effort 选项缺失时跳过而不是启动失败**：真实 agy 对 `gemini-4-helium` 等固定 effort 模型，在 `session/set_config_option` 选定模型后的回显 `configOptions` 里会移除 `thought_level`（该模型没有思考档位维度），`harness-engine-acp` 旧逻辑将其判为 `option "thought_level" was not advertised` 并以 `HARNESS_ENGINE_START_FAILED` 拒绝启动，导致 Antigravity 默认模型每次会话都失败。现在选定模型后的回显缺少配置的 effort 选项时记录 warning、跳过 effort 设置并继续启动；`modelReceipt.requested.reasoningEffort` 保留请求值，`accepted`/`completed` 回执改为不携带 effort 字段。argv 传模型时 `session/new` 缺少 effort 选项同样跳过；effort 选项存在但未提供请求值（`does not offer`）仍保持 fail closed。ACP README 中英两份同步该契约；`harness-engine-acp.spec.ts` 将「effort 选项缺失」拆为启动成功用例与直接 `openAcpConversation` 的回执断言，新增 argv 路径用例。验证：ACP 套件 114 passed / 4 skipped，只读 tsc 0 error。
+
 ## 0.5.0 — 2026-12-28
 
 - **稳定版发布**：六个发布包统一从 `0.5.0-alpha.2` 提升为稳定版 `0.5.0`（去掉 alpha 预发布后缀），包含 DSH 0.4.0-rc.1 兼容、发布打包修复及下方全部累积修复；`engines-v0.5.0` 的六个 Release 资产由 `scripts/release-pack.mjs` 从该提交重新生成（宿主包仍为 `^0.4.0-rc.1` / `^4.2.0` / `^3.20.0`，仓库成员为精确 `0.5.0`）。
