@@ -10,11 +10,6 @@ declare const zh: {
     readonly 'tool.variant.search': "搜索";
     readonly 'tool.variant.web': "网页";
     readonly 'tool.variant.generic': "工具";
-    readonly 'tool.engine.codex': "Codex";
-    readonly 'tool.engine.claude': "Claude Code";
-    readonly 'tool.engine.acp': "ACP";
-    readonly 'tool.engine.pi': "Pi";
-    readonly 'tool.engine.unknown': "外部引擎";
     readonly 'tool.status.running': "运行中";
     readonly 'tool.status.completed': "已完成";
     readonly 'tool.status.failed': "失败";

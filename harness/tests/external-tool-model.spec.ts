@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  EXTERNAL_RAW_TEXT_LIMIT, classifyExternalTool, engineLabelFor, externalToolView, formatExternalDuration,
+  EXTERNAL_RAW_TEXT_LIMIT, classifyExternalTool, externalToolView, formatExternalDuration,
   type ExternalToolClassifyInput, type ExternalToolVariant,
 } from '../src/client/external-tool-model.ts'
 
@@ -94,7 +94,7 @@ describe('classifyExternalTool', () => {
 describe('externalToolView', () => {
   it('merges synthetic arguments with final detail and prefers detail output', () => {
     const args = {
-      action: '执行命令', engine: 'codex', kind: 'execute', tool: 'command_execution', engineName: 'Codex',
+      action: '执行命令', kind: 'execute', tool: 'command_execution',
       input: { command: ['bash', '-lc', 'npm test'], cwd: '/repo' },
     }
     const detail = {
@@ -106,8 +106,8 @@ describe('externalToolView', () => {
     const view = externalToolView('result', resultBlock(args, detail, { content: [{ type: 'text', text: 'stale content' }] }))
     expect(view.variant).toBe('execute')
     expect(view.toolName).toBe('command_execution')
-    expect(view.engine).toBe('codex')
-    expect(view.engineLabel).toBe('Codex')
+    // The view carries tool facts only; engine identity never appears as a view field.
+    expect(Object.keys(view).some(key => key.toLowerCase().includes('engine'))).toBe(false)
     expect(view.command).toBe('bash -lc "npm test"')
     expect(view.cwd).toBe('/repo')
     expect(view.output).toBe('PASS 3 tests')
@@ -124,7 +124,7 @@ describe('externalToolView', () => {
   })
 
   it('accepts result call.arguments as well as call.argsRaw', () => {
-    const args = { action: 'List', engine: 'pi', kind: 'execute', tool: 'bash', input: { command: 'ls -la' } }
+    const args = { action: 'List', kind: 'execute', tool: 'bash', input: { command: 'ls -la' } }
     const block = resultBlock(args, { name: 'bash', input: { command: 'ls -la' }, output: 'a\nb' })
     const call = block['call'] as Record<string, unknown>
     delete call['argsRaw']
@@ -132,14 +132,13 @@ describe('externalToolView', () => {
     const view = externalToolView('result', block)
     expect(view.variant).toBe('execute')
     expect(view.command).toBe('ls -la')
-    expect(view.engineLabel).toBe('Pi')
     // Raw input shows the engine's own input when detail.input is present, not the synthetic wrapper.
     expect(view.rawInputText).toContain('"command": "ls -la"')
     expect(view.rawInputText).not.toContain('harness_external')
   })
 
   it('falls back to result content when detail.output is absent and ignores placeholder-only content', () => {
-    const args = { action: 'Read', engine: 'claude-code', kind: 'read', tool: 'Read' }
+    const args = { action: 'Read', kind: 'read', tool: 'Read' }
     const withText = externalToolView('result', resultBlock(args, { name: 'Read' }, {
       content: [{ type: 'text', text: 'alpha\nbeta' }, { type: 'image', data: 'ignored' }],
     }))
@@ -157,7 +156,7 @@ describe('externalToolView', () => {
   })
 
   it('never treats a JSON-string meta as output and still reads detail from it', () => {
-    const args = { action: 'Run', engine: 'codex', kind: 'execute', tool: 'shell', input: { command: 'echo hi' } }
+    const args = { action: 'Run', kind: 'execute', tool: 'shell', input: { command: 'echo hi' } }
     const detail = { name: 'shell', input: { command: 'echo hi' }, output: 'hi' }
     const block = resultBlock(args, undefined, {
       meta: JSON.stringify({ harnessExternal: { detail } }),
@@ -181,7 +180,7 @@ describe('externalToolView', () => {
     expect(broken.variant).toBe('generic')
     expect(broken.output).toBe('still here')
     expect(broken.rawInputText).toBe('{not json')
-    expect(broken.engineLabel).toBeUndefined()
+    expect(Object.keys(broken).some(key => key.toLowerCase().includes('engine'))).toBe(false)
     expect(broken.status).toBe('completed')
 
     const partialStart = externalToolView('start', {
@@ -196,9 +195,9 @@ describe('externalToolView', () => {
   })
 
   it('reads start-phase args from a PartialArguments-like reader, args.text, or an object', () => {
-    const synthetic = { action: 'Run', engine: 'codex', kind: 'execute', tool: 'shell', input: { command: 'pwd' } }
+    const synthetic = { action: 'Run', kind: 'execute', tool: 'shell', input: { command: 'pwd' } }
     const readerLike = {
-      keys: () => ['action', 'engine', 'kind', 'tool', 'input'],
+      keys: () => ['action', 'kind', 'tool', 'input'],
       value: (key: string) => (synthetic as Record<string, unknown>)[key],
       text: () => undefined,
     }
@@ -216,13 +215,13 @@ describe('externalToolView', () => {
 
     const fromObject = externalToolView('start', { phase: 'start', name: 'harness_external', args: synthetic, time: 100 })
     expect(fromObject.command).toBe('pwd')
-    expect(fromObject.engineLabel).toBe('Codex')
+    expect(Object.keys(fromObject).some(key => key.toLowerCase().includes('engine'))).toBe(false)
   })
 
   it('computes a live duration for a running call only when now is supplied', () => {
     const block = {
       phase: 'start', name: 'harness_external', time: 1000,
-      args: { action: 'Run', engine: 'codex', kind: 'execute', tool: 'bash', input: { command: 'sleep 10' } },
+      args: { action: 'Run', kind: 'execute', tool: 'bash', input: { command: 'sleep 10' } },
     }
     const running = externalToolView('start', block, 1750)
     expect(running.status).toBe('running')
@@ -241,14 +240,15 @@ describe('externalToolView', () => {
   })
 
   it('classifies unknown tools as generic and keeps an honest, usable legacy record', () => {
+    // A pre-removal record whose synthetic arguments still embed the engine id stays readable;
+    // the leftover key only surfaces in the raw input body, never as a view field or badge.
     const legacy = externalToolView('result', {
       kind: 'tool-result', time: 2200, callTime: 1000, callId: 'old',
       name: 'harness_external', call: { name: 'harness_external', argsRaw: JSON.stringify({ action: 'Custom step', engine: 'mystery', kind: 'other' }) },
       content: [{ type: 'text', text: 'legacy output' }], isError: false,
     })
     expect(legacy.variant).toBe('generic')
-    expect(legacy.engine).toBe('mystery')
-    expect(legacy.engineLabel).toBe('mystery')
+    expect(Object.keys(legacy).some(key => key.toLowerCase().includes('engine'))).toBe(false)
     expect(legacy.title).toBe('Custom step')
     expect(legacy.output).toBe('legacy output')
     expect(legacy.durationMs).toBe(1200)
@@ -256,7 +256,7 @@ describe('externalToolView', () => {
     expect(legacy.rawInputText).toContain('"action": "Custom step"')
 
     const record = externalToolView('result', resultBlock(
-      { action: 'Tool', engine: 'mystery', kind: 'other' },
+      { action: 'Tool', kind: 'other' },
       { name: 'quantum_flux', input: { target: 'mars' }, output: 'done' },
     ))
     expect(record.variant).toBe('generic')
@@ -277,7 +277,7 @@ describe('externalToolView', () => {
 
   it('synthesizes a diff for Write content when detail.diffs is absent', () => {
     const input = { file_path: 'src/new.ts', content: 'export const a = 1\nexport const b = 2\n' }
-    const args = { action: 'Write', engine: 'claude-code', kind: 'edit', tool: 'Write', input }
+    const args = { action: 'Write', kind: 'edit', tool: 'Write', input }
     const view = externalToolView('result', resultBlock(args, { name: 'Write', input, output: 'Wrote 2 lines' }))
     expect(view.variant).toBe('edit')
     expect(view.diffs).toEqual([{ path: 'src/new.ts', oldText: null, newText: 'export const a = 1\nexport const b = 2\n' }])
@@ -287,7 +287,7 @@ describe('externalToolView', () => {
 
   it('synthesizes old/new diff for Edit input regardless of replace_all', () => {
     const input = { file_path: 'src/a.ts', old_string: 'const a = 1', new_string: 'const a = 2', replace_all: true }
-    const args = { action: 'Edit', engine: 'claude-code', kind: 'edit', tool: 'Edit', input }
+    const args = { action: 'Edit', kind: 'edit', tool: 'Edit', input }
     const view = externalToolView('result', resultBlock(args, { name: 'Edit', input, output: 'Edited' }))
     expect(view.variant).toBe('edit')
     expect(view.diffs).toEqual([{ path: 'src/a.ts', oldText: 'const a = 1', newText: 'const a = 2' }])
@@ -299,14 +299,13 @@ describe('externalToolView', () => {
   })
 
   it('keeps structured diffs, locations and raw output from a successful final detail', () => {
-    const args = { action: 'Apply patch', engine: 'acp', kind: 'edit', tool: 'apply_patch', input: { patch: '...' } }
+    const args = { action: 'Apply patch', kind: 'edit', tool: 'apply_patch', input: { patch: '...' } }
     const detail = {
       name: 'apply_patch', input: { patch: '...' }, rawOutput: { applied: 1 },
       diffs: [{ path: 'a.ts', oldText: 'one', newText: 'two' }, { path: 'b.ts', oldText: null, newText: 'new' }],
       locations: [{ path: 'a.ts', line: 3 }],
     }
     const view = externalToolView('result', resultBlock(args, detail, { time: 3000 }))
-    expect(view.engineLabel).toBe('ACP')
     expect(view.variant).toBe('edit')
     expect(view.diffs).toHaveLength(2)
     expect(view.diffs[1]).toEqual({ path: 'b.ts', oldText: null, newText: 'new' })
@@ -318,7 +317,7 @@ describe('externalToolView', () => {
   })
 
   it('suppresses carried, request-derived and placeholder diffs when an edit fails', () => {
-    const args = { action: 'Edit', engine: 'claude-code', kind: 'edit', tool: 'Edit', input: { file_path: 'src/a.ts', old_string: 'expected old', new_string: 'replacement' } }
+    const args = { action: 'Edit', kind: 'edit', tool: 'Edit', input: { file_path: 'src/a.ts', old_string: 'expected old', new_string: 'replacement' } }
     const attempt = { name: 'Edit', input: { file_path: 'src/a.ts', old_string: 'expected old', new_string: 'replacement' } }
     const failed = externalToolView('result', resultBlock(args, attempt, { isError: true, content: [{ type: 'text', text: 'String not found' }], time: 3000 }))
     expect(failed.status).toBe('failed')
@@ -345,7 +344,7 @@ describe('externalToolView', () => {
   })
 
   it('uses the first output line as error when a failed result has no detail error', () => {
-    const args = { action: 'Run', engine: 'codex', kind: 'execute', tool: 'shell', input: { command: 'false' } }
+    const args = { action: 'Run', kind: 'execute', tool: 'shell', input: { command: 'false' } }
     const view = externalToolView('result', resultBlock(args, { name: 'shell', input: { command: 'false' }, exitCode: 1 }, {
       isError: true, content: [{ type: 'text', text: 'Command failed: exit 1\nmore stack' }],
     }))
@@ -356,7 +355,7 @@ describe('externalToolView', () => {
   })
 
   it('extracts read lines, existing line numbers, and search results from output', () => {
-    const readArgs = { action: 'Read', engine: 'codex', kind: 'read', tool: 'Read' }
+    const readArgs = { action: 'Read', kind: 'read', tool: 'Read' }
     const numbered = externalToolView('result', resultBlock(readArgs, { name: 'Read' }, {
       content: [{ type: 'text', text: '   7→const a = 1\n   8→const b = 2\n' }],
     }))
@@ -374,7 +373,7 @@ describe('externalToolView', () => {
     const colon = externalToolView('result', resultBlock(readArgs, { name: 'Read', output: '10: | const x = 1\n11: | const y = 2' }))
     expect(colon.readLines).toEqual([{ number: 10, text: '| const x = 1' }, { number: 11, text: '| const y = 2' }])
 
-    const grepArgs = { action: 'Grep', engine: 'claude-code', kind: 'search', tool: 'Grep', input: { pattern: 'needle', path: 'src' } }
+    const grepArgs = { action: 'Grep', kind: 'search', tool: 'Grep', input: { pattern: 'needle', path: 'src' } }
     const grep = externalToolView('result', resultBlock(grepArgs, {
       name: 'Grep', input: { pattern: 'needle', path: 'src' },
       output: 'C:\\repo\\src\\a.ts:12:const needle = 1\nsrc/b.ts:3:5:needle()\nsrc/a.ts:20:return needle',
@@ -390,7 +389,7 @@ describe('externalToolView', () => {
     expect(grep.search?.text).toContain('src/b.ts:3:5:needle()')
 
     const glob = externalToolView('result', resultBlock(
-      { action: 'Glob', engine: 'claude-code', kind: 'search', tool: 'Glob', input: { pattern: '**/*.ts' } },
+      { action: 'Glob', kind: 'search', tool: 'Glob', input: { pattern: '**/*.ts' } },
       { name: 'Glob', input: { pattern: '**/*.ts' }, output: 'src/a.ts\nsrc/b.ts\n' },
     ))
     expect(glob.variant).toBe('search')
@@ -403,7 +402,7 @@ describe('externalToolView', () => {
   })
 
   it('extracts web url, query, title and fallback url from output', () => {
-    const fetchArgs = { action: 'WebFetch', engine: 'claude-code', kind: 'web', tool: 'WebFetch', input: { url: 'https://example.com/docs', prompt: 'summarize' } }
+    const fetchArgs = { action: 'WebFetch', kind: 'web', tool: 'WebFetch', input: { url: 'https://example.com/docs', prompt: 'summarize' } }
     const fetched = externalToolView('result', resultBlock(fetchArgs, {
       name: 'WebFetch', input: { url: 'https://example.com/docs', prompt: 'summarize' },
       output: 'Docs body', rawOutput: { title: 'Example Docs', finalUrl: 'https://example.com/docs/final' },
@@ -414,7 +413,7 @@ describe('externalToolView', () => {
     expect(fetched.summary).toBe('https://example.com/docs')
     expect(fetched.output).toBe('Docs body')
 
-    const searchArgs = { action: 'WebSearch', engine: 'claude-code', kind: 'web_search', tool: 'WebSearch', input: { query: 'deepseek harness' } }
+    const searchArgs = { action: 'WebSearch', kind: 'web_search', tool: 'WebSearch', input: { query: 'deepseek harness' } }
     const searched = externalToolView('result', resultBlock(searchArgs, {
       name: 'WebSearch', input: { query: 'deepseek harness' }, output: 'See https://example.com/result for details',
     }))
@@ -427,7 +426,7 @@ describe('externalToolView', () => {
   it('clips raw input/output with a marker while keeping full typed output usable', () => {
     const longInput = 'i'.repeat(EXTERNAL_RAW_TEXT_LIMIT + 500)
     const longOutput = 'o'.repeat(EXTERNAL_RAW_TEXT_LIMIT + 1200)
-    const args = { action: 'Store', engine: 'pi', kind: 'other', tool: 'quantum_store', input: { payload: longInput } }
+    const args = { action: 'Store', kind: 'other', tool: 'quantum_store', input: { payload: longInput } }
     const view = externalToolView('result', resultBlock(args, { name: 'quantum_store', input: { payload: longInput }, output: longOutput }))
     expect(view.variant).toBe('generic')
     expect(view.inputTruncated).toBe(true)
@@ -446,15 +445,7 @@ describe('externalToolView', () => {
     expect(short.outputTruncated).toBe(false)
   })
 
-  it('normalizes engine labels and durations', () => {
-    expect(engineLabelFor('claude-code', undefined)).toBe('Claude Code')
-    expect(engineLabelFor('claude', undefined)).toBe('Claude Code')
-    expect(engineLabelFor('codex', undefined)).toBe('Codex')
-    expect(engineLabelFor('acp', undefined)).toBe('ACP')
-    expect(engineLabelFor('pi', undefined)).toBe('Pi')
-    expect(engineLabelFor('gemini', undefined)).toBe('gemini')
-    expect(engineLabelFor('codex', 'My Codex')).toBe('My Codex')
-    expect(engineLabelFor(undefined, undefined)).toBeUndefined()
+  it('formats durations', () => {
     expect(formatExternalDuration(850)).toBe('850ms')
     expect(formatExternalDuration(1200)).toBe('1.2s')
     expect(formatExternalDuration(90_000)).toBe('1m 30s')

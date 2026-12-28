@@ -1,7 +1,7 @@
 /**
  * Native-style card for engine-run tools mirrored through `harness_external`.
- * The compact row mirrors the host ToolRow (state, engine badge, title, one-line
- * summary, duration/exit/status); the expanded body reuses host primitives
+ * The compact row mirrors the host ToolRow (state, title, one-line summary,
+ * duration/exit/status); the expanded body reuses host primitives
  * (TerminalBlock, DiffBlock, ReadBlock, SearchBlock) and always exposes the raw
  * input and raw output the engine actually reported.
  */
@@ -430,13 +430,11 @@ export function ExternalToolCard(props: ExternalToolCardProps) {
 
   const label = variantLabel(view.variant, text)
   const title = view.title !== '' ? view.title : label
-  const engineBadge = view.engineLabel ?? (view.engine !== '' ? view.engine : text('tool.engine.unknown'))
   const errorSummary = view.failed && view.error !== undefined ? firstLine(view.error) : ''
   const summaryCandidate = errorSummary !== '' ? errorSummary : view.summary
   const summary = summaryCandidate !== title ? summaryCandidate : ''
   const duration = view.durationMs === undefined ? undefined : formatExternalDuration(view.durationMs)
   const diffStat = view.variant === 'edit' && view.diffs.length > 0 ? diffTotals(view.diffs) : undefined
-  const rowTitle = title + ' ' + engineBadge
 
   return (
     <div className={css.root} data-external-card="" data-variant={view.variant} data-status={view.status}>
@@ -444,14 +442,12 @@ export function ExternalToolCard(props: ExternalToolCardProps) {
         type="button"
         className={css.row}
         aria-expanded={open}
-        title={text('tool.toggleAria', { title: rowTitle })}
+        title={text('tool.toggleAria', { title })}
         onClick={() => setOpen(current => !current)}
         data-external-tool="harness_external"
-        data-engine={view.engine !== '' ? view.engine : 'unknown'}
         data-open={open ? '' : undefined}
       >
         <span className={css.statusIcon} aria-hidden="true"><StateDot state={dotState(view.status)} /></span>
-        <span className={css.engineBadge} data-engine-badge="">{engineBadge}</span>
         <span className={css.variantIcon} aria-hidden="true">{variantIcon(view.variant)}</span>
         <span className={css.title} data-tool-title="">{title}</span>
         {summary !== '' && (

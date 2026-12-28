@@ -320,7 +320,9 @@ describe('harness ACP engine', () => {
     const calls = allEvents.filter(event => event.type === 'tool/call')
     // Two turns, one engine-owned tool each, recorded beside native assistant blocks instead of inside reasoning.
     expect(calls).toHaveLength(2)
-    expect(calls[0]?.data).toMatchObject({ name: 'harness_external', arguments: JSON.stringify({ action: 'Read README.md', engine: 'mock', kind: 'read', engineName: 'Mock ACP', description: 'Read README.md' }) })
+    expect(calls[0]?.data).toMatchObject({ name: 'harness_external' })
+    // Synthetic arguments carry no engine identity; parse so the comparison does not depend on key order.
+    expect(JSON.parse((calls[0]?.data as { arguments: string }).arguments)).toEqual({ action: 'Read README.md', kind: 'read', description: 'Read README.md' })
     expect(allEvents.filter(event => event.type === 'tool/result')).toHaveLength(2)
     expect(starts()).toHaveLength(1)
   })
@@ -346,7 +348,7 @@ describe('harness ACP engine', () => {
 
     // Read: rawInput and name come from tool_call; text content, rawOutput, and locations arrive in later updates.
     expect(calls.find(call => call.tool === 'read_file')).toEqual({
-      action: 'Read src/app.ts', engine: 'mock', kind: 'read', engineName: 'Mock ACP', tool: 'read_file',
+      action: 'Read src/app.ts', kind: 'read', tool: 'read_file',
       input: { path: 'src/app.ts' }, description: 'Read src/app.ts',
     })
     expect(resultOf('read_file')?.message).toMatchObject({ role: 'tool', isError: false, content: [{ type: 'text', text: 'const a = 1\n[image: image/png]' }] })

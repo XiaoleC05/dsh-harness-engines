@@ -382,7 +382,7 @@ describe('harness Claude Code engine', () => {
     }])
     const { calls, results } = await externalTools(agent)
     expect(calls[0]?.args).toMatchObject({
-      action: 'Agent', engine: 'claude-code', kind: 'tool', tool: 'Agent',
+      action: 'Agent', kind: 'tool', tool: 'Agent',
       input: { name: 'worker', subagent_type: 'researcher', model: 'sonnet', run_in_background: true },
     })
     expect(results[0]?.detail).toEqual({
@@ -807,7 +807,7 @@ describe('harness Claude Code engine', () => {
     expect(calls[0]).toMatchObject({
       name: 'harness_external',
       args: {
-        action: 'Edit', engine: 'claude-code', kind: 'edit', tool: 'Edit',
+        action: 'Edit', kind: 'edit', tool: 'Edit',
         input: { file_path: 'src/a.ts', old_string: 'const a = 1', new_string: 'const a = 2', replace_all: false },
       },
     })
@@ -954,7 +954,7 @@ describe('harness Claude Code engine', () => {
     const { calls, results } = await externalTools(agent)
     expect(calls).toHaveLength(1)
     expect(calls[0]?.args).toMatchObject({
-      action: 'Bash', engine: 'claude-code', kind: 'execute', tool: 'Bash', description: 'Say hi',
+      action: 'Bash', kind: 'execute', tool: 'Bash', description: 'Say hi',
       input: { command: 'echo hi', description: 'Say hi' },
     })
     expect(results).toHaveLength(1)

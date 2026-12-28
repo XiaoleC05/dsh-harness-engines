@@ -51,7 +51,7 @@ function expand(container: HTMLElement): HTMLButtonElement {
 
 describe('ExternalToolCard', () => {
   it('renders an execute row compactly and expands into TerminalBlock with raw viewers', () => {
-    const args = { action: '执行命令', engine: 'codex', kind: 'execute', tool: 'command_execution', engineName: 'Codex', input: { command: 'npm test', cwd: '/repo' } }
+    const args = { action: '执行命令', kind: 'execute', tool: 'command_execution', input: { command: 'npm test', cwd: '/repo' } }
     const detail = {
       name: 'command_execution', input: { command: 'npm test', cwd: '/repo' },
       output: 'PASS 3 tests', rawOutput: { exitCode: 0, stdout: 'PASS 3 tests' }, exitCode: 0,
@@ -59,7 +59,10 @@ describe('ExternalToolCard', () => {
     const { container } = renderCard('result', resultBlock(args, detail))
     const row = rowOf(container)
     expect(row.getAttribute('aria-expanded')).toBe('false')
-    expect(row.textContent).toContain('Codex')
+    // The row shows tool facts only: no engine badge, no engine attribute.
+    expect(row.querySelector('[data-engine-badge]')).toBeNull()
+    expect(row.getAttribute('data-engine')).toBeNull()
+    expect(row.textContent).not.toContain('Codex')
     expect(row.textContent).toContain('npm test')
     expect(row.textContent).toContain('已完成')
     expect(row.textContent).toContain('1.2s')
@@ -97,11 +100,10 @@ describe('ExternalToolCard', () => {
     vi.setSystemTime(2600)
     const block = {
       phase: 'start', name: 'harness_external', time: 1000,
-      args: { action: '执行命令', engine: 'codex', kind: 'execute', tool: 'command_execution', input: { command: 'sleep 5' } },
+      args: { action: '执行命令', kind: 'execute', tool: 'command_execution', input: { command: 'sleep 5' } },
     }
     const { container, unmount } = renderCard('start', block)
     const row = rowOf(container)
-    expect(row.textContent).toContain('Codex')
     expect(row.textContent).toContain('运行中')
     expect(row.textContent).toContain('耗时 1.6s')
     expect(row.querySelector('[data-summary]')?.textContent).toContain('sleep 5')
@@ -122,20 +124,18 @@ describe('ExternalToolCard', () => {
   it('does not show a duration when no real timing is available', () => {
     const block = {
       phase: 'start', name: 'harness_external',
-      args: { action: 'Run', engine: 'pi', kind: 'execute', tool: 'bash', input: { command: 'ls' } },
+      args: { action: 'Run', kind: 'execute', tool: 'bash', input: { command: 'ls' } },
     }
     const { container } = renderCard('start', block)
     expect(rowOf(container).textContent).toContain('运行中')
     expect(container.querySelector('[data-duration]')).toBeNull()
-    expect(rowOf(container).textContent).toContain('Pi')
   })
 
   it('renders an edit card with DiffBlock and diff totals, including a synthesized Write diff', () => {
     const input = { file_path: 'src/new.ts', content: 'export const a = 1\nexport const b = 2\n' }
-    const args = { action: 'Write', engine: 'claude-code', kind: 'edit', tool: 'Write', input }
+    const args = { action: 'Write', kind: 'edit', tool: 'Write', input }
     const { container } = renderCard('result', resultBlock(args, { name: 'Write', input, output: 'Wrote 2 lines' }))
     const row = rowOf(container)
-    expect(row.textContent).toContain('Claude Code')
     expect(row.textContent).toContain('Write')
     expect(container.querySelector('[data-external-card]')?.getAttribute('data-variant')).toBe('edit')
     expect(row.textContent).toContain('src/new.ts')
@@ -154,7 +154,7 @@ describe('ExternalToolCard', () => {
   })
 
   it('renders diagnostics diffs from final detail in DiffBlock', () => {
-    const args = { action: 'Apply patch', engine: 'acp', kind: 'edit', tool: 'apply_patch', input: { patch: '***' } }
+    const args = { action: 'Apply patch', kind: 'edit', tool: 'apply_patch', input: { patch: '***' } }
     const detail = {
       name: 'apply_patch', input: { patch: '***' }, output: 'patched',
       diffs: [
@@ -163,7 +163,6 @@ describe('ExternalToolCard', () => {
       ],
     }
     const { container } = renderCard('result', resultBlock(args, detail))
-    expect(rowOf(container).textContent).toContain('ACP')
     expect(container.querySelector('[data-diff-stat]')?.textContent).toContain('+2')
     expect(container.querySelector('[data-diff-stat]')?.textContent).toContain('-1')
     expand(container)
@@ -175,7 +174,7 @@ describe('ExternalToolCard', () => {
   })
 
   it('renders an edit kind without diff data honestly', () => {
-    const args = { action: 'Edit', engine: 'codex', kind: 'edit', tool: 'Edit', input: { file_path: 'src/a.ts' } }
+    const args = { action: 'Edit', kind: 'edit', tool: 'Edit', input: { file_path: 'src/a.ts' } }
     const { container } = renderCard('result', resultBlock(args, { name: 'Edit', input: { file_path: 'src/a.ts' }, output: 'Edited without diff' }))
     expand(container)
     expect(container.querySelector('[data-diff]')).toBeNull()
@@ -184,13 +183,15 @@ describe('ExternalToolCard', () => {
   })
 
   it('renders a legacy read record with numbered lines from content and no meta', () => {
+    // Pre-removal record: the embedded engine id survives only in the raw input body.
     const args = { action: 'Read file', engine: 'codex', kind: 'read' }
     const block = resultBlock(args, undefined, {
       content: [{ type: 'text', text: '   7→alpha\n   8→beta\n' }], meta: undefined,
     })
     const { container } = renderCard('result', block)
     const row = rowOf(container)
-    expect(row.textContent).toContain('Codex')
+    expect(row.querySelector('[data-engine-badge]')).toBeNull()
+    expect(row.textContent).not.toContain('Codex')
     expect(row.textContent).toContain('Read file')
     expect(row.textContent).toContain('已完成')
     expand(container)
@@ -207,7 +208,7 @@ describe('ExternalToolCard', () => {
 
   it('renders a read card with path metadata and 1-based line numbers for plain text', () => {
     const input = { file_path: 'src/plain.ts' }
-    const args = { action: 'Read', engine: 'claude-code', kind: 'edit', tool: 'Read', input }
+    const args = { action: 'Read', kind: 'edit', tool: 'Read', input }
     const { container } = renderCard('result', resultBlock(args, { name: 'Read', input, output: 'first line\nsecond line\n' }))
     const row = rowOf(container)
     expect(row.textContent).toContain('Read')
@@ -225,7 +226,7 @@ describe('ExternalToolCard', () => {
 
   it('renders search results with the native SearchBlock and pattern/path metadata', () => {
     const input = { pattern: 'needle', path: 'src' }
-    const args = { action: 'Grep', engine: 'claude-code', kind: 'search', tool: 'Grep', input }
+    const args = { action: 'Grep', kind: 'search', tool: 'Grep', input }
     const detail = { name: 'Grep', input, output: 'src/a.ts:12:const needle = 1\nsrc/b.ts:3:needle()' }
     const { container } = renderCard('result', resultBlock(args, detail))
     const row = rowOf(container)
@@ -246,13 +247,13 @@ describe('ExternalToolCard', () => {
 
   it('renders glob paths in SearchBlock and falls back to output text for unstructured search output', () => {
     const globInput = { pattern: '**/*.ts' }
-    const globArgs = { action: 'Glob', engine: 'claude-code', kind: 'search', tool: 'Glob', input: globInput }
+    const globArgs = { action: 'Glob', kind: 'search', tool: 'Glob', input: globInput }
     const first = renderCard('result', resultBlock(globArgs, { name: 'Glob', input: globInput, output: 'src/a.ts\nsrc/b.ts' }))
     expand(first.container)
     expect(first.container.querySelector('[data-search="paths"]')?.textContent).toContain('src/b.ts')
     cleanup()
 
-    const grepArgs = { action: 'Grep', engine: 'claude-code', kind: 'search', tool: 'Grep', input: { pattern: 'missing' } }
+    const grepArgs = { action: 'Grep', kind: 'search', tool: 'Grep', input: { pattern: 'missing' } }
     const second = renderCard('result', resultBlock(grepArgs, { name: 'Grep', input: { pattern: 'missing' }, output: 'No matches found' }))
     expand(second.container)
     expect(second.container.querySelector('[data-search]')).toBeNull()
@@ -261,7 +262,7 @@ describe('ExternalToolCard', () => {
 
   it('renders a web card with safe url link, query, and output text', () => {
     const input = { url: 'https://example.com/docs', query: 'dsh' }
-    const args = { action: 'WebFetch', engine: 'claude-code', kind: 'web', tool: 'WebFetch', input }
+    const args = { action: 'WebFetch', kind: 'web', tool: 'WebFetch', input }
     const detail = { name: 'WebFetch', input, output: 'Docs body text', rawOutput: { title: 'Example Docs' } }
     const { container } = renderCard('result', resultBlock(args, detail))
     const row = rowOf(container)
@@ -282,7 +283,7 @@ describe('ExternalToolCard', () => {
 
   it('does not link non-http web urls and reports missing web content honestly', () => {
     const input = { url: 'javascript:alert(1)', query: 'x' }
-    const args = { action: 'WebFetch', engine: 'pi', kind: 'web', tool: 'WebFetch', input }
+    const args = { action: 'WebFetch', kind: 'web', tool: 'WebFetch', input }
     const { container } = renderCard('result', resultBlock(args, { name: 'WebFetch', input }))
     expand(container)
     const card = container.querySelector('[data-web-card]')
@@ -294,11 +295,10 @@ describe('ExternalToolCard', () => {
 
   it('renders generic tools as structured key/value input with output summary', () => {
     const input = { target: 'mars', depth: 3, flags: ['a', 'b'] }
-    const args = { action: '量子操作', engine: 'pi', kind: 'other', tool: 'quantum_flux', input }
+    const args = { action: '量子操作', kind: 'other', tool: 'quantum_flux', input }
     const detail = { name: 'quantum_flux', input, output: 'fluxed', description: 'Flux the target' }
     const { container } = renderCard('result', resultBlock(args, detail))
     const row = rowOf(container)
-    expect(row.textContent).toContain('Pi')
     expect(row.textContent).toContain('量子操作')
     expect(container.querySelector('[data-external-card]')?.getAttribute('data-variant')).toBe('generic')
     expect(row.textContent).toContain('已完成')
@@ -317,7 +317,7 @@ describe('ExternalToolCard', () => {
 
   it('shows a failed state with error summary, alert banner, and exit code', () => {
     const input = { command: 'npm test' }
-    const args = { action: '执行命令', engine: 'codex', kind: 'execute', tool: 'command_execution', input }
+    const args = { action: '执行命令', kind: 'execute', tool: 'command_execution', input }
     const detail = {
       name: 'command_execution', input, output: 'FAIL test/unit.spec.ts\nAssertionError', exitCode: 1,
       error: 'Command failed with exit code 1',
@@ -341,7 +341,7 @@ describe('ExternalToolCard', () => {
 
   it('never presents a failed edit attempt as an applied diff with line totals', () => {
     const input = { file_path: 'src/a.ts', old_string: 'expected old', new_string: 'replacement' }
-    const args = { action: 'Edit', engine: 'claude-code', kind: 'edit', tool: 'Edit', engineName: 'Claude Code', input }
+    const args = { action: 'Edit', kind: 'edit', tool: 'Edit', input }
     const { container } = renderCard('result', resultBlock(args, { name: 'Edit', input, error: 'String to replace not found' }, {
       isError: true, content: [{ type: 'text', text: 'String to replace not found' }],
     }))
@@ -362,19 +362,23 @@ describe('ExternalToolCard', () => {
       content: [{ type: 'text', text: 'legacy output' }], isError: false,
     })
     const row = rowOf(legacy.container)
-    expect(row.textContent).toContain('mystery-engine')
+    // Legacy embedded engine ids stay out of the row; only the expanded raw body keeps them.
+    expect(row.querySelector('[data-engine-badge]')).toBeNull()
+    expect(row.getAttribute('data-engine')).toBeNull()
+    expect(row.textContent).not.toContain('mystery-engine')
     expect(row.textContent).toContain('Old step')
     expect(row.textContent).toContain('已完成')
     expand(legacy.container)
     const body = legacy.container.querySelector('[data-generic-body]')
     expect(body?.textContent).toContain('action')
     expect(body?.textContent).toContain('Old step')
+    expect(body?.textContent).toContain('mystery-engine')
     expect(body?.textContent).toContain('legacy output')
     cleanup()
 
     const empty = renderCard('preparing', undefined)
     const emptyRow = rowOf(empty.container)
-    expect(emptyRow.textContent).toContain('外部引擎')
+    expect(emptyRow.querySelector('[data-engine-badge]')).toBeNull()
     expect(emptyRow.textContent).toContain('待处理')
     expect(empty.container.querySelector('[data-duration]')).toBeNull()
     expand(empty.container)
@@ -386,7 +390,7 @@ describe('ExternalToolCard', () => {
 
   it('marks truncated raw text with a localized notice', () => {
     const longOutput = 'o'.repeat(EXTERNAL_RAW_TEXT_LIMIT + 200)
-    const args = { action: 'Store', engine: 'pi', kind: 'other', tool: 'quantum_store', input: { payload: 'small' } }
+    const args = { action: 'Store', kind: 'other', tool: 'quantum_store', input: { payload: 'small' } }
     const { container } = renderCard('result', resultBlock(args, { name: 'quantum_store', input: { payload: 'small' }, output: longOutput }))
     expand(container)
     const rawOutput = container.querySelector('[data-raw="output"]')
@@ -400,7 +404,7 @@ describe('ExternalToolCard', () => {
   })
 
   it('renders English copy through the host translate seat and zh copy when the seat is absent', () => {
-    const args = { action: 'Run', engine: 'codex', kind: 'execute', tool: 'bash', input: { command: 'ls' } }
+    const args = { action: 'Run', kind: 'execute', tool: 'bash', input: { command: 'ls' } }
     const detail = { name: 'bash', input: { command: 'ls' }, output: 'a' }
     const english = renderCard('result', resultBlock(args, detail), en)
     expect(rowOf(english.container).textContent).toContain('Completed')

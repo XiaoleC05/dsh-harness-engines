@@ -798,23 +798,22 @@ function summarizeToolDetail(detail, fallback) {
 /**
 * Mirror one engine-run tool as native observation events. It never enters the model tool list,
 * so the host only renders the card and cannot execute the operation a second time.
+* The arguments carry only tool facts (action/kind/tool/input/description); engine identity
+* stays in the engine center and is never embedded in the durable call record.
 * @param session - active Session with a recorded request step.
-* @param engine - engine identity shown in the arguments body.
 * @param tool - engine-reported state; later states reuse the returned record.
 * @returns the result writer, or undefined outside a model step.
 */
-function beginExternalTool(session, engine, tool) {
+function beginExternalTool(session, tool) {
 	const step = steps.get(session);
 	const route = session.requestContext();
 	if (!step || !route) return void 0;
 	let pending = sanitizeToolDetail(tool.detail);
 	const args = {
 		action: tool.title || tool.toolKind || "工具",
-		engine,
 		...tool.toolKind === void 0 ? {} : { kind: tool.toolKind }
 	};
 	if (pending) {
-		if (tool.engineName) args.engineName = tool.engineName;
 		if (pending.name !== void 0) args.tool = pending.name;
 		if (pending.input !== void 0) args.input = pending.input;
 		if (pending.description !== void 0) args.description = pending.description;
@@ -1417,11 +1416,10 @@ var EngineTurnStream = class {
 		if (this.options.isNative(event.callId)) return;
 		let record = round.toolRecords.get(event.callId);
 		if (record === void 0) {
-			record = beginExternalTool(this.options.session, this.options.engineId, {
+			record = beginExternalTool(this.options.session, {
 				callId: event.callId,
 				title: event.title,
 				status: event.status,
-				engineName: this.options.engineName,
 				...event.toolKind === void 0 ? {} : { toolKind: event.toolKind },
 				...event.detail === void 0 ? {} : { detail: event.detail }
 			});
@@ -1925,10 +1923,7 @@ var ChildTranscriptWriter = class {
 				this.openStep();
 			}
 			const detail = sanitizeToolDetail(event.detail);
-			const actionArgs = {
-				action: (event.title ?? detail?.name ?? event.toolKind ?? "工具").slice(0, 256),
-				engine: this.engineId
-			};
+			const actionArgs = { action: (event.title ?? detail?.name ?? event.toolKind ?? "工具").slice(0, 256) };
 			if (event.toolKind !== void 0) actionArgs.kind = event.toolKind;
 			if (detail !== void 0) {
 				if (detail.name !== void 0) actionArgs.tool = detail.name;
