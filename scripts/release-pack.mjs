@@ -274,7 +274,7 @@ export function collectTrackedFiles(repo, id) {
 
 /**
  * Select release files from tracked package-relative paths, matching the
- * published 0.5.0-alpha.2 asset layout.
+ * published release asset layout.
  * @param {string} id @param {string[]} tracked @returns {string[]} */
 export function selectPackageFiles(id, tracked) {
   for (const doc of REQUIRED_DOCS) if (!tracked.includes(doc)) throw new Error(`${id}: 缺少 ${doc}`)
