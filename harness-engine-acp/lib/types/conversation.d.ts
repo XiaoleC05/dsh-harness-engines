@@ -137,7 +137,9 @@ export declare function clearNarrativeState(request: HarnessEngineTurnRequest): 
  *
  * Prose is classified by protocol order, never by content: message chunks buffer into the turn's one open
  * message run (`AcpTurnNarrative`) and become the answer only when the turn settles with the run still open.
- * Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order.
+ * Thoughts stream as reasoning immediately; narration flushed ahead of a tool event keeps the protocol order
+ * and is itself emitted as reasoning (collapsed, per user decision 1A), so only the trailing answer renders
+ * as body text.
  * @param update - the ACP session update.
  * @param request - the active turn.
  */

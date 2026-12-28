@@ -75,13 +75,14 @@ describe('forwardUpdate narrative projection', () => {
     forwardUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' }, request)
     forwardUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '完成总结' } }, request)
     // The answer is still buffered while the turn runs; nothing classified it yet.
-    expect(events.map(event => event.kind)).toEqual(['reasoning', 'text', 'tool', 'tool'])
+    expect(events.map(event => event.kind)).toEqual(['reasoning', 'reasoning', 'tool', 'tool'])
     expect(events[0]).toEqual({ kind: 'reasoning', text: '思考' })
-    // Narration stays a native text block, classified by phase; it is never re-emitted as reasoning.
-    expect(events[1]).toEqual({ kind: 'text', text: '旁白', phase: 'commentary' })
+    // Narration collapses into the reasoning stream (user decision 1A): thinking-like message-channel
+    // working notes must not render as answer body text. The host's RoundWriter merges adjacent reasoning.
+    expect(events[1]).toEqual({ kind: 'reasoning', text: '旁白' })
     // A settled turn flushes the open run as the trailing answer.
     clearNarrativeState(request)
-    expect(events.map(event => event.kind)).toEqual(['reasoning', 'text', 'tool', 'tool', 'text'])
+    expect(events.map(event => event.kind)).toEqual(['reasoning', 'reasoning', 'tool', 'tool', 'text'])
     expect(events[4]).toEqual({ kind: 'text', text: '完成总结', phase: 'answer' })
   })
 
@@ -90,12 +91,31 @@ describe('forwardUpdate narrative projection', () => {
     forwardUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '进度：' }, messageId: 'm1' }, request)
     forwardUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '结论。' }, messageId: 'm2' }, request)
     // The interrupted run is classified at the boundary; the new message stays buffered for settle.
-    expect(events).toEqual([{ kind: 'text', text: '进度：', phase: 'commentary' }])
+    expect(events).toEqual([{ kind: 'reasoning', text: '进度：' }])
     clearNarrativeState(request)
     expect(events).toEqual([
-      { kind: 'text', text: '进度：', phase: 'commentary' },
+      { kind: 'reasoning', text: '进度：' },
       { kind: 'text', text: '结论。', phase: 'answer' },
     ])
+  })
+
+  it('interleaved thoughts and narration emit only reasoning; only the settle run is answer text', () => {
+    const { request, events } = recorder()
+    forwardUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '思考一' } }, request)
+    forwardUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '旁白一' } }, request)
+    forwardUpdate({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Run', kind: 'execute', status: 'in_progress' }, request)
+    forwardUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '思考二' } }, request)
+    forwardUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '旁白二' } }, request)
+    forwardUpdate({ sessionUpdate: 'tool_call', toolCallId: 't2', title: 'Run again', kind: 'execute', status: 'in_progress' }, request)
+    forwardUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '最终总结。' } }, request)
+    // Every prose segment before the trailing answer emits as reasoning: real thoughts and collapsed
+    // commentary alike. The host's RoundWriter continues same-type blocks, so each thought+commentary
+    // pair merges into one coherent reasoning block instead of fragmenting per segment. The final run
+    // stays buffered until the turn settles.
+    expect(events.map(event => event.kind)).toEqual(['reasoning', 'reasoning', 'tool', 'reasoning', 'reasoning', 'tool'])
+    expect(events.filter(event => event.kind === 'reasoning').map(event => event.text)).toEqual(['思考一', '旁白一', '思考二', '旁白二'])
+    clearNarrativeState(request)
+    expect(events.at(-1)).toEqual({ kind: 'text', text: '最终总结。', phase: 'answer' })
   })
 
   it('late updates for a closed call never reclassify the post-tool answer', () => {

@@ -225,6 +225,7 @@ T2–T5 适配器输出流（`HarnessEngineEvent`）必须按以下语义分类�
 
 1. **reasoning**：引擎自身的模型思考流 → `kind:'reasoning'`（现状保持）。渲染为原生 ReasoningRow。
 2. **中间旁白（narration）**：引擎在工具调用之间输出的可见说明文本（CLI 阶段描述、工具间总结、"正在读取…"等）。规则：**每段旁白必须终止于其所属引擎回合的 `assistant/message`**，且该回合之后伴随工具观察（即该 step 的消息可含 tool-call 广播或后随 tool/call）；不得把旁白并入最终回答的 step。若引擎不能区分旁白与回答，默认按旁白处理（跟随下一工具调用），只有**回合结束且无后续工具**的文本才是最终回答。
+   **v2.1 修订（用户决策 1A；仅 T2 ACP 适配器，覆盖旧"旁白绝不改写为 reasoning"规则）**：ZCode 类智能体把思考式工作笔记经 **message 通道**下发（`agent_message` 运行被后续工具打断，即 `AcpTurnNarrative` 分类为 `commentary` 的段），渲染为正文文本正是"思考过程混入回答正文"的症状。因此 ACP 投影层（`conversation.ts` `narrativeEvent`）把 `commentary` 段改以 `kind:'reasoning'` 发出，折叠进思考块；宿主 `RoundWriter.append`（`engine-stream.ts:76-88`）按类型续块，相邻 thought+commentary 合并为同一连贯 reasoning 块，不产生碎块。**最终回答（settle 时仍开着的 run）永远保持 `kind:'text'` + `phase:'answer'`，绝不折叠**；回合边界语义不变（`engine-stream.ts:288-367` 对 `text`/`reasoning` 事件走同一分支）。协议分类保持不变（仍按协议顺序区分 reasoning/commentary/answer），改变仅在投影。Codex / Claude Code 等能精确识别旁白的适配器维持 `phase:'commentary'` 文本不变。
 3. **最终回答**：`latestAnswer` 判定所要求的形状——最后一个**含回复内容、无 tool-call 块**的 step 的消息（`turn-process.ts:157-162`）。契约：正常完成的一轮，其最后引擎回合必须满足此形状；最终回答 step 内**不得**再追加 `harness_external` 工具观察（若有，answer 退化为 null，折叠控制失效——这是禁止项）。
 4. **步骤边界**：一个引擎内部"模型请求"（engine round）= 一个 DSH step。适配器已有 `kind:'step'` 事件（`types.ts:260-273`：startedAt/firstTokenAt/completedAt/usage），契约要求其 `completedAt` 语义 = 该回合工具观察全部落定后、下一回合开始前；T1 必须在此边界产生 `step/end`+下一 `step/start`。
 5. **单步引擎**（整轮只有一个模型请求，无中间旁白）：退化为单 step，等价现状，不违反契约。

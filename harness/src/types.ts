@@ -230,9 +230,13 @@ export type HarnessEngineEvent =
     /**
      * Optional adapter classification: `commentary` is intermediate progress narration that ends its
      * native step before tool observations (unless a tool of the current step is still in flight, in
-     * which case the narration stays in that step), `answer` is the trailing final-answer text. It
-     * stays a native `text` block in either case; never re-emit commentary as reasoning. The host also
-     * infers the boundary from tool observations and turn completion, so omission stays valid.
+     * which case the narration stays in that step), `answer` is the trailing final-answer text. The
+     * trailing answer always stays a native `text` block. Adapters whose protocol pushes thinking-like
+     * working notes through the message channel (ACP: `agent_message` runs interrupted by tool calls)
+     * instead re-emit that narration as `reasoning` so it collapses into the reasoning block — user
+     * decision 1A, superseding the old "never re-emit commentary as reasoning" rule for ACP; adapters
+     * that identify narration precisely (Codex, Claude Code) keep `phase:'commentary'` text. The host
+     * also infers the boundary from tool observations and turn completion, so omission stays valid.
      */
     readonly phase?: 'commentary' | 'answer'
   }

@@ -8,7 +8,12 @@
 export type AcpNarrativeChannel =
 /** A real `agent_thought_chunk`, streamed as it arrives. */
 'reasoning'
-/** Progress narration whose message run the turn later interrupted with a tool event or a new message. */
+/**
+ * Progress narration whose message run the turn later interrupted with a tool event or a new message.
+ * The projection (conversation.ts `narrativeEvent`) emits this channel as `reasoning` so thinking-like
+ * working notes collapse into the reasoning block instead of rendering as answer body text; the channel
+ * itself stays protocol-derived, and the trailing answer never collapses.
+ */
  | 'commentary'
 /** The message run that was still open when the turn settled: the trailing answer. */
  | 'answer';
@@ -24,6 +29,9 @@ export interface AcpNarrativeSegment {
  * - a tool call or tool update emitted after it proves the run was progress narration (`commentary`);
  * - a different explicit `messageId` proves the agent started a new message (`commentary`);
  * - the turn settling with the run still open makes it the trailing answer (`answer`).
+ *
+ * Projection: `reasoning` and `commentary` both emit as `reasoning` events (commentary collapses per user
+ * decision 1A); only `answer` stays a `text` event. Classification here is unchanged.
  *
  * `agent_thought_chunk` never buffers and never splits a run: thoughts are reasoning wherever they appear,
  * and a final answer may interleave text and thought blocks.

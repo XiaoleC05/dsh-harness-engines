@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **ACP 旁白折叠进 reasoning**：`harness-engine-acp` 的 `narrativeEvent` 将 `commentary` 段改以 `kind:'reasoning'` 发出，仅仍在最终回答中保持 `kind:'text'` + `phase:'answer'`；相邻 thought 与 commentary 由宿主按类型合并为连贯 reasoning 块。`narrative.ts`、`harness/src/types.ts` 同步注释，`specs/parity-v2-contract.md` 记录 v2.1 决策 1A；更新 ACP narrative 测试与 `narrative-segments.spec.ts`。
 - **移除外部引擎后台任务行**：客户端不再注册 `harness-process` 活动行及其图标、悬停/展开详情与 stop 回调，只保留原生样式的 `harness-agents` 子智能体活动；删除 `processDescription` 与后台任务 children 文案，运行时投影不再为外部引擎展示「后台任务」。`scripts/verify-client.mjs` 同步断言无 `harness-process`、改用 `harness-agents` 且无子代理时快照为空；`processes.client.spec.ts` 相应改写；根 README 同步侧栏活动说明（「后台任务」留给宿主原生面板）。
 - **外部工具卡片与记录去引擎身份**：`dsh-harness` 的 `native-tools`/`engine-stream`/`subagent-sessions` 不再把 `engine`/`engineName` 写入 `harness_external` 调用参数与子会话 transcript 记录，只保留 action/kind/tool/input/description 等工具事实；客户端 `ExternalToolCard`、`external-tool-model` 与 `tool-locales` 移除引擎徽标、字段与 `tool.engine.*` 文案。同步更新 harness、ACP、Claude 与客户端组件测试断言。
 - **MCP SDK 声明、schema 加固与程序串行化**：`harness/src/mcp.ts` 按当前会话可见工具生成 SDK 绑定，经 `captureTools()` 供系统提示词声明由 `run_code`/`cua_run_code` 调用的绑定；系统提示词移除 `tools:ptc-only` 段并改用精确 MCP 工具名与参数说明（Windows 追加 PowerShell/Get-Content -Encoding utf8/rg 提示）。MCP 输入 schema 经 zod 规范化，坏 schema 单独降级隔离，工具枚举因重名失败时按允许列表或上次可见名称逐个核验；`run_code` 与 `cua_run_code` 各有按会话队列（普通工具与其他会话仍并行），排队期间权限变化、工具被替换或连接关闭会拒绝待执行调用，不自动重放。两 README 的 MCP 段改为程序声明/`mcp.tools` 收窄与队列语义。验证：harness 套件 0 failed，详见 PR。
