@@ -183,46 +183,13 @@ export function apply(ctx) {
         locale: NS,
         inject: () => ({ hooks: { catalog }, actions }),
     }, EnginePanelBody));
-    // Workbench owns the sidebar entry while present; standalone installs keep this one.
-    ctx.slots.inject('sidebar.panellist', () => {
-        let dispose = null;
-        const sync = () => {
-            const managed = typeof window !== 'undefined' && window.__DSH_WORKBENCH_ACTIVE__ === true;
-            if (managed) {
-                if (dispose) {
-                    try {
-                        dispose();
-                    }
-                    catch { }
-                    dispose = null;
-                }
-            }
-            else if (dispose === null) {
-                dispose = ctx.slots.register({
-                    name: 'sidebar.panellist',
-                    id: PANEL_ID,
-                    order: 5,
-                    locale: NS,
-                    label: panelLabel,
-                }, EnginePanelIcon);
-            }
-        };
-        const onPresence = () => sync();
-        if (typeof window !== 'undefined')
-            window.addEventListener('dsh-workbench:presence', onPresence);
-        sync();
-        return () => {
-            if (typeof window !== 'undefined')
-                window.removeEventListener('dsh-workbench:presence', onPresence);
-            if (dispose) {
-                try {
-                    dispose();
-                }
-                catch { }
-                dispose = null;
-            }
-        };
-    });
+    ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist',
+        id: PANEL_ID,
+        order: 5,
+        locale: NS,
+        label: panelLabel,
+    }, EnginePanelIcon));
     const roster = (id) => mergeEngineChoices(catalog.getSnapshot()?.engines, engineChoices(ctx.sessions.binding(id)?.session.projections.faceOf('harnessEngines').getSnapshot()));
     registerCatalogScope(ctx, roster, {
         visibleProviders: (sessionId, selection, groups) => visibleProviderIds(roster(sessionId), selection?.provider, groups),
