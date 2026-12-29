@@ -228,50 +228,32 @@
         preset: harness-kimi-code
         command: kimi
         args: [acp]
-        # Root -m preselects the model before the acp command; configOptions/efforts stay unset.
-        modelArgs:
-          insertAt: 0
-          model: ['-m', '{model}']
+        # Kimi Code 2.11+ advertises the live model catalog (config.toml provider/model keys) and a thinking
+        # selector through session/new configOptions; the engine selects via config, so root -m is gone.
+        configOptions:
+          model: model
+          effort: thinking
         resume: [load]
+        modelsFromAcpConfigOptions: true
+        # Re-probe the live catalog whenever the Kimi CLI config changes (cc-switch rewrites it on provider switches).
+        modelCatalogWatchFile: 'D:/01_DevTools/kimi-data/config.toml'
         routes:
           kimi-code:
             displayName: Kimi Code
             models:
-              - id: kimi-code/kimi-for-coding
-                name: K2.8 Preview
+              # Static fallback before the first probe. The default row is also the policy for every live
+              # configOptions row: config.toml declares a 1M window, image input, and low/high/max thinking.
+              - id: moonshot-cn/kimi-k3.2-flash
+                name: kimi-k3.2-flash
                 default: true
                 contextWindow: 1048576
                 inputModalities: [text, image]
                 efforts: [low, high, max]
-                defaultEffort: max
-              - id: kimi-code/kimi-for-coding-highspeed
-                name: K2.7 Code Highspeed
-                contextWindow: 262144
-                inputModalities: [text, image]
-              - id: kimi-code/k3
-                name: K3 (Retiring Dec 18)
+              - id: kimi/kimi-k3.2-flash
+                name: kimi-k3.2-flash
                 contextWindow: 1048576
                 inputModalities: [text, image]
                 efforts: [low, high, max]
-                defaultEffort: high
-              - id: kimi-code/k3-256k
-                name: K3-256k (Retiring Dec 18)
-                contextWindow: 262144
-                inputModalities: [text, image]
-                efforts: [low, high, max]
-                defaultEffort: high
-              - id: kimi-code/k3.1-pro
-                name: K3.1 Pro
-                contextWindow: 1048576
-                inputModalities: [text, image]
-                efforts: [low, high, max]
-                defaultEffort: high
-              - id: kimi-code/k3.1-pro-highspeed
-                name: K3.1 Pro Highspeed 2x Usage Cost
-                contextWindow: 1048576
-                inputModalities: [text, image]
-                efforts: [low, high, max]
-                defaultEffort: high
     - id: harness-engine-zcode
       name: 'dsh-harness-engine-acp'
       config:
