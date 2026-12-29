@@ -1730,6 +1730,30 @@ describe('harness ACP engine', () => {
     }
   })
 
+  it('emits per-step stats and exact turn usage from wire.jsonl when the agent omits ACP usage', { timeout: TIMEOUT }, async () => {
+    const wireHome = directory('dsh-acp-wire-home-')
+    const conversation = await directConversation(directory('dsh-acp-direct-wire-'), { wireStats: true, wireStatsHomeDir: wireHome }, { MOCK_WIRE_HOME: wireHome })
+    try {
+      const firstEvents: HarnessEngineEvent[] = []
+      expect(await conversation.turn(turnOf(firstEvents, ['one'], new AbortController().signal))).toEqual({ kind: 'completed' })
+      const firstSteps = firstEvents.filter(event => event.kind === 'step')
+      expect(firstSteps).toHaveLength(2)
+      expect(firstSteps[0]).toMatchObject({ startedAt: expect.any(Number), firstTokenAt: expect.any(Number), completedAt: expect.any(Number), usage: { inputTokens: 100, outputTokens: 40, cacheReadTokens: 1000, cacheWriteTokens: 20 } })
+      expect(firstEvents.filter(event => event.kind === 'usage').at(-1)).toMatchObject({
+        turnTotals: { input: 2370, output: 100 },
+        turnUsage: { inputTokens: 250, outputTokens: 100, cacheReadTokens: 2100, cacheWriteTokens: 20, totalTokens: 2470 },
+        usage: { inputTokens: 150, outputTokens: 60, cacheReadTokens: 1100, cacheWriteTokens: 0 },
+      })
+      expect(conversation.contextUsed).toBe(1250)
+
+      const secondEvents: HarnessEngineEvent[] = []
+      expect(await conversation.turn(turnOf(secondEvents, ['two'], new AbortController().signal))).toEqual({ kind: 'completed' })
+      expect(secondEvents.filter(event => event.kind === 'step')).toHaveLength(2)
+    } finally {
+      await conversation.close()
+    }
+  })
+
   it('flushes the narration open at a cancellation as trailing answer prose', { timeout: TIMEOUT }, async () => {
     const conversation = await directConversation(directory('dsh-acp-direct-cancel-'))
     try {
@@ -1888,7 +1912,7 @@ function alive(pid: number): boolean {
 }
 
 /** One conversation against the mock agent process, without the full harness rig, for turn-level assertions. */
-async function directConversation(state: string, overrides: Partial<AcpConversationSpec> = {}): Promise<ReturnType<typeof openAcpConversation>> {
+async function directConversation(state: string, overrides: Partial<AcpConversationSpec> = {}, env: Record<string, string> = {}): Promise<ReturnType<typeof openAcpConversation>> {
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(LocalSubprocessRuntime)
@@ -1910,7 +1934,7 @@ async function directConversation(state: string, overrides: Partial<AcpConversat
     provider: 'mock',
     model: 'm1',
     cwd: state,
-    env: {},
+    env,
     signal: new AbortController().signal,
   } as never)
 }

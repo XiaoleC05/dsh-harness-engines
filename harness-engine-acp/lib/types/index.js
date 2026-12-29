@@ -41,6 +41,7 @@ export const Config = z.object({
     modelCatalogFile: z.string().min(1).description('Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback.'),
     modelsFromAcp: z.boolean().default(false).description('Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback.'),
     modelsFromAcpConfigOptions: z.boolean().default(false).description('Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback.'),
+    wireStats: z.boolean().default(false).description('Read per-step usage and timings from the Kimi CLI wire.jsonl log for engines whose ACP server omits usage; emits step and turnUsage events and feeds context occupancy.'),
     modelCatalogSelectionFile: z.string().min(1).description('ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised.'),
     modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory.'),
     unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description('Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route.'),
@@ -197,6 +198,7 @@ export function apply(ctx, config) {
         },
         ...resolved.configOptions === undefined ? {} : { configOptions: resolved.configOptions },
         ...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
+        ...resolved.wireStats === true ? { wireStats: true } : {},
         ...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true
             ? { isCatalogModel: (value) => liveModels !== undefined && visible(liveModels).some(model => model.id === value) }
             : {},

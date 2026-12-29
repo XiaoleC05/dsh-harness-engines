@@ -9,6 +9,7 @@ import { HarnessError } from '@deepseek-ai/dsh-error';
 import { z } from 'zod';
 import { AcpTurnNarrative } from "./narrative.js";
 import { AcpSubagents } from "./subagent-tracker.js";
+import { KimiWireStats } from "./wire-stats.js";
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
  * `dsh-harness` at runtime; installed hosts load that plugin by file path.
@@ -720,6 +721,7 @@ export async function openAcpConversation(spec, request) {
     let occupancy;
     // Agents that never send usage_update still report the prompt side with the settled response.
     let lastPromptUsed;
+    let wireStats;
     /** Whether the agent advertised image content in `session/prompt`. */
     let acceptsImages = false;
     const answer = async (params) => {
@@ -1162,6 +1164,10 @@ export async function openAcpConversation(spec, request) {
             try {
                 // Every step that can throw runs inside the block that clears the active turn.
                 active = { request: turn };
+                const tracker = spec.wireStats === true && sessionId !== undefined
+                    ? (wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId))
+                    : undefined;
+                tracker?.beginTurn();
                 const blocks = [];
                 const brief = pendingInstructions;
                 // ACP carries no system prompt, so the rendered Session prompt leads the first turn.
@@ -1199,6 +1205,36 @@ export async function openAcpConversation(spec, request) {
                 emitNarrative(turn, narrativeOf(turn).settle());
                 switch (settled.kind) {
                     case 'response': {
+                        if (!turn.signal.aborted && tracker !== undefined) {
+                            try {
+                                await tracker.drain({ signal: turn.signal });
+                                const summary = tracker.summary();
+                                if (summary.steps.length > 0) {
+                                    for (const step of summary.steps)
+                                        turn.emit({ kind: 'step', ...step });
+                                    const lastUsage = summary.lastUsage;
+                                    if (lastUsage !== undefined)
+                                        lastPromptUsed = lastUsage.inputTokens + (lastUsage.cacheReadTokens ?? 0) + (lastUsage.cacheWriteTokens ?? 0);
+                                    const cost = active?.costUsd === undefined ? {} : { costUsd: active.costUsd };
+                                    turn.emit({
+                                        kind: 'usage',
+                                        ...lastUsage === undefined ? {} : { usage: lastUsage },
+                                        ...summary.turnUsage === undefined ? {} : {
+                                            turnUsage: summary.turnUsage,
+                                            turnTotals: {
+                                                input: summary.turnUsage.inputTokens + (summary.turnUsage.cacheReadTokens ?? 0) + (summary.turnUsage.cacheWriteTokens ?? 0),
+                                                output: summary.turnUsage.outputTokens,
+                                            },
+                                        },
+                                        ...cost,
+                                    });
+                                    return turn.signal.aborted ? { kind: 'cancelled' } : stopOutcome(settled.response.stopReason, spec.displayName);
+                                }
+                            }
+                            catch (error) {
+                                spec.warn(`${spec.displayName} wire statistics collection failed`, error);
+                            }
+                        }
                         const reading = promptUsageReading(settled.response);
                         const usage = reading === undefined ? undefined : turnUsage(reading.usage);
                         if (usage && !turn.signal.aborted) {

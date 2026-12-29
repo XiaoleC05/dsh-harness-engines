@@ -31,6 +31,10 @@ export interface AcpConversationSpec {
     readonly onModels?: (models: unknown) => void;
     /** Submit the final startup `configOptions` snapshot to `onModels` for agents that advertise models only as a model config option. */
     readonly modelsFromAcpConfigOptions?: boolean;
+    /** Read per-request usage and timings from the Kimi CLI wire.jsonl when ACP omits usage and step events. */
+    readonly wireStats?: boolean;
+    /** Override KIMI_CODE_HOME when `wireStats` is enabled (for custom layouts and tests). */
+    readonly wireStatsHomeDir?: string;
     /** A projection seed that carries usage but does not supersede the model or a confirmed live limit. */
     readonly placeholderContextWindow?: number;
     /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */

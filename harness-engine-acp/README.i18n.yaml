@@ -1,34 +1,37 @@
 # Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
-#   pnpm run verify-translation-pairing --write ../../05_Code/dsh-harness-engines/harness-engine-acp/README.md
+#   pnpm run verify-translation-pairing --write harness-engine-acp/README.md
 /:
-  en: b5b260e58c10b783
-  zh: b0d029b5954f7d33
+  en: cb3f91d54eee30e5
+  zh: cb3f91d54eee30e5
+/description-the-generic-acp-engine-for-users-and-maintainers-who-run-an-acp-agent-cli-such-as-antigravity-grok-build-opencode-oh-my-pi-kimi-code-minimax-code-or-zcode-as-a-session-harness-with-one-persistent-agent-conversation-per-session-kind-package-reference:
+  en: 81bcae73ee3dca24
+  zh: 3f693a75abaa42ee
 /dsh-harness-engine-acp:
-  en: 0b8f69d892393498
-  zh: cf2e252f8fc5a5c8
+  en: 407205a864b6cf4f
+  zh: 8cb2328acf8d4f48
 /dsh-harness-engine-acp/summary:
-  en: b9f78cfb38b404a4
-  zh: 60d6b51747d1b1e9
+  en: 7a330cd58d82c808
+  zh: d29e4069a9846a36
 /dsh-harness-engine-acp/table-of-contents:
-  en: d152484eb41ac6b4
-  zh: 09388d293f9be9cb
+  en: eb6ed279e78f8b65
+  zh: 5583226de8ecca29
 /dsh-harness-engine-acp/use-this-package:
-  en: 916ae7064e9d682d
-  zh: 49c31a5d347d75dd
+  en: 1a9f8cc857868c4a
+  zh: d80298c9637f2789
 /dsh-harness-engine-acp/use-this-package/what-a-session-gets:
-  en: 960b052cc3597bb8
-  zh: 4e08b0f4df530460
+  en: 281a8320b172e975
+  zh: 8b919b3b4c6fc05d
 /dsh-harness-engine-acp/use-this-package/failure-and-recovery:
   en: cf606ec3d39bffc7
   zh: 16ed1bb524b16059
 /dsh-harness-engine-acp/understand-the-implementation:
-  en: 42b15ac6321706aa
-  zh: 4ed0861911abaf5d
+  en: 57e15589824b2668
+  zh: 95f76747d673491d
 /dsh-harness-engine-acp/understand-the-implementation/source-map:
-  en: 2381b92851ba0f1d
-  zh: c2f7414a7e8303f6
+  en: e1a1311d9d5b34c5
+  zh: 3b19c4a6ebf6e9c3
 /dsh-harness-engine-acp/understand-the-implementation/process-and-teardown:
   en: e562b31041491225
   zh: 035ca6a99eeb36d0
@@ -36,11 +39,11 @@
   en: a349dcf37041d07f
   zh: 0abb74e9bfbc652d
 /dsh-harness-engine-acp/further-exploration:
-  en: 8f230b7fa5ea6f4d
-  zh: 14d7fafc9383ef94
+  en: bb4237d44f09bf07
+  zh: 1ac96abe1c690e6a
 /dsh-harness-engine-acp/model-experience:
-  en: 1137de99246da214
-  zh: 7778a763fe0c3586
+  en: 753ed348079686a4
+  zh: fde56cd2e896118d
 /dsh-harness-engine-acp/model-experience/system-prompt:
   en: a8bc914d91400ba3
   zh: f7dba6c79f656282
@@ -51,8 +54,8 @@
   en: 0444e66baf8c4006
   zh: b85564e00c5e3ab5
 /dsh-harness-engine-acp/known-limitations-and-deferred-work:
-  en: 01b2b9ab6da1385b
-  zh: f677afa01844817c
+  en: a0e78f5a60ec54af
+  zh: 93a7dc1daab81ac9
 /dsh-harness-engine-acp/known-limitations-and-deferred-work/dev-note:
-  en: e67f633dc6fe7773
-  zh: 3bb0c20c93f16f98
+  en: 34651d247c0d1bba
+  zh: b8b78bf26d28e4d6

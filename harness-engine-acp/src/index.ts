@@ -116,6 +116,8 @@ export interface Config {
   modelsFromAcp?: boolean
   /** Read the live model directory from the startup ACP `configOptions` model selector snapshot. For agents such as ZCode that advertise models only as config options; configured route models stay the fallback. */
   modelsFromAcpConfigOptions?: boolean
+  /** Read per-step usage and timings from the Kimi CLI wire.jsonl when ACP omits usage; feeds session stats and context occupancy. */
+  wireStats?: boolean
   /** Restrict the live catalog to the ordered provider/model membership in a ZCode `provider_config.json` document (for example cc-switch's live file). Enabled provider rules list their models in `config.modelOrder` then `config.personalModelIds`; unlisted rows are never advertised. */
   modelCatalogSelectionFile?: string
   /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */
@@ -179,6 +181,7 @@ export const Config: z<Config> = z.object({
   modelCatalogFile: z.string().min(1).description('Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback.'),
   modelsFromAcp: z.boolean().default(false).description('Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback.'),
   modelsFromAcpConfigOptions: z.boolean().default(false).description('Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback.'),
+  wireStats: z.boolean().default(false).description('Read per-step usage and timings from the Kimi CLI wire.jsonl log for engines whose ACP server omits usage; emits step and turnUsage events and feeds context occupancy.'),
   modelCatalogSelectionFile: z.string().min(1).description('ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised.'),
   modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory.'),
   unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description('Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route.'),
@@ -340,6 +343,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     ...resolved.configOptions === undefined ? {} : { configOptions: resolved.configOptions },
     ...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
+    ...resolved.wireStats === true ? { wireStats: true } : {},
     ...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true
       ? { isCatalogModel: (value: string) => liveModels !== undefined && visible(liveModels).some(model => model.id === value) }
       : {},

@@ -1,0 +1,117 @@
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { KimiWireStats, wireStepUsage } from '../src/wire-stats.ts'
+
+const directories: string[] = []
+
+afterEach(() => {
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
+})
+
+function tempHome(): string {
+  const home = mkdtempSync(join(tmpdir(), 'kimi-wire-'))
+  directories.push(home)
+  return home
+}
+
+function begin(uuid: string, time: number) {
+  return JSON.stringify({ type: 'context.append_loop_event', time, event: { type: 'step.begin', uuid, turnId: '0', step: 1 } })
+}
+
+function end(uuid: string, time: number, usage?: unknown, ttft = 100) {
+  return JSON.stringify({ type: 'context.append_loop_event', time, event: { type: 'step.end', uuid, ...(usage === undefined ? {} : { usage }), llmFirstTokenLatencyMs: ttft } })
+}
+
+function appendLine(file: string, line: string): void {
+  mkdirSync(dirname(file), { recursive: true })
+  appendFileSync(file, line + '\n')
+}
+
+describe('wireStepUsage', () => {
+  it('maps Kimi disjoint buckets into host TokenUsage', () => {
+    expect(wireStepUsage({ inputOther: 120, output: 30, inputCacheRead: 900, inputCacheCreation: 50 }))
+      .toEqual({ inputTokens: 120, outputTokens: 30, cacheReadTokens: 900, cacheWriteTokens: 50, totalTokens: 1100 })
+    expect(wireStepUsage({ inputOther: 10, output: 5 })).toEqual({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 15 })
+  })
+
+  it('rejects missing or negative counters', () => {
+    expect(wireStepUsage({ inputOther: -1, output: 5 })).toBeUndefined()
+    expect(wireStepUsage({ output: 5 })).toBeUndefined()
+    expect(wireStepUsage(null)).toBeUndefined()
+  })
+})
+
+describe('KimiWireStats', () => {
+  it('excludes pre-baseline rows, reassembles partial lines, and drains delayed step.end rows', async () => {
+    const home = tempHome()
+    const sessionId = 'session_unit_1'
+    const file = join(home, 'sessions', 'wd_hash', sessionId, 'agents', 'main', 'wire.jsonl')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, '')
+    appendLine(file, begin('old', 100))
+    appendLine(file, end('old', 200, { inputOther: 500, output: 50 }))
+
+    const stats = new KimiWireStats(home, sessionId)
+    stats.beginTurn()
+    const delayed = end('b', 2_000, { inputOther: 20, output: 30, inputCacheRead: 300, inputCacheCreation: 10 }, 150) + '\n'
+    appendLine(file, begin('a', 1_000))
+    appendLine(file, end('a', 1_500, { inputOther: 10, output: 20, inputCacheRead: 200, inputCacheCreation: 5 }, 120))
+    appendLine(file, begin('b', 1_600))
+
+    const timers: ReturnType<typeof setTimeout>[] = [
+      setTimeout(() => appendFileSync(file, delayed.slice(0, 17)), 60),
+      setTimeout(() => appendFileSync(file, delayed.slice(17)), 120),
+    ]
+    try {
+      await stats.drain({ timeoutMs: 3_000 })
+    } finally {
+      for (const timer of timers) clearTimeout(timer)
+    }
+
+    const summary = stats.summary()
+    expect(summary.complete).toBe(true)
+    expect(summary.steps).toEqual([
+      { startedAt: 1_000, firstTokenAt: 1_120, completedAt: 1_500, usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 200, cacheWriteTokens: 5, totalTokens: 235 } },
+      { startedAt: 1_600, firstTokenAt: 1_750, completedAt: 2_000, usage: { inputTokens: 20, outputTokens: 30, cacheReadTokens: 300, cacheWriteTokens: 10, totalTokens: 360 } },
+    ])
+    expect(summary.turnUsage).toEqual({ inputTokens: 30, outputTokens: 50, cacheReadTokens: 500, cacheWriteTokens: 15, totalTokens: 595 })
+    expect(summary.lastUsage).toEqual({ inputTokens: 20, outputTokens: 30, cacheReadTokens: 300, cacheWriteTokens: 10, totalTokens: 360 })
+
+    stats.beginTurn()
+    appendLine(file, begin('c', 3_000))
+    appendLine(file, end('c', 3_400, { inputOther: 7, output: 8 }, 50))
+    await stats.drain({ timeoutMs: 2_000 })
+    expect(stats.summary().steps).toHaveLength(1)
+    expect(stats.summary().turnUsage?.outputTokens).toBe(8)
+  })
+
+  it('degrades to incomplete summary without turnUsage when a step has no usage', async () => {
+    const home = tempHome()
+    const sessionId = 'session_unit_no_usage'
+    const file = join(home, 'sessions', 'wd_hash', sessionId, 'agents', 'main', 'wire.jsonl')
+    const stats = new KimiWireStats(home, sessionId)
+    stats.beginTurn()
+    appendLine(file, begin('a', 100))
+    appendLine(file, end('a', 200))
+    await stats.drain({ timeoutMs: 2_000 })
+    const summary = stats.summary()
+    expect(summary.steps).toHaveLength(1)
+    expect(summary.complete).toBe(false)
+    expect(summary.turnUsage).toBeUndefined()
+  })
+
+  it('no-ops safely when the session wire file never appears or the session id is invalid', async () => {
+    const home = tempHome()
+    const missing = new KimiWireStats(home, 'session_missing')
+    missing.beginTurn()
+    await missing.drain({ timeoutMs: 150, intervalMs: 20 })
+    expect(missing.summary()).toEqual({ steps: [], complete: false })
+
+    const traversal = new KimiWireStats(home, '../escape')
+    traversal.beginTurn()
+    await traversal.drain({ timeoutMs: 100 })
+    expect(traversal.summary().steps).toEqual([])
+  })
+})

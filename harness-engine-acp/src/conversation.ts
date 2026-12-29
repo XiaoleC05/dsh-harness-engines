@@ -41,6 +41,7 @@ import type {
 import type { SubprocessHandle, SubprocessOutcome, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { AcpTurnNarrative, type AcpNarrativeSegment } from './narrative.ts'
 import { AcpSubagents } from './subagent-tracker.ts'
+import { KimiWireStats } from './wire-stats.ts'
 
 /**
  * Engine failure raised inside the ACP process. Defined here so the row does not import
@@ -88,6 +89,10 @@ export interface AcpConversationSpec {
   readonly onModels?: (models: unknown) => void
   /** Submit the final startup `configOptions` snapshot to `onModels` for agents that advertise models only as a model config option. */
   readonly modelsFromAcpConfigOptions?: boolean
+  /** Read per-request usage and timings from the Kimi CLI wire.jsonl when ACP omits usage and step events. */
+  readonly wireStats?: boolean
+  /** Override KIMI_CODE_HOME when `wireStats` is enabled (for custom layouts and tests). */
+  readonly wireStatsHomeDir?: string
   /** A projection seed that carries usage but does not supersede the model or a confirmed live limit. */
   readonly placeholderContextWindow?: number
   /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */
@@ -825,6 +830,7 @@ export async function openAcpConversation(
   let occupancy: { used: number; size: number | undefined } | undefined
   // Agents that never send usage_update still report the prompt side with the settled response.
   let lastPromptUsed: number | undefined
+  let wireStats: KimiWireStats | undefined
   /** Whether the agent advertised image content in `session/prompt`. */
   let acceptsImages = false
   const answer = async (params: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
@@ -1228,6 +1234,10 @@ export async function openAcpConversation(
       try {
         // Every step that can throw runs inside the block that clears the active turn.
         active = { request: turn }
+        const tracker = spec.wireStats === true && sessionId !== undefined
+          ? (wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId))
+          : undefined
+        tracker?.beginTurn()
         const blocks: AcpContentBlock[] = []
         const brief = pendingInstructions
         // ACP carries no system prompt, so the rendered Session prompt leads the first turn.
@@ -1262,6 +1272,33 @@ export async function openAcpConversation(
         emitNarrative(turn, narrativeOf(turn).settle())
         switch (settled.kind) {
           case 'response': {
+            if (!turn.signal.aborted && tracker !== undefined) {
+              try {
+                await tracker.drain({ signal: turn.signal })
+                const summary = tracker.summary()
+                if (summary.steps.length > 0) {
+                  for (const step of summary.steps) turn.emit({ kind: 'step', ...step })
+                  const lastUsage = summary.lastUsage
+                  if (lastUsage !== undefined) lastPromptUsed = lastUsage.inputTokens + (lastUsage.cacheReadTokens ?? 0) + (lastUsage.cacheWriteTokens ?? 0)
+                  const cost = active?.costUsd === undefined ? {} : { costUsd: active.costUsd }
+                  turn.emit({
+                    kind: 'usage',
+                    ...lastUsage === undefined ? {} : { usage: lastUsage },
+                    ...summary.turnUsage === undefined ? {} : {
+                      turnUsage: summary.turnUsage,
+                      turnTotals: {
+                        input: summary.turnUsage.inputTokens + (summary.turnUsage.cacheReadTokens ?? 0) + (summary.turnUsage.cacheWriteTokens ?? 0),
+                        output: summary.turnUsage.outputTokens,
+                      },
+                    },
+                    ...cost,
+                  })
+                  return turn.signal.aborted ? { kind: 'cancelled' } : stopOutcome(settled.response.stopReason, spec.displayName)
+                }
+              } catch (error: unknown) {
+                spec.warn(`${spec.displayName} wire statistics collection failed`, error)
+              }
+            }
             const reading = promptUsageReading(settled.response)
             const usage = reading === undefined ? undefined : turnUsage(reading.usage)
             if (usage && !turn.signal.aborted) {

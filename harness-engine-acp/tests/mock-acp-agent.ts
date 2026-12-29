@@ -25,8 +25,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import {
   agent as createAcpAgentApp,
@@ -129,6 +129,15 @@ const modelsFile = process.env.MOCK_ACP_MODELS_FILE
 const sessionModels = (): unknown => {
   if (modelsFile === undefined) return undefined
   try { return JSON.parse(readFileSync(modelsFile, 'utf8')) } catch { return undefined }
+}
+
+const wireHome = process.env.MOCK_WIRE_HOME
+let wireTurnSeq = 0
+const wireFile = (sessionId: string): string | undefined =>
+  wireHome === undefined ? undefined : join(wireHome, 'sessions', 'wd_mock', sessionId, 'agents', 'main', 'wire.jsonl')
+const appendWire = (file: string, value: unknown): void => {
+  mkdirSync(dirname(file), { recursive: true })
+  appendFileSync(file, JSON.stringify(value) + '\n')
 }
 
 const historyFile = (sessionId: string): string => join(stateDir, `${sessionId}.json`)
@@ -335,6 +344,11 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
     writeFileSync(join(stateDir, 'mcp.json'), JSON.stringify(params.mcpServers ?? []))
     const sessionId = randomUUID()
     writeFileSync(historyFile(sessionId), '[]')
+    const wire = wireFile(sessionId)
+    if (wire !== undefined) {
+      appendWire(wire, { type: 'context.append_loop_event', time: 1_000, event: { type: 'step.begin', uuid: 'prior-step', turnId: '0', step: 1 } })
+      appendWire(wire, { type: 'context.append_loop_event', time: 1_500, event: { type: 'step.end', uuid: 'prior-step', usage: { inputOther: 999, output: 99, inputCacheRead: 9999, inputCacheCreation: 0 }, llmFirstTokenLatencyMs: 500 } })
+    }
     if (process.env.MOCK_MODES === 'config') {
       configOptions.push({
         id: 'session-type', name: '模式', category: 'mode', type: 'select' as const, currentValue: 'ask',
@@ -425,6 +439,18 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
           cacheCreationTokens: 0, reasoningTokens: single ? 90 : 200, modelCalls: single ? 1 : 2,
         } },
       }
+    }
+    const wire = wireFile(params.sessionId)
+    if (wire !== undefined) {
+      const seq = ++wireTurnSeq
+      const base = Date.now() - 500
+      appendWire(wire, { type: 'context.append_loop_event', time: base, event: { type: 'step.begin', uuid: `s${seq}-1`, turnId: String(seq - 1), step: 1 } })
+      appendWire(wire, { type: 'context.append_loop_event', time: base + 200, event: { type: 'step.end', uuid: `s${seq}-1`, usage: { inputOther: 100, output: 40, inputCacheRead: 1000, inputCacheCreation: 20 }, llmFirstTokenLatencyMs: 120 } })
+      appendWire(wire, { type: 'context.append_loop_event', time: base + 250, event: { type: 'step.begin', uuid: `s${seq}-2`, turnId: String(seq - 1), step: 2 } })
+      const trailing = JSON.stringify({ type: 'context.append_loop_event', time: base + 600, event: { type: 'step.end', uuid: `s${seq}-2`, usage: { inputOther: 150, output: 60, inputCacheRead: 1100, inputCacheCreation: 0 }, llmFirstTokenLatencyMs: 150 } }) + '\n'
+      setTimeout(() => { appendFileSync(wire, trailing.slice(0, 30)) }, 80).unref()
+      setTimeout(() => { appendFileSync(wire, trailing.slice(30)) }, 160).unref()
+      return { stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' | 'max_turn_requests' }
     }
     return {
       stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' | 'max_turn_requests',

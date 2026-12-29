@@ -95,6 +95,8 @@ export interface Config {
     modelsFromAcp?: boolean;
     /** Read the live model directory from the startup ACP `configOptions` model selector snapshot. For agents such as ZCode that advertise models only as config options; configured route models stay the fallback. */
     modelsFromAcpConfigOptions?: boolean;
+    /** Read per-step usage and timings from the Kimi CLI wire.jsonl when ACP omits usage; feeds session stats and context occupancy. */
+    wireStats?: boolean;
     /** Restrict the live catalog to the ordered provider/model membership in a ZCode `provider_config.json` document (for example cc-switch's live file). Enabled provider rules list their models in `config.modelOrder` then `config.personalModelIds`; unlisted rows are never advertised. */
     modelCatalogSelectionFile?: string;
     /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */

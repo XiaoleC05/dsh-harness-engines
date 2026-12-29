@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, watch } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync, watch } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { homedir } from "node:os";
 import z from "@deepseek-ai/schemastery";
@@ -86,7 +86,7 @@ function recordOf(value) {
 function text$1(value) {
 	return typeof value === "string" && value.trim().length > 0 ? value : void 0;
 }
-function count(value) {
+function count$1(value) {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : void 0;
 }
 /** Wire epoch-seconds (the adapter normalizes ISO and millisecond sources) onto epoch milliseconds. */
@@ -251,9 +251,9 @@ var AcpSubagents = class {
 		if (recordOf(meta?.backgroundTask) !== void 0) dispatch.background = true;
 		if (recordOf(badge)?.background === true) dispatch.background = true;
 		const usage = recordOf(task?.usage);
-		const tokens = count(recordOf(badge)?.tokens) ?? count(usage?.totalTokens);
+		const tokens = count$1(recordOf(badge)?.tokens) ?? count$1(usage?.totalTokens);
 		if (tokens !== void 0) dispatch.tokens = tokens;
-		const reportedDuration = count(recordOf(badge)?.durationMs) ?? count(usage?.durationMs);
+		const reportedDuration = count$1(recordOf(badge)?.durationMs) ?? count$1(usage?.durationMs);
 		if (reportedDuration !== void 0 && reportedDuration >= 0) dispatch.durationMs = reportedDuration;
 		const status = dispatchStatus(meta, record.status, kind);
 		if (status !== void 0) dispatch.status = status;
@@ -339,6 +339,243 @@ function taskStatus(value) {
 		case "completed": return "completed";
 		case "failed": return "failed";
 		default: return;
+	}
+}
+//#endregion
+//#region lib/types/wire-stats.js
+/**
+* Per-step usage and timing for Kimi Code sessions, read from the CLI's own `wire.jsonl` event log.
+* Kimi Code's ACP server omits `usage` on `session/prompt` and never sends `usage_update`; its local
+* wire log still records every internal model request (`step.begin` / `step.end` loop events) with
+* disjoint token buckets and first-token latency.
+* @module
+*/
+function record$1(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function count(value) {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/**
+* Convert Kimi's wire usage buckets (`inputOther` = uncached input, `inputCacheRead`,
+* `inputCacheCreation`, `output`) into the host's disjoint `TokenUsage` shape.
+* @param raw - raw `usage` object from a `step.end` event.
+* @returns normalized usage, or undefined when required counters are absent or invalid.
+*/
+function wireStepUsage(raw) {
+	if (!record$1(raw)) return void 0;
+	const read = raw.inputCacheRead ?? 0;
+	const write = raw.inputCacheCreation ?? 0;
+	if (!count(raw.inputOther) || !count(raw.output) || !count(read) || !count(write)) return void 0;
+	const totalTokens = raw.inputOther + read + write + raw.output;
+	if (!count(totalTokens)) return void 0;
+	return {
+		inputTokens: raw.inputOther,
+		outputTokens: raw.output,
+		cacheReadTokens: read,
+		cacheWriteTokens: write,
+		totalTokens
+	};
+}
+/**
+* Reads one Kimi session's `wire.jsonl` incrementally per engine turn. Only steps whose `step.begin`
+* appears after `beginTurn()`'s byte baseline are attributed to that turn; `drain()` waits for the
+* trailing `step.end` lines that Kimi flushes after `session/prompt` has already answered.
+*/
+var KimiWireStats = class {
+	homeDir;
+	sessionId;
+	file;
+	readOffset = 0;
+	pending = Buffer.alloc(0);
+	begins = /* @__PURE__ */ new Map();
+	order = [];
+	steps = /* @__PURE__ */ new Map();
+	completed = [];
+	validSession;
+	constructor(homeDir, sessionId) {
+		this.homeDir = homeDir;
+		this.sessionId = sessionId;
+		this.validSession = sessionId.length > 0 && sessionId !== "." && sessionId !== ".." && !/[/\\]/u.test(sessionId);
+	}
+	/** Resolve the Kimi data home the same way the CLI does. */
+	static defaultHomeDir() {
+		const configured = process.env.KIMI_CODE_HOME?.trim();
+		return configured ? configured : join(homedir(), ".kimi");
+	}
+	/** Snapshot the current end of the wire log so earlier turns and pre-existing history are excluded. */
+	beginTurn() {
+		this.begins = /* @__PURE__ */ new Map();
+		this.order = [];
+		this.steps = /* @__PURE__ */ new Map();
+		this.completed = [];
+		this.pending = Buffer.alloc(0);
+		const file = this.resolveFile();
+		this.readOffset = file === void 0 ? 0 : safeSize(file);
+		this.readNew();
+	}
+	/**
+	* Poll until every `step.begin` observed in this turn has its `step.end` and no partial line is
+	* buffered, or the bounded timeout expires. Never rejects; partial results stay available.
+	*/
+	async drain(options = {}) {
+		if (!this.validSession) return;
+		const timeoutMs = options.timeoutMs ?? 2e3;
+		const intervalMs = options.intervalMs ?? 40;
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			this.readNew();
+			if (this.settled() || options.signal?.aborted) return;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return;
+			await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+		}
+	}
+	/** Current turn's settled steps in completion order plus their exact turn totals when complete. */
+	summary() {
+		const steps = [...this.completed];
+		if (steps.length === 0) return {
+			steps,
+			complete: false
+		};
+		let lastUsage;
+		for (let index = steps.length - 1; index >= 0; index--) if (steps[index].usage !== void 0) {
+			lastUsage = steps[index].usage;
+			break;
+		}
+		if (!steps.every((step) => step.usage !== void 0)) return {
+			steps,
+			complete: false,
+			...lastUsage === void 0 ? {} : { lastUsage }
+		};
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let cacheReadTokens = 0;
+		let cacheWriteTokens = 0;
+		for (const usage of steps) {
+			const u = usage.usage;
+			inputTokens += u.inputTokens;
+			outputTokens += u.outputTokens;
+			cacheReadTokens += u.cacheReadTokens ?? 0;
+			cacheWriteTokens += u.cacheWriteTokens ?? 0;
+		}
+		return {
+			steps,
+			complete: true,
+			turnUsage: {
+				inputTokens,
+				outputTokens,
+				cacheReadTokens,
+				cacheWriteTokens,
+				totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens
+			},
+			...lastUsage === void 0 ? {} : { lastUsage }
+		};
+	}
+	settled() {
+		return this.order.length > 0 && this.pending.length === 0 && this.order.every((uuid) => this.steps.has(uuid));
+	}
+	resolveFile() {
+		if (!this.validSession) return void 0;
+		if (this.file !== void 0 && existsSync(this.file)) return this.file;
+		this.file = void 0;
+		const sessionsRoot = join(this.homeDir, "sessions");
+		let entries = [];
+		try {
+			entries = readdirSync(sessionsRoot);
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			const candidate = join(sessionsRoot, entry, this.sessionId, "agents", "main", "wire.jsonl");
+			if (existsSync(candidate)) {
+				this.file = candidate;
+				return candidate;
+			}
+		}
+	}
+	readNew() {
+		const file = this.resolveFile();
+		if (file === void 0) return;
+		let size;
+		try {
+			size = statSync(file).size;
+		} catch {
+			return;
+		}
+		if (size < this.readOffset) {
+			this.readOffset = 0;
+			this.pending = Buffer.alloc(0);
+		}
+		if (size === this.readOffset) return;
+		const length = size - this.readOffset;
+		let chunk;
+		try {
+			const fd = openSync(file, "r");
+			try {
+				const buf = Buffer.allocUnsafe(length);
+				const bytes = readSync(fd, buf, 0, length, this.readOffset);
+				chunk = buf.subarray(0, bytes);
+			} finally {
+				closeSync(fd);
+			}
+		} catch {
+			return;
+		}
+		this.readOffset += chunk.length;
+		const combined = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk]);
+		let lastNewline = -1;
+		for (let index = combined.length - 1; index >= 0; index--) if (combined[index] === 10) {
+			lastNewline = index;
+			break;
+		}
+		if (lastNewline < 0) {
+			this.pending = Buffer.from(combined);
+			return;
+		}
+		this.pending = Buffer.from(combined.subarray(lastNewline + 1));
+		for (const line of combined.subarray(0, lastNewline + 1).toString("utf8").split("\n")) if (line.trim().length > 0) this.consume(line);
+	}
+	consume(line) {
+		let parsed;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			return;
+		}
+		if (!record$1(parsed) || parsed.type !== "context.append_loop_event" || !record$1(parsed.event)) return;
+		const event = parsed.event;
+		if (typeof event.uuid !== "string" || event.uuid.length === 0) return;
+		const uuid = event.uuid;
+		const time = count(parsed.time) ? parsed.time : void 0;
+		if (event.type === "step.begin") {
+			if (time === void 0 || this.begins.has(uuid) || this.steps.has(uuid)) return;
+			this.begins.set(uuid, time);
+			this.order.push(uuid);
+			return;
+		}
+		if (event.type !== "step.end") return;
+		const startedAt = this.begins.get(uuid);
+		if (startedAt === void 0 || this.steps.has(uuid)) return;
+		const completedAt = time !== void 0 && time >= startedAt ? time : startedAt;
+		const usage = wireStepUsage(event.usage);
+		const latency = event.llmFirstTokenLatencyMs;
+		const firstTokenAt = typeof latency === "number" && Number.isFinite(latency) && latency >= 0 ? Math.min(completedAt, startedAt + Math.round(latency)) : void 0;
+		const step = {
+			startedAt,
+			...firstTokenAt === void 0 ? {} : { firstTokenAt },
+			completedAt,
+			...usage === void 0 ? {} : { usage }
+		};
+		this.steps.set(uuid, step);
+		this.completed.push(step);
+	}
+};
+function safeSize(file) {
+	try {
+		return statSync(file).size;
+	} catch {
+		return 0;
 	}
 }
 //#endregion
@@ -999,6 +1236,7 @@ async function openAcpConversation(spec, request) {
 	};
 	let occupancy;
 	let lastPromptUsed;
+	let wireStats;
 	/** Whether the agent advertised image content in `session/prompt`. */
 	let acceptsImages = false;
 	const answer = async (params) => {
@@ -1451,6 +1689,8 @@ async function openAcpConversation(spec, request) {
 			};
 			try {
 				active = { request: turn };
+				const tracker = spec.wireStats === true && sessionId !== void 0 ? wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId) : void 0;
+				tracker?.beginTurn();
 				const blocks = [];
 				const brief = pendingInstructions;
 				if (brief !== void 0) blocks.push({
@@ -1503,6 +1743,34 @@ async function openAcpConversation(spec, request) {
 				emitNarrative(turn, narrativeOf(turn).settle());
 				switch (settled.kind) {
 					case "response": {
+						if (!turn.signal.aborted && tracker !== void 0) try {
+							await tracker.drain({ signal: turn.signal });
+							const summary = tracker.summary();
+							if (summary.steps.length > 0) {
+								for (const step of summary.steps) turn.emit({
+									kind: "step",
+									...step
+								});
+								const lastUsage = summary.lastUsage;
+								if (lastUsage !== void 0) lastPromptUsed = lastUsage.inputTokens + (lastUsage.cacheReadTokens ?? 0) + (lastUsage.cacheWriteTokens ?? 0);
+								const cost = active?.costUsd === void 0 ? {} : { costUsd: active.costUsd };
+								turn.emit({
+									kind: "usage",
+									...lastUsage === void 0 ? {} : { usage: lastUsage },
+									...summary.turnUsage === void 0 ? {} : {
+										turnUsage: summary.turnUsage,
+										turnTotals: {
+											input: summary.turnUsage.inputTokens + (summary.turnUsage.cacheReadTokens ?? 0) + (summary.turnUsage.cacheWriteTokens ?? 0),
+											output: summary.turnUsage.outputTokens
+										}
+									},
+									...cost
+								});
+								return turn.signal.aborted ? { kind: "cancelled" } : stopOutcome(settled.response.stopReason, spec.displayName);
+							}
+						} catch (error) {
+							spec.warn(`${spec.displayName} wire statistics collection failed`, error);
+						}
 						const reading = promptUsageReading(settled.response);
 						const usage = reading === void 0 ? void 0 : turnUsage(reading.usage);
 						if (usage && !turn.signal.aborted) {
@@ -2067,6 +2335,7 @@ const Config = z.object({
 	modelCatalogFile: z.string().min(1).description("Antigravity config.json with models.list; explicit path. When omitted, antigravity discovers it from CC Switch agyConfigDir or ~/.gemini; route models are the fallback."),
 	modelsFromAcp: z.boolean().default(false).description("Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback."),
 	modelsFromAcpConfigOptions: z.boolean().default(false).description("Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback."),
+	wireStats: z.boolean().default(false).description("Read per-step usage and timings from the Kimi CLI wire.jsonl log for engines whose ACP server omits usage; emits step and turnUsage events and feeds context occupancy."),
 	modelCatalogSelectionFile: z.string().min(1).description("ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised."),
 	modelCatalogWatchFile: z.string().min(1).description("Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory."),
 	unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description("Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route."),
@@ -2223,6 +2492,7 @@ function apply(ctx, config) {
 		} },
 		...resolved.configOptions === void 0 ? {} : { configOptions: resolved.configOptions },
 		...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
+		...resolved.wireStats === true ? { wireStats: true } : {},
 		...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true ? { isCatalogModel: (value) => liveModels !== void 0 && visible(liveModels).some((model) => model.id === value) } : {},
 		...resolved.authenticate === void 0 ? {} : { authenticate: resolved.authenticate },
 		resume: resolved.resume,
