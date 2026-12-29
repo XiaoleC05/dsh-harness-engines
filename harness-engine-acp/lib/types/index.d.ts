@@ -97,6 +97,8 @@ export interface Config {
     modelsFromAcpConfigOptions?: boolean;
     /** Read per-step usage and timings from the Kimi CLI wire.jsonl when ACP omits usage; feeds session stats and context occupancy. */
     wireStats?: boolean;
+    /** Treat `session/prompt` `response.usage` as whole-turn billing totals rather than single-request context occupancy (for ZCode, MiniMax Code). */
+    cumulativePromptUsage?: boolean;
     /** Restrict the live catalog to the ordered provider/model membership in a ZCode `provider_config.json` document (for example cc-switch's live file). Enabled provider rules list their models in `config.modelOrder` then `config.personalModelIds`; unlisted rows are never advertised. */
     modelCatalogSelectionFile?: string;
     /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */

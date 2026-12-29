@@ -392,6 +392,8 @@ var KimiWireStats = class {
 	order = [];
 	steps = /* @__PURE__ */ new Map();
 	completed = [];
+	deliveredCount = 0;
+	contextTokensValue;
 	validSession;
 	constructor(homeDir, sessionId) {
 		this.homeDir = homeDir;
@@ -409,10 +411,24 @@ var KimiWireStats = class {
 		this.order = [];
 		this.steps = /* @__PURE__ */ new Map();
 		this.completed = [];
+		this.deliveredCount = 0;
+		this.contextTokensValue = void 0;
 		this.pending = Buffer.alloc(0);
 		const file = this.resolveFile();
 		this.readOffset = file === void 0 ? 0 : safeSize(file);
 		this.readNew();
+	}
+	/** Kimi's latest measured context size from `token_counting.*` rows since `beginTurn` (or `drainNew`), cached in memory. */
+	get contextTokens() {
+		return this.contextTokensValue;
+	}
+	/** Read newly appended wire rows and return settled steps not yet returned by an earlier call. */
+	drainNew() {
+		if (!this.validSession) return [];
+		this.readNew();
+		const fresh = this.completed.slice(this.deliveredCount);
+		this.deliveredCount = this.completed.length;
+		return fresh;
 	}
 	/**
 	* Poll until every `step.begin` observed in this turn has its `step.end` and no partial line is
@@ -543,7 +559,12 @@ var KimiWireStats = class {
 		} catch {
 			return;
 		}
-		if (!record$1(parsed) || parsed.type !== "context.append_loop_event" || !record$1(parsed.event)) return;
+		if (!record$1(parsed)) return;
+		if (parsed.type === "token_counting.measured" || parsed.type === "token_counting.turn_recorded" || parsed.type === "token_counting.rebased") {
+			if (count(parsed.tokens)) this.contextTokensValue = parsed.tokens;
+			return;
+		}
+		if (parsed.type !== "context.append_loop_event" || !record$1(parsed.event)) return;
 		const event = parsed.event;
 		if (typeof event.uuid !== "string" || event.uuid.length === 0) return;
 		const uuid = event.uuid;
@@ -703,17 +724,26 @@ function turnUsage(usage) {
 		...usage.thoughtTokens == null ? {} : { reasoningTokens: thought }
 	};
 }
+function metaRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 /**
-* Distinguish one model call from Grok's multi-call turn aggregate. The aggregate sums every call's prompt and
-* must never be published as the latest context reading.
+* Distinguish one model call from a multi-call turn aggregate. The aggregate sums every call's prompt and
+* must never be published as the latest context reading. Besides Grok's `_meta.modelCalls > 1`, ZCode's
+* `turnResult` (`_meta.zcode.usage`) and MiniMax Code's `_meta["minimax-code/turn"]` always sum the whole turn.
 * @param response - settled `session/prompt` response.
 * @returns the provider reading and whether it aggregates several model calls.
 */
 function promptUsageReading(response) {
-	if (response.usage != null) return {
-		usage: response.usage,
-		aggregated: false
-	};
+	if (response.usage != null) {
+		const meta = response._meta;
+		const zcode = metaRecord(meta) ? meta.zcode : void 0;
+		const aggregated = metaRecord(zcode) && metaRecord(zcode.usage) || metaRecord(meta) && metaRecord(meta["minimax-code/turn"]);
+		return {
+			usage: response.usage,
+			aggregated
+		};
+	}
 	const meta = response._meta;
 	if (typeof meta !== "object" || meta === null || Array.isArray(meta)) return void 0;
 	const nested = Reflect.get(meta, "usage");
@@ -1274,8 +1304,8 @@ async function openAcpConversation(spec, request) {
 			receiveModes(update.configOptions);
 		}
 		if (update.sessionUpdate === "usage_update") {
-			if (Number.isSafeInteger(update.used) && update.used >= 0 && Number.isSafeInteger(update.size) && update.size > 0) {
-				const size = update.size === spec.placeholderContextWindow ? occupancy?.size : update.size;
+			if (Number.isSafeInteger(update.used) && update.used >= 0) {
+				const size = Number.isSafeInteger(update.size) && update.size > 0 && update.size !== spec.placeholderContextWindow ? update.size : occupancy?.size;
 				occupancy = {
 					used: update.used,
 					size
@@ -1608,6 +1638,8 @@ async function openAcpConversation(spec, request) {
 		}
 	};
 	const compact = () => control(async () => {
+		const tracker = spec.wireStats === true && sessionId !== void 0 ? wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId) : void 0;
+		tracker?.beginTurn();
 		if ((await agent.request(methods.agent.session.prompt, {
 			sessionId: externalSessionId,
 			prompt: [{
@@ -1615,6 +1647,18 @@ async function openAcpConversation(spec, request) {
 				text: "/compact"
 			}]
 		})).stopReason !== "end_turn") throw new Error("会话压缩未完成");
+		if (tracker !== void 0) try {
+			const deadline = Date.now() + 800;
+			tracker.drainNew();
+			while (tracker.contextTokens === void 0 && Date.now() < deadline) {
+				await new Promise((resolve) => setTimeout(resolve, 40));
+				tracker.drainNew();
+			}
+			const usage = tracker.summary().lastUsage;
+			if (usage !== void 0) lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+		} catch (error) {
+			spec.warn(`${spec.displayName} compact wire statistics collection failed`, error);
+		}
 	});
 	const setMode = async (value) => {
 		if (active || disposal || !modes.includes(value)) throw new Error("当前无法切换到此模式");
@@ -1654,7 +1698,7 @@ async function openAcpConversation(spec, request) {
 		},
 		observeSubagentSessions: (listener) => subagents.subscribe(listener),
 		get contextUsed() {
-			return occupancy?.used ?? lastPromptUsed;
+			return wireStats?.contextTokens ?? occupancy?.used ?? lastPromptUsed;
 		},
 		get contextWindow() {
 			return occupancy?.size;
@@ -1678,6 +1722,7 @@ async function openAcpConversation(spec, request) {
 			if (turn.signal.aborted) return { kind: "cancelled" };
 			const cancelled = Promise.withResolvers();
 			let timer;
+			let wireTimer;
 			let listening = false;
 			const onAbort = () => {
 				agent.notify(methods.agent.session.cancel, { sessionId: externalSessionId }).catch((error) => {
@@ -1729,6 +1774,23 @@ async function openAcpConversation(spec, request) {
 				turn.signal.addEventListener("abort", onAbort, { once: true });
 				listening = true;
 				if (turn.signal.aborted) onAbort();
+				const emitWireSteps = (steps) => {
+					for (const step of steps) {
+						turn.emit({
+							kind: "step",
+							...step
+						});
+						if (step.usage !== void 0) lastPromptUsed = step.usage.inputTokens + (step.usage.cacheReadTokens ?? 0) + (step.usage.cacheWriteTokens ?? 0);
+					}
+				};
+				if (tracker !== void 0) wireTimer = setInterval(() => {
+					if (active === void 0 || turn.signal.aborted) return;
+					try {
+						emitWireSteps(tracker.drainNew());
+					} catch (error) {
+						spec.warn(`${spec.displayName} live wire statistics failed`, error);
+					}
+				}, spec.wirePollIntervalMs ?? 500);
 				const settled = await Promise.race([
 					prompt.then((response) => ({
 						kind: "response",
@@ -1746,11 +1808,8 @@ async function openAcpConversation(spec, request) {
 						if (!turn.signal.aborted && tracker !== void 0) try {
 							await tracker.drain({ signal: turn.signal });
 							const summary = tracker.summary();
+							emitWireSteps(tracker.drainNew());
 							if (summary.steps.length > 0) {
-								for (const step of summary.steps) turn.emit({
-									kind: "step",
-									...step
-								});
 								const lastUsage = summary.lastUsage;
 								if (lastUsage !== void 0) lastPromptUsed = lastUsage.inputTokens + (lastUsage.cacheReadTokens ?? 0) + (lastUsage.cacheWriteTokens ?? 0);
 								const cost = active?.costUsd === void 0 ? {} : { costUsd: active.costUsd };
@@ -1775,18 +1834,23 @@ async function openAcpConversation(spec, request) {
 						const usage = reading === void 0 ? void 0 : turnUsage(reading.usage);
 						if (usage && !turn.signal.aborted) {
 							const cost = active.costUsd === void 0 ? {} : { costUsd: active.costUsd };
-							if (reading?.aggregated) {
+							const size = occupancy?.size;
+							const sessionWindow = request.agent?.session?.requestContext?.()?.contextWindow;
+							const knownWindow = size !== void 0 && Number.isSafeInteger(size) && size > 0 ? size : sessionWindow !== void 0 && Number.isSafeInteger(sessionWindow) && sessionWindow > 0 ? sessionWindow : void 0;
+							const promptSide = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+							if (reading?.aggregated || spec.cumulativePromptUsage === true || knownWindow !== void 0 && promptSide > knownWindow) {
 								lastPromptUsed = void 0;
 								turn.emit({
 									kind: "usage",
+									turnUsage: usage,
 									turnTotals: {
-										input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+										input: promptSide,
 										output: usage.outputTokens
 									},
 									...cost
 								});
 							} else {
-								lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+								lastPromptUsed = promptSide;
 								turn.emit({
 									kind: "usage",
 									usage,
@@ -1821,6 +1885,7 @@ async function openAcpConversation(spec, request) {
 				clearToolCallState(turn);
 				clearNarrativeState(turn);
 				if (timer !== void 0) clearTimeout(timer);
+				if (wireTimer !== void 0) clearInterval(wireTimer);
 				if (listening) turn.signal.removeEventListener("abort", onAbort);
 			}
 		}
@@ -2336,6 +2401,7 @@ const Config = z.object({
 	modelsFromAcp: z.boolean().default(false).description("Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback."),
 	modelsFromAcpConfigOptions: z.boolean().default(false).description("Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback."),
 	wireStats: z.boolean().default(false).description("Read per-step usage and timings from the Kimi CLI wire.jsonl log for engines whose ACP server omits usage; emits step and turnUsage events and feeds context occupancy."),
+	cumulativePromptUsage: z.boolean().default(false).description("Treat session/prompt response.usage as whole-turn billing totals rather than single-request context occupancy (for agents such as ZCode and MiniMax Code)."),
 	modelCatalogSelectionFile: z.string().min(1).description("ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised."),
 	modelCatalogWatchFile: z.string().min(1).description("Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory."),
 	unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description("Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route."),
@@ -2493,6 +2559,7 @@ function apply(ctx, config) {
 		...resolved.configOptions === void 0 ? {} : { configOptions: resolved.configOptions },
 		...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
 		...resolved.wireStats === true ? { wireStats: true } : {},
+		...resolved.cumulativePromptUsage === true ? { cumulativePromptUsage: true } : {},
 		...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true ? { isCatalogModel: (value) => liveModels !== void 0 && visible(liveModels).some((model) => model.id === value) } : {},
 		...resolved.authenticate === void 0 ? {} : { authenticate: resolved.authenticate },
 		resume: resolved.resume,
@@ -2530,7 +2597,8 @@ function apply(ctx, config) {
 		...resolved.approvalTimeoutMs === void 0 ? {} : { approvalTimeoutMs: resolved.approvalTimeoutMs },
 		open: (request) => {
 			const context = resolved.engine === "zcode" ? request.agent.session.requestContext() : void 0;
-			if (context?.provider === request.provider && context.model === request.model && context.contextWindow !== void 0 && context.contextWindow !== ZCODE_INITIAL_CONTEXT_WINDOW) return openAcpConversation({
+			const knownWindow = (resolved.engine === "zcode" ? routes[request.provider]?.models.find((model) => model.id === request.model)?.contextWindow : void 0) ?? (context?.provider === request.provider && context.model === request.model ? context.contextWindow : void 0);
+			if (resolved.engine === "zcode" && knownWindow !== void 0 && knownWindow !== ZCODE_INITIAL_CONTEXT_WINDOW) return openAcpConversation({
 				...spec,
 				placeholderContextWindow: ZCODE_INITIAL_CONTEXT_WINDOW
 			}, request);

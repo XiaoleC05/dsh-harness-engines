@@ -53,6 +53,8 @@ export class KimiWireStats {
     order = [];
     steps = new Map();
     completed = [];
+    deliveredCount = 0;
+    contextTokensValue;
     validSession;
     constructor(homeDir, sessionId) {
         this.homeDir = homeDir;
@@ -70,10 +72,25 @@ export class KimiWireStats {
         this.order = [];
         this.steps = new Map();
         this.completed = [];
+        this.deliveredCount = 0;
+        this.contextTokensValue = undefined;
         this.pending = Buffer.alloc(0);
         const file = this.resolveFile();
         this.readOffset = file === undefined ? 0 : safeSize(file);
         this.readNew();
+    }
+    /** Kimi's latest measured context size from `token_counting.*` rows since `beginTurn` (or `drainNew`), cached in memory. */
+    get contextTokens() {
+        return this.contextTokensValue;
+    }
+    /** Read newly appended wire rows and return settled steps not yet returned by an earlier call. */
+    drainNew() {
+        if (!this.validSession)
+            return [];
+        this.readNew();
+        const fresh = this.completed.slice(this.deliveredCount);
+        this.deliveredCount = this.completed.length;
+        return fresh;
     }
     /**
      * Poll until every `step.begin` observed in this turn has its `step.end` and no partial line is
@@ -214,7 +231,14 @@ export class KimiWireStats {
         catch {
             return;
         }
-        if (!record(parsed) || parsed.type !== 'context.append_loop_event' || !record(parsed.event))
+        if (!record(parsed))
+            return;
+        if (parsed.type === 'token_counting.measured' || parsed.type === 'token_counting.turn_recorded' || parsed.type === 'token_counting.rebased') {
+            if (count(parsed.tokens))
+                this.contextTokensValue = parsed.tokens;
+            return;
+        }
+        if (parsed.type !== 'context.append_loop_event' || !record(parsed.event))
             return;
         const event = parsed.event;
         if (typeof event.uuid !== 'string' || event.uuid.length === 0)

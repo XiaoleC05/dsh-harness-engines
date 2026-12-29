@@ -217,6 +217,14 @@ describe('harness ACP engine', () => {
     expect(promptUsageReading({ usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 } })).toEqual({
       usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 }, aggregated: false,
     })
+    expect(promptUsageReading({
+      usage: { inputTokens: 8100, outputTokens: 30949, totalTokens: 3_201_725, cachedReadTokens: 3_162_676 },
+      _meta: { zcode: { usage: { modelRequestCount: 25 } } },
+    })?.aggregated).toBe(true)
+    expect(promptUsageReading({
+      usage: { inputTokens: 9000, outputTokens: 1200, totalTokens: 602_200, cachedReadTokens: 592_000 },
+      _meta: { 'minimax-code/turn': { turnId: 't1', runId: 'acp_t1' } },
+    })?.aggregated).toBe(true)
     expect(promptUsageReading({ _meta: { usage: { inputTokens: 1 } } })).toBeUndefined()
     const flat = promptUsageReading({ _meta: {
       inputTokens: 26158, outputTokens: 643, totalTokens: 26801, cachedReadTokens: 13056,
@@ -303,6 +311,54 @@ describe('harness ACP engine', () => {
     expect(ctx.harness.processStatus(agent.id)?.contextWindow).toBe(500_000)
     rows = (await agent.session.readEvents()).filter(event => event.type === 'plugin:harness/turn')
     expect(rows.at(-1)?.data).toMatchObject({ input: 2400, output: 300 })
+  })
+
+  it.each([
+    { promptText: 'zcode-total', used: 187_500, size: 1_000_000, turnInput: 3_170_776, turnOutput: 30_949, cacheRead: 3_162_676 },
+    { promptText: 'minimax-total', used: 91_234, size: 400_000, turnInput: 601_000, turnOutput: 1200, cacheRead: 592_000 },
+  ])('bills $promptText turn-cumulative response.usage without reporting it as context occupancy', { timeout: TIMEOUT }, async ({ promptText, used, size, turnInput, turnOutput, cacheRead }) => {
+    const { ctx, create } = await rig()
+    const { agent } = await create(`acp-cumulative-${promptText}`)
+    await send(agent, promptText)
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: used, contextWindow: size })
+    const events = await agent.session.readEvents()
+    const messages = events.filter(event => event.type === 'assistant/message')
+    expect(messages.at(-1)?.data.usage).toBeUndefined()
+    expect(agent.session.requestContext()?.contextWindow).toBe(size)
+    const rows = events.filter(event => event.type === 'plugin:harness/turn')
+    expect(rows.at(-1)?.data).toMatchObject({
+      input: turnInput, output: turnOutput,
+      stats: { uncachedInputTokens: promptText === 'zcode-total' ? 8100 : 9000, cacheReadTokens: cacheRead, usageComplete: true },
+    })
+  })
+
+  it('treats prompt-side usage larger than the known context window as billing totals', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('acp-window-overflow-usage')
+    await send(agent, 'window-overflow-usage')
+    expect(ctx.harness.processStatus(agent.id)?.contextUsed).toBeUndefined()
+    const events = await agent.session.readEvents()
+    expect(events.filter(event => event.type === 'assistant/message').at(-1)?.data.usage).toBeUndefined()
+    const rows = events.filter(event => event.type === 'plugin:harness/turn')
+    expect(rows.at(-1)?.data).toMatchObject({ input: 3_171_392, output: 4036 })
+  })
+
+  it('honors cumulativePromptUsage config for standard response.usage without metadata markers', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig({ engine: { cumulativePromptUsage: true } })
+    const { agent } = await create('acp-cumulative-config')
+    await send(agent, 'plan')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 2000, contextWindow: 8000 })
+    const events = await agent.session.readEvents()
+    expect(events.filter(event => event.type === 'assistant/message').at(-1)?.data.usage).toBeUndefined()
+    expect(events.filter(event => event.type === 'plugin:harness/turn').at(-1)?.data).toMatchObject({ input: 600, output: 200 })
+  })
+
+  it('keeps a valid usage_update.used reading when size is zero or unknown', { timeout: TIMEOUT }, async () => {
+    const { ctx, create } = await rig()
+    const { agent } = await create('acp-usage-zero-size')
+    await send(agent, 'usage-zero-size')
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextUsed: 64_000, contextWindow: 500_000 })
+    expect(agent.session.requestContext()?.contextWindow).toBe(500_000)
   })
 
   it('keeps one agent process and ACP session across turns', { timeout: TIMEOUT }, async () => {
@@ -1749,6 +1805,59 @@ describe('harness ACP engine', () => {
       const secondEvents: HarnessEngineEvent[] = []
       expect(await conversation.turn(turnOf(secondEvents, ['two'], new AbortController().signal))).toEqual({ kind: 'completed' })
       expect(secondEvents.filter(event => event.kind === 'step')).toHaveLength(2)
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('streams wire steps and token_counting context occupancy live before the Kimi turn settles', { timeout: TIMEOUT }, async () => {
+    const wireHome = directory('dsh-acp-wire-live-home-')
+    const conversation = await directConversation(
+      directory('dsh-acp-direct-wire-live-'),
+      { wireStats: true, wireStatsHomeDir: wireHome, wirePollIntervalMs: 25 },
+      { MOCK_WIRE_HOME: wireHome },
+    )
+    try {
+      const events: HarnessEngineEvent[] = []
+      let settled = false
+      const running = conversation.turn(turnOf(events, ['wire-live'], new AbortController().signal))
+      void running.then(() => { settled = true }, () => { settled = true })
+      const deadline = Date.now() + 1000
+      while (Date.now() < deadline && (settled || events.filter(event => event.kind === 'step').length < 2 || conversation.contextUsed !== 24_500)) {
+        await sleep(20)
+      }
+      expect(settled).toBe(false)
+      expect(events.filter(event => event.kind === 'step').length).toBeGreaterThanOrEqual(1)
+      expect(conversation.contextUsed).toBe(24_500)
+      expect(await running).toEqual({ kind: 'completed' })
+
+      const steps = events.filter(event => event.kind === 'step')
+      expect(steps).toHaveLength(2)
+      expect(steps[0]).toMatchObject({ usage: { inputTokens: 120, outputTokens: 40, cacheReadTokens: 18_000, cacheWriteTokens: 100 } })
+      expect(steps[1]).toMatchObject({ usage: { inputTokens: 200, outputTokens: 50, cacheReadTokens: 24_500, cacheWriteTokens: 0 } })
+      expect(events.filter(event => event.kind === 'usage').at(-1)).toMatchObject({
+        usage: { inputTokens: 200, outputTokens: 50, cacheReadTokens: 24_500, cacheWriteTokens: 0 },
+        turnUsage: { inputTokens: 320, outputTokens: 90, cacheReadTokens: 42_500, cacheWriteTokens: 100 },
+      })
+      expect(conversation.contextUsed).toBe(24_500)
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('refreshes wire context occupancy after manual /compact instead of keeping stale pre-compaction tokens', { timeout: TIMEOUT }, async () => {
+    const wireHome = directory('dsh-acp-wire-compact-home-')
+    const conversation = await directConversation(
+      directory('dsh-acp-direct-wire-compact-'),
+      { wireStats: true, wireStatsHomeDir: wireHome, wirePollIntervalMs: 25 },
+      { MOCK_WIRE_HOME: wireHome },
+    )
+    try {
+      const events: HarnessEngineEvent[] = []
+      expect(await conversation.turn(turnOf(events, ['plan'], new AbortController().signal))).toEqual({ kind: 'completed' })
+      expect(conversation.compact).toBeDefined()
+      await conversation.compact!()
+      expect(conversation.contextUsed).toBe(4321)
     } finally {
       await conversation.close()
     }

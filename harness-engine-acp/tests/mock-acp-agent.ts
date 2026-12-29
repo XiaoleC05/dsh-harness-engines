@@ -182,6 +182,23 @@ async function prompt(sessionId: string, text: string, client: AgentContext): Pr
     await client.notify(methods.client.session.update, {
       sessionId, update: { sessionUpdate: 'usage_update', used: 300, size: 8000 },
     })
+    const compactWire = wireFile(sessionId)
+    if (compactWire !== undefined) {
+      appendWire(compactWire, { type: 'token_counting.rebased', tokens: 4321, length: 9, measured: false, time: Date.now() })
+    }
+  }
+  if (text === 'zcode-total' || text === 'minimax-total') {
+    await client.notify(methods.client.session.update, {
+      sessionId,
+      update: text === 'zcode-total'
+        ? { sessionUpdate: 'usage_update', used: 187_500, size: 1_000_000 }
+        : { sessionUpdate: 'usage_update', used: 91_234, size: 400_000 },
+    })
+  }
+  if (text === 'usage-zero-size') {
+    await client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: 'usage_update', used: 64_000, size: 0 },
+    })
   }
   if (text === 'truncated') {
     // Two streamed increments of one answer, then the turn settles truncated: the open run is the answer.
@@ -441,6 +458,22 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
       }
     }
     const wire = wireFile(params.sessionId)
+    if (wire !== undefined && text === 'wire-live') {
+      const seq = ++wireTurnSeq
+      const now = Date.now()
+      appendWire(wire, { type: 'token_counting.measured', tokens: 18_000, length: 3, time: now })
+      appendWire(wire, { type: 'context.append_loop_event', time: now, event: { type: 'step.begin', uuid: `w${seq}-1`, turnId: String(seq - 1), step: 1 } })
+      setTimeout(() => {
+        appendWire(wire, { type: 'context.append_loop_event', time: now + 60, event: { type: 'step.end', uuid: `w${seq}-1`, usage: { inputOther: 120, output: 40, inputCacheRead: 18_000, inputCacheCreation: 100 }, llmFirstTokenLatencyMs: 40 } })
+      }, 40).unref()
+      setTimeout(() => {
+        appendWire(wire, { type: 'token_counting.measured', tokens: 24_500, length: 6, time: now + 90 })
+        appendWire(wire, { type: 'context.append_loop_event', time: now + 95, event: { type: 'step.begin', uuid: `w${seq}-2`, turnId: String(seq - 1), step: 2 } })
+        appendWire(wire, { type: 'context.append_loop_event', time: now + 150, event: { type: 'step.end', uuid: `w${seq}-2`, usage: { inputOther: 200, output: 50, inputCacheRead: 24_500, inputCacheCreation: 0 }, llmFirstTokenLatencyMs: 30 } })
+      }, 90).unref()
+      await new Promise(resolve => setTimeout(resolve, 1500))
+      return { stopReason: await prompt(params.sessionId, text, client) as 'end_turn' }
+    }
     if (wire !== undefined) {
       const seq = ++wireTurnSeq
       const base = Date.now() - 500
@@ -452,9 +485,14 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
       setTimeout(() => { appendFileSync(wire, trailing.slice(30)) }, 160).unref()
       return { stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' | 'max_turn_requests' }
     }
+    const zcodeCumulative = { inputTokens: 8100, outputTokens: 30949, totalTokens: 3_201_725, cachedReadTokens: 3_162_676, cachedWriteTokens: 0 }
+    const minimaxCumulative = { inputTokens: 9000, outputTokens: 1200, totalTokens: 602_200, cachedReadTokens: 592_000 }
     return {
       stopReason: await prompt(params.sessionId, `${text}${note}`, client) as 'end_turn' | 'cancelled' | 'max_turn_requests',
       ...text === 'plan' ? { usage } : {},
+      ...text === 'zcode-total' ? { usage: zcodeCumulative, _meta: { zcode: { usage: { modelRequestCount: 25 } } } } : {},
+      ...text === 'minimax-total' ? { usage: minimaxCumulative, _meta: { 'minimax-code/turn': { turnId: 't1', runId: 'acp_t1', durationMs: 1000 } } } : {},
+      ...text === 'window-overflow-usage' ? { usage: { inputTokens: 7040, outputTokens: 4036, totalTokens: 3_175_428, cachedReadTokens: 3_164_352 } } : {},
     }
   })
   .onNotification(methods.agent.session.cancel, () => {

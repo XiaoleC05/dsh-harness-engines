@@ -38,12 +38,18 @@ export declare class KimiWireStats {
     private order;
     private steps;
     private completed;
+    private deliveredCount;
+    private contextTokensValue;
     private readonly validSession;
     constructor(homeDir: string, sessionId: string);
     /** Resolve the Kimi data home the same way the CLI does. */
     static defaultHomeDir(): string;
     /** Snapshot the current end of the wire log so earlier turns and pre-existing history are excluded. */
     beginTurn(): void;
+    /** Kimi's latest measured context size from `token_counting.*` rows since `beginTurn` (or `drainNew`), cached in memory. */
+    get contextTokens(): number | undefined;
+    /** Read newly appended wire rows and return settled steps not yet returned by an earlier call. */
+    drainNew(): readonly WireStepRecord[];
     /**
      * Poll until every `step.begin` observed in this turn has its `step.end` and no partial line is
      * buffered, or the bounded timeout expires. Never rejects; partial results stay available.

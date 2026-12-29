@@ -72,6 +72,8 @@ export class KimiWireStats {
   private order: string[] = []
   private steps = new Map<string, WireStepRecord>()
   private completed: WireStepRecord[] = []
+  private deliveredCount = 0
+  private contextTokensValue: number | undefined
   private readonly validSession: boolean
 
   constructor(private readonly homeDir: string, private readonly sessionId: string) {
@@ -90,10 +92,26 @@ export class KimiWireStats {
     this.order = []
     this.steps = new Map()
     this.completed = []
+    this.deliveredCount = 0
+    this.contextTokensValue = undefined
     this.pending = Buffer.alloc(0)
     const file = this.resolveFile()
     this.readOffset = file === undefined ? 0 : safeSize(file)
     this.readNew()
+  }
+
+  /** Kimi's latest measured context size from `token_counting.*` rows since `beginTurn` (or `drainNew`), cached in memory. */
+  get contextTokens(): number | undefined {
+    return this.contextTokensValue
+  }
+
+  /** Read newly appended wire rows and return settled steps not yet returned by an earlier call. */
+  drainNew(): readonly WireStepRecord[] {
+    if (!this.validSession) return []
+    this.readNew()
+    const fresh = this.completed.slice(this.deliveredCount)
+    this.deliveredCount = this.completed.length
+    return fresh
   }
 
   /**
@@ -194,7 +212,12 @@ export class KimiWireStats {
   private consume(line: string): void {
     let parsed: unknown
     try { parsed = JSON.parse(line) } catch { return }
-    if (!record(parsed) || parsed.type !== 'context.append_loop_event' || !record(parsed.event)) return
+    if (!record(parsed)) return
+    if (parsed.type === 'token_counting.measured' || parsed.type === 'token_counting.turn_recorded' || parsed.type === 'token_counting.rebased') {
+      if (count(parsed.tokens)) this.contextTokensValue = parsed.tokens
+      return
+    }
+    if (parsed.type !== 'context.append_loop_event' || !record(parsed.event)) return
     const event = parsed.event
     if (typeof event.uuid !== 'string' || event.uuid.length === 0) return
     const uuid = event.uuid

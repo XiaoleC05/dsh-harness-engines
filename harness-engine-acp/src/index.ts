@@ -118,6 +118,8 @@ export interface Config {
   modelsFromAcpConfigOptions?: boolean
   /** Read per-step usage and timings from the Kimi CLI wire.jsonl when ACP omits usage; feeds session stats and context occupancy. */
   wireStats?: boolean
+  /** Treat `session/prompt` `response.usage` as whole-turn billing totals rather than single-request context occupancy (for ZCode, MiniMax Code). */
+  cumulativePromptUsage?: boolean
   /** Restrict the live catalog to the ordered provider/model membership in a ZCode `provider_config.json` document (for example cc-switch's live file). Enabled provider rules list their models in `config.modelOrder` then `config.personalModelIds`; unlisted rows are never advertised. */
   modelCatalogSelectionFile?: string
   /** Local file whose changes trigger a new ACP model probe; `~` expands to the home directory. */
@@ -182,6 +184,7 @@ export const Config: z<Config> = z.object({
   modelsFromAcp: z.boolean().default(false).description('Read the live route model catalog from the ACP session/new models.availableModels response; route models are the fallback.'),
   modelsFromAcpConfigOptions: z.boolean().default(false).description('Read the live route model catalog from the startup ACP configOptions model selector snapshot; route models are the fallback.'),
   wireStats: z.boolean().default(false).description('Read per-step usage and timings from the Kimi CLI wire.jsonl log for engines whose ACP server omits usage; emits step and turnUsage events and feeds context occupancy.'),
+  cumulativePromptUsage: z.boolean().default(false).description('Treat session/prompt response.usage as whole-turn billing totals rather than single-request context occupancy (for agents such as ZCode and MiniMax Code).'),
   modelCatalogSelectionFile: z.string().min(1).description('ZCode provider_config.json whose enabled provider rules (modelOrder, then personalModelIds) restrict and order the live ACP catalog; unlisted rows are not advertised.'),
   modelCatalogWatchFile: z.string().min(1).description('Local file whose changes trigger a new ACP model catalog probe; ~ expands to the home directory.'),
   unavailableModels: z.array(z.string().min(1)).default([...DEFAULT_UNAVAILABLE_MODELS]).description('Model ids excluded from the derived and static catalog. Defaults to gemini-4-argon; pass an empty array to restore it. Keep at least one model per route.'),
@@ -344,6 +347,7 @@ export function apply(ctx: Context, config: Config): void {
     ...resolved.configOptions === undefined ? {} : { configOptions: resolved.configOptions },
     ...resolved.modelsFromAcpConfigOptions === true ? { modelsFromAcpConfigOptions: true } : {},
     ...resolved.wireStats === true ? { wireStats: true } : {},
+    ...resolved.cumulativePromptUsage === true ? { cumulativePromptUsage: true } : {},
     ...resolved.modelsFromAcp === true || resolved.modelsFromAcpConfigOptions === true
       ? { isCatalogModel: (value: string) => liveModels !== undefined && visible(liveModels).some(model => model.id === value) }
       : {},
@@ -372,11 +376,14 @@ export function apply(ctx: Context, config: Config): void {
     idleTimeoutMs: resolved.idleTimeoutMs,
     ...resolved.approvalTimeoutMs === undefined ? {} : { approvalTimeoutMs: resolved.approvalTimeoutMs },
     open: request => {
-      // ZCode can forward its initial size even after model selection. The host has already
-      // resolved the selected model's window, including any user override, for this request.
+      // ZCode can forward its initial 200K size before or after model selection. Filter it whenever the
+      // route model (including any configured window) or a matching request/context record gives another limit.
       const context = resolved.engine === 'zcode' ? request.agent.session.requestContext() : undefined
-      if (context?.provider === request.provider && context.model === request.model
-        && context.contextWindow !== undefined && context.contextWindow !== ZCODE_INITIAL_CONTEXT_WINDOW) {
+      const routeWindow = resolved.engine === 'zcode'
+        ? routes[request.provider]?.models.find(model => model.id === request.model)?.contextWindow
+        : undefined
+      const knownWindow = routeWindow ?? (context?.provider === request.provider && context.model === request.model ? context.contextWindow : undefined)
+      if (resolved.engine === 'zcode' && knownWindow !== undefined && knownWindow !== ZCODE_INITIAL_CONTEXT_WINDOW) {
         return openAcpConversation({ ...spec, placeholderContextWindow: ZCODE_INITIAL_CONTEXT_WINDOW }, request)
       }
       return openAcpConversation(spec, request)

@@ -122,15 +122,23 @@ export function turnUsage(usage) {
 export function promptUsage(response) {
     return promptUsageReading(response)?.usage;
 }
+function metaRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 /**
- * Distinguish one model call from Grok's multi-call turn aggregate. The aggregate sums every call's prompt and
- * must never be published as the latest context reading.
+ * Distinguish one model call from a multi-call turn aggregate. The aggregate sums every call's prompt and
+ * must never be published as the latest context reading. Besides Grok's `_meta.modelCalls > 1`, ZCode's
+ * `turnResult` (`_meta.zcode.usage`) and MiniMax Code's `_meta["minimax-code/turn"]` always sum the whole turn.
  * @param response - settled `session/prompt` response.
  * @returns the provider reading and whether it aggregates several model calls.
  */
 export function promptUsageReading(response) {
-    if (response.usage != null)
-        return { usage: response.usage, aggregated: false };
+    if (response.usage != null) {
+        const meta = response._meta;
+        const zcode = metaRecord(meta) ? meta.zcode : undefined;
+        const aggregated = (metaRecord(zcode) && metaRecord(zcode.usage)) || (metaRecord(meta) && metaRecord(meta['minimax-code/turn']));
+        return { usage: response.usage, aggregated };
+    }
     const meta = response._meta;
     if (typeof meta !== 'object' || meta === null || Array.isArray(meta))
         return undefined;
@@ -767,10 +775,12 @@ export async function openAcpConversation(spec, request) {
             receiveModes(update.configOptions);
         }
         if (update.sessionUpdate === 'usage_update') {
-            // ACP reports an absolute reading. A compaction can reduce it between turns.
-            if (Number.isSafeInteger(update.used) && update.used >= 0
-                && Number.isSafeInteger(update.size) && update.size > 0) {
-                const size = update.size === spec.placeholderContextWindow ? occupancy?.size : update.size;
+            // ACP reports an absolute reading. A compaction can reduce it between turns. Keep the confirmed window
+            // (or route fallback) when `size` is a placeholder or unknown, without losing a valid `used` reading.
+            if (Number.isSafeInteger(update.used) && update.used >= 0) {
+                const size = Number.isSafeInteger(update.size) && update.size > 0 && update.size !== spec.placeholderContextWindow
+                    ? update.size
+                    : occupancy?.size;
                 occupancy = { used: update.used, size };
             }
             const cost = update.cost;
@@ -1109,11 +1119,31 @@ export async function openAcpConversation(spec, request) {
         }
     };
     const compact = () => control(async () => {
+        const tracker = spec.wireStats === true && sessionId !== undefined
+            ? (wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId))
+            : undefined;
+        tracker?.beginTurn();
         const result = await agent.request(methods.agent.session.prompt, {
             sessionId: externalSessionId, prompt: [{ type: 'text', text: '/compact' }],
         });
         if (result.stopReason !== 'end_turn')
             throw new Error('会话压缩未完成');
+        if (tracker !== undefined) {
+            try {
+                const deadline = Date.now() + 800;
+                tracker.drainNew();
+                while (tracker.contextTokens === undefined && Date.now() < deadline) {
+                    await new Promise(resolve => setTimeout(resolve, 40));
+                    tracker.drainNew();
+                }
+                const usage = tracker.summary().lastUsage;
+                if (usage !== undefined)
+                    lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+            }
+            catch (error) {
+                spec.warn(`${spec.displayName} compact wire statistics collection failed`, error);
+            }
+        }
     });
     const setMode = async (value) => {
         if (active || disposal || !modes.includes(value))
@@ -1138,7 +1168,7 @@ export async function openAcpConversation(spec, request) {
         get childCount() { return executions.size; },
         get subagents() { return subagents.snapshot(); },
         observeSubagentSessions: listener => subagents.subscribe(listener),
-        get contextUsed() { return occupancy?.used ?? lastPromptUsed; },
+        get contextUsed() { return wireStats?.contextTokens ?? occupancy?.used ?? lastPromptUsed; },
         get contextWindow() { return occupancy?.size; },
         get modelReceipt() { return modelReceipt; },
         closed,
@@ -1154,6 +1184,7 @@ export async function openAcpConversation(spec, request) {
                 return { kind: 'cancelled' };
             const cancelled = Promise.withResolvers();
             let timer;
+            let wireTimer;
             let listening = false;
             const onAbort = () => {
                 agent.notify(methods.agent.session.cancel, { sessionId: externalSessionId }).catch((error) => {
@@ -1195,6 +1226,25 @@ export async function openAcpConversation(spec, request) {
                 listening = true;
                 if (turn.signal.aborted)
                     onAbort();
+                const emitWireSteps = (steps) => {
+                    for (const step of steps) {
+                        turn.emit({ kind: 'step', ...step });
+                        if (step.usage !== undefined)
+                            lastPromptUsed = step.usage.inputTokens + (step.usage.cacheReadTokens ?? 0) + (step.usage.cacheWriteTokens ?? 0);
+                    }
+                };
+                if (tracker !== undefined) {
+                    wireTimer = setInterval(() => {
+                        if (active === undefined || turn.signal.aborted)
+                            return;
+                        try {
+                            emitWireSteps(tracker.drainNew());
+                        }
+                        catch (error) {
+                            spec.warn(`${spec.displayName} live wire statistics failed`, error);
+                        }
+                    }, spec.wirePollIntervalMs ?? 500);
+                }
                 const settled = await Promise.race([
                     prompt.then(response => ({ kind: 'response', response }), (error) => ({ kind: 'error', error })),
                     closed.then(() => ({ kind: 'closed' })),
@@ -1209,9 +1259,8 @@ export async function openAcpConversation(spec, request) {
                             try {
                                 await tracker.drain({ signal: turn.signal });
                                 const summary = tracker.summary();
+                                emitWireSteps(tracker.drainNew());
                                 if (summary.steps.length > 0) {
-                                    for (const step of summary.steps)
-                                        turn.emit({ kind: 'step', ...step });
                                     const lastUsage = summary.lastUsage;
                                     if (lastUsage !== undefined)
                                         lastPromptUsed = lastUsage.inputTokens + (lastUsage.cacheReadTokens ?? 0) + (lastUsage.cacheWriteTokens ?? 0);
@@ -1239,18 +1288,27 @@ export async function openAcpConversation(spec, request) {
                         const usage = reading === undefined ? undefined : turnUsage(reading.usage);
                         if (usage && !turn.signal.aborted) {
                             const cost = active.costUsd === undefined ? {} : { costUsd: active.costUsd };
-                            if (reading?.aggregated) {
-                                // Only charges are known; clear the stale single-call reading so the meter estimates instead.
+                            const size = occupancy?.size;
+                            const sessionWindow = request.agent?.session?.requestContext?.()?.contextWindow;
+                            const knownWindow = size !== undefined && Number.isSafeInteger(size) && size > 0
+                                ? size
+                                : sessionWindow !== undefined && Number.isSafeInteger(sessionWindow) && sessionWindow > 0 ? sessionWindow : undefined;
+                            const promptSide = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+                            if (reading?.aggregated || spec.cumulativePromptUsage === true || (knownWindow !== undefined && promptSide > knownWindow)) {
+                                // Whole-turn sums are charges only: never publish them as latest context occupancy or attach them
+                                // to assistant/message.usage, where they would inflate pressure and anchor false compaction.
                                 lastPromptUsed = undefined;
                                 turn.emit({
-                                    kind: 'usage', turnTotals: {
-                                        input: usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0),
+                                    kind: 'usage',
+                                    turnUsage: usage,
+                                    turnTotals: {
+                                        input: promptSide,
                                         output: usage.outputTokens,
                                     }, ...cost,
                                 });
                             }
                             else {
-                                lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+                                lastPromptUsed = promptSide;
                                 turn.emit({ kind: 'usage', usage, ...cost });
                             }
                         }
@@ -1281,6 +1339,8 @@ export async function openAcpConversation(spec, request) {
                 clearNarrativeState(turn);
                 if (timer !== undefined)
                     clearTimeout(timer);
+                if (wireTimer !== undefined)
+                    clearInterval(wireTimer);
                 if (listening)
                     turn.signal.removeEventListener('abort', onAbort);
             }

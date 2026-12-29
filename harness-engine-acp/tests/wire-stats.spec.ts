@@ -102,6 +102,38 @@ describe('KimiWireStats', () => {
     expect(summary.turnUsage).toBeUndefined()
   })
 
+  it('tracks Kimi token_counting context sizes across compaction and drains new steps only once', () => {
+    const home = tempHome()
+    const sessionId = 'session_unit_context'
+    const file = join(home, 'sessions', 'wd_hash', sessionId, 'agents', 'main', 'wire.jsonl')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, '')
+    const stats = new KimiWireStats(home, sessionId)
+    stats.beginTurn()
+    expect(stats.contextTokens).toBeUndefined()
+
+    appendLine(file, JSON.stringify({ type: 'token_counting.measured', tokens: 48_193, length: 18, time: 100 }))
+    appendLine(file, begin('s1', 110))
+    appendLine(file, end('s1', 200, { inputOther: 120, output: 30, inputCacheRead: 47_000 }))
+    const first = stats.drainNew()
+    expect(stats.contextTokens).toBe(48_193)
+    expect(first).toHaveLength(1)
+    expect(stats.drainNew()).toEqual([])
+
+    appendLine(file, JSON.stringify({ type: 'context.apply_compaction', summary: '摘要', time: 300 }))
+    appendLine(file, JSON.stringify({ type: 'token_counting.rebased', tokens: 12_345, length: 9, measured: false, time: 301 }))
+    appendLine(file, JSON.stringify({ type: 'token_counting.measured', tokens: -5, length: 9, time: 302 }))
+    stats.drainNew()
+    expect(stats.contextTokens).toBe(12_345)
+
+    stats.beginTurn()
+    expect(stats.contextTokens).toBeUndefined()
+    expect(stats.drainNew()).toEqual([])
+    appendLine(file, JSON.stringify({ type: 'token_counting.turn_recorded', tokens: 13_000, length: 10, turnId: 1, time: 400 }))
+    stats.drainNew()
+    expect(stats.contextTokens).toBe(13_000)
+  })
+
   it('no-ops safely when the session wire file never appears or the session id is invalid', async () => {
     const home = tempHome()
     const missing = new KimiWireStats(home, 'session_missing')

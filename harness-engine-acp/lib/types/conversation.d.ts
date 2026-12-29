@@ -35,6 +35,10 @@ export interface AcpConversationSpec {
     readonly wireStats?: boolean;
     /** Override KIMI_CODE_HOME when `wireStats` is enabled (for custom layouts and tests). */
     readonly wireStatsHomeDir?: string;
+    /** Poll interval in milliseconds for live wireStats step and context updates during a turn; defaults to 500. */
+    readonly wirePollIntervalMs?: number;
+    /** Treat `session/prompt` `response.usage` as whole-turn billing totals, never single-request context occupancy. */
+    readonly cumulativePromptUsage?: boolean;
     /** A projection seed that carries usage but does not supersede the model or a confirmed live limit. */
     readonly placeholderContextWindow?: number;
     /** Whether a model id is already in the engine's live catalog; an initially unadvertised catalog model may still be requested and is verified by the echoed value. */
@@ -98,8 +102,9 @@ export declare function promptUsage(response: {
     readonly _meta?: unknown;
 }): Usage | undefined;
 /**
- * Distinguish one model call from Grok's multi-call turn aggregate. The aggregate sums every call's prompt and
- * must never be published as the latest context reading.
+ * Distinguish one model call from a multi-call turn aggregate. The aggregate sums every call's prompt and
+ * must never be published as the latest context reading. Besides Grok's `_meta.modelCalls > 1`, ZCode's
+ * `turnResult` (`_meta.zcode.usage`) and MiniMax Code's `_meta["minimax-code/turn"]` always sum the whole turn.
  * @param response - settled `session/prompt` response.
  * @returns the provider reading and whether it aggregates several model calls.
  */
