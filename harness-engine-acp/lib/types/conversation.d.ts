@@ -37,6 +37,10 @@ export interface AcpConversationSpec {
     readonly wireStatsHomeDir?: string;
     /** Poll interval in milliseconds for live wireStats step and context updates during a turn; defaults to 500. */
     readonly wirePollIntervalMs?: number;
+    /** Maximum wait for Kimi background notification cycles to settle before a new prompt; defaults to 30 minutes. */
+    readonly wireBackgroundWaitMs?: number;
+    /** Poll interval while waiting for Kimi background notification cycles to settle; defaults to 100 ms. */
+    readonly wireBackgroundPollMs?: number;
     /** Treat `session/prompt` `response.usage` as whole-turn billing totals, never single-request context occupancy. */
     readonly cumulativePromptUsage?: boolean;
     /** A projection seed that carries usage but does not supersede the model or a confirmed live limit. */

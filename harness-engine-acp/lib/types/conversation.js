@@ -136,7 +136,10 @@ export function promptUsageReading(response) {
     if (response.usage != null) {
         const meta = response._meta;
         const zcode = metaRecord(meta) ? meta.zcode : undefined;
-        const aggregated = (metaRecord(zcode) && metaRecord(zcode.usage)) || (metaRecord(meta) && metaRecord(meta['minimax-code/turn']));
+        const nested = metaRecord(meta) && metaRecord(meta.usage) ? meta.usage : undefined;
+        const calls = nested?.modelCalls ?? (metaRecord(meta) ? meta.modelCalls : undefined);
+        const aggregated = (metaRecord(zcode) && metaRecord(zcode.usage)) || (metaRecord(meta) && metaRecord(meta['minimax-code/turn']))
+            || (typeof calls === 'number' && Number.isSafeInteger(calls) && calls > 1);
         return { usage: response.usage, aggregated };
     }
     const meta = response._meta;
@@ -229,6 +232,10 @@ function echoIssue(options, id, value) {
 function detailOf(error) {
     const message = error instanceof Error ? error.message : String(error);
     return message.length <= MAX_DETAIL_CHARS ? message : `${message.slice(0, MAX_DETAIL_CHARS - 1)}…`;
+}
+/** Whether Kimi rejected a prompt because a notification/background turn still owns the session. */
+function busyTurnError(error) {
+    return /another turn is already in progress/iu.test(detailOf(error));
 }
 /** Exit facts as a short phrase. */
 function exitText(outcome) {
@@ -1123,26 +1130,31 @@ export async function openAcpConversation(spec, request) {
             ? (wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId))
             : undefined;
         tracker?.beginTurn();
-        const result = await agent.request(methods.agent.session.prompt, {
-            sessionId: externalSessionId, prompt: [{ type: 'text', text: '/compact' }],
-        });
-        if (result.stopReason !== 'end_turn')
-            throw new Error('会话压缩未完成');
-        if (tracker !== undefined) {
-            try {
-                const deadline = Date.now() + 800;
-                tracker.drainNew();
-                while (tracker.contextTokens === undefined && Date.now() < deadline) {
-                    await new Promise(resolve => setTimeout(resolve, 40));
+        try {
+            const result = await agent.request(methods.agent.session.prompt, {
+                sessionId: externalSessionId, prompt: [{ type: 'text', text: '/compact' }],
+            });
+            if (result.stopReason !== 'end_turn')
+                throw new Error('会话压缩未完成');
+            if (tracker !== undefined) {
+                try {
+                    const deadline = Date.now() + 800;
                     tracker.drainNew();
+                    while (tracker.contextTokens === undefined && Date.now() < deadline) {
+                        await new Promise(resolve => setTimeout(resolve, 40));
+                        tracker.drainNew();
+                    }
+                    const usage = tracker.summary().lastUsage;
+                    if (usage !== undefined)
+                        lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
                 }
-                const usage = tracker.summary().lastUsage;
-                if (usage !== undefined)
-                    lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+                catch (error) {
+                    spec.warn(`${spec.displayName} compact wire statistics collection failed`, error);
+                }
             }
-            catch (error) {
-                spec.warn(`${spec.displayName} compact wire statistics collection failed`, error);
-            }
+        }
+        finally {
+            tracker?.endTurn();
         }
     });
     const setMode = async (value) => {
@@ -1185,6 +1197,7 @@ export async function openAcpConversation(spec, request) {
             const cancelled = Promise.withResolvers();
             let timer;
             let wireTimer;
+            let trackerActive = false;
             let listening = false;
             const onAbort = () => {
                 agent.notify(methods.agent.session.cancel, { sessionId: externalSessionId }).catch((error) => {
@@ -1194,11 +1207,30 @@ export async function openAcpConversation(spec, request) {
             };
             try {
                 // Every step that can throw runs inside the block that clears the active turn.
-                active = { request: turn };
                 const tracker = spec.wireStats === true && sessionId !== undefined
                     ? (wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId))
                     : undefined;
+                if (tracker !== undefined) {
+                    // Kimi may start follow-up turns for background-task notifications after an ACP prompt response. Let those
+                    // settle first so the next user prompt neither collides with them nor loses the usage they produce.
+                    const idle = await tracker.waitForIdle({
+                        timeoutMs: spec.wireBackgroundWaitMs ?? 30 * 60_000,
+                        intervalMs: spec.wireBackgroundPollMs ?? 100,
+                        signal: turn.signal,
+                    });
+                    if (turn.signal.aborted)
+                        return { kind: 'cancelled' };
+                    if (!idle) {
+                        return {
+                            kind: 'failed',
+                            code: 'HARNESS_ENGINE_TURN_FAILED',
+                            message: `${spec.displayName} is still processing a background task; wait for it to finish, then send the message again.`,
+                        };
+                    }
+                }
                 tracker?.beginTurn();
+                trackerActive = tracker !== undefined;
+                active = { request: turn };
                 const blocks = [];
                 const brief = pendingInstructions;
                 // ACP carries no system prompt, so the rendered Session prompt leads the first turn.
@@ -1218,7 +1250,34 @@ export async function openAcpConversation(spec, request) {
                     }
                     blocks.push({ type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') });
                 }
-                const prompt = agent.request(methods.agent.session.prompt, { sessionId: externalSessionId, prompt: blocks });
+                const requestPrompt = () => agent.request(methods.agent.session.prompt, { sessionId: externalSessionId, prompt: blocks });
+                const prompt = (async () => {
+                    for (let attempt = 0;; attempt += 1) {
+                        try {
+                            return await requestPrompt();
+                        }
+                        catch (error) {
+                            if (attempt >= 2 || tracker === undefined || turn.signal.aborted || !busyTurnError(error))
+                                throw error;
+                            const previous = active;
+                            active = undefined;
+                            let idle = false;
+                            try {
+                                idle = await tracker.waitForIdle({
+                                    timeoutMs: spec.wireBackgroundWaitMs ?? 30 * 60_000,
+                                    intervalMs: spec.wireBackgroundPollMs ?? 100,
+                                    signal: turn.signal,
+                                });
+                            }
+                            finally {
+                                if (!turn.signal.aborted)
+                                    active = previous;
+                            }
+                            if (!idle || turn.signal.aborted)
+                                throw error;
+                        }
+                    }
+                })();
                 if (brief !== undefined)
                     pendingInstructions = undefined;
                 turn.delivered();
@@ -1341,6 +1400,8 @@ export async function openAcpConversation(spec, request) {
                     clearTimeout(timer);
                 if (wireTimer !== undefined)
                     clearInterval(wireTimer);
+                if (trackerActive)
+                    wireStats?.endTurn();
                 if (listening)
                     turn.signal.removeEventListener('abort', onAbort);
             }

@@ -225,6 +225,14 @@ describe('harness ACP engine', () => {
       usage: { inputTokens: 9000, outputTokens: 1200, totalTokens: 602_200, cachedReadTokens: 592_000 },
       _meta: { 'minimax-code/turn': { turnId: 't1', runId: 'acp_t1' } },
     })?.aggregated).toBe(true)
+    expect(promptUsageReading({
+      usage: { inputTokens: 2400, outputTokens: 300, totalTokens: 2700, cachedReadTokens: 400 },
+      _meta: { usage: { modelCalls: 2 } },
+    })?.aggregated).toBe(true)
+    expect(promptUsageReading({
+      usage: { inputTokens: 2400, outputTokens: 300, totalTokens: 2700, cachedReadTokens: 400 },
+      _meta: { modelCalls: 2 },
+    })?.aggregated).toBe(true)
     expect(promptUsageReading({ _meta: { usage: { inputTokens: 1 } } })).toBeUndefined()
     const flat = promptUsageReading({ _meta: {
       inputTokens: 26158, outputTokens: 643, totalTokens: 26801, cachedReadTokens: 13056,
@@ -1840,6 +1848,58 @@ describe('harness ACP engine', () => {
         turnUsage: { inputTokens: 320, outputTokens: 90, cacheReadTokens: 42_500, cacheWriteTokens: 100 },
       })
       expect(conversation.contextUsed).toBe(24_500)
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('streams a usage.record step before its delayed step.end without double counting', { timeout: TIMEOUT }, async () => {
+    const wireHome = directory('dsh-acp-wire-record-home-')
+    const conversation = await directConversation(
+      directory('dsh-acp-direct-wire-record-'),
+      { wireStats: true, wireStatsHomeDir: wireHome, wirePollIntervalMs: 25 },
+      { MOCK_WIRE_HOME: wireHome },
+    )
+    try {
+      const events: HarnessEngineEvent[] = []
+      let settled = false
+      const running = conversation.turn(turnOf(events, ['wire-record-live'], new AbortController().signal))
+      void running.then(() => { settled = true }, () => { settled = true })
+      const deadline = Date.now() + 800
+      while (Date.now() < deadline && (settled || events.filter(event => event.kind === 'step').length < 1 || conversation.contextUsed !== 12_180)) {
+        await sleep(20)
+      }
+      expect(settled).toBe(false)
+      expect(events.filter(event => event.kind === 'step')).toHaveLength(1)
+      expect(conversation.contextUsed).toBe(12_180)
+      expect(await running).toEqual({ kind: 'completed' })
+
+      const steps = events.filter(event => event.kind === 'step')
+      expect(steps).toHaveLength(1)
+      expect(steps[0]).toMatchObject({
+        startedAt: expect.any(Number), completedAt: expect.any(Number),
+        usage: { inputTokens: 130, outputTokens: 45, cacheReadTokens: 12_000, cacheWriteTokens: 50 },
+      })
+      expect(events.filter(event => event.kind === 'usage').at(-1)).toMatchObject({
+        usage: { inputTokens: 130, outputTokens: 45, cacheReadTokens: 12_000, cacheWriteTokens: 50 },
+        turnUsage: { inputTokens: 130, outputTokens: 45, cacheReadTokens: 12_000, cacheWriteTokens: 50 },
+      })
+      expect(conversation.contextUsed).toBe(12_180)
+    } finally {
+      await conversation.close()
+    }
+  })
+
+  it('retries a prompt that races a Kimi background turn once the wire is idle', { timeout: TIMEOUT }, async () => {
+    const wireHome = directory('dsh-acp-wire-busy-home-')
+    const conversation = await directConversation(
+      directory('dsh-acp-direct-wire-busy-'),
+      { wireStats: true, wireStatsHomeDir: wireHome, wireBackgroundPollMs: 10, wireBackgroundWaitMs: 1000 },
+    )
+    try {
+      const events: HarnessEngineEvent[] = []
+      expect(await conversation.turn(turnOf(events, ['busy-once'], new AbortController().signal))).toEqual({ kind: 'completed' })
+      expect(events.some(event => event.kind === 'text' && event.text.length > 0)).toBe(true)
     } finally {
       await conversation.close()
     }

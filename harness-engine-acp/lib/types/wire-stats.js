@@ -14,6 +14,15 @@ function record(value) {
 function count(value) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
+function promptSide(usage) {
+    return usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+}
+function sameUsage(left, right) {
+    return left.inputTokens === right.inputTokens && left.outputTokens === right.outputTokens
+        && (left.cacheReadTokens ?? 0) === (right.cacheReadTokens ?? 0)
+        && (left.cacheWriteTokens ?? 0) === (right.cacheWriteTokens ?? 0)
+        && left.totalTokens === right.totalTokens;
+}
 /**
  * Convert Kimi's wire usage buckets (`inputOther` = uncached input, `inputCacheRead`,
  * `inputCacheCreation`, `output`) into the host's disjoint `TokenUsage` shape.
@@ -53,8 +62,14 @@ export class KimiWireStats {
     order = [];
     steps = new Map();
     completed = [];
+    pendingUsage = new Map();
+    emitted = new Set();
+    measuredContext = false;
     deliveredCount = 0;
     contextTokensValue;
+    initialized = false;
+    turnOpen = false;
+    turnDelivered = false;
     validSession;
     constructor(homeDir, sessionId) {
         this.homeDir = homeDir;
@@ -66,28 +81,93 @@ export class KimiWireStats {
         const configured = process.env.KIMI_CODE_HOME?.trim();
         return configured ? configured : join(homedir(), '.kimi');
     }
-    /** Snapshot the current end of the wire log so earlier turns and pre-existing history are excluded. */
+    /**
+     * Start a DSH turn. The first turn snapshots the current end of the wire log so pre-existing history is excluded.
+     * Later turns first absorb any Kimi-initiated background notification cycles written after the previous DSH turn;
+     * their settled steps are carried into this turn so their usage is not skipped by a new EOF baseline.
+     */
     beginTurn() {
+        if (!this.initialized) {
+            this.initialized = true;
+            this.resetTurn();
+            this.pending = Buffer.alloc(0);
+            const file = this.resolveFile();
+            this.readOffset = file === undefined ? 0 : safeSize(file);
+            this.readNew();
+            return;
+        }
+        // Without an explicit end-of-turn marker (direct callers that only inspected summary), steps from the previous
+        // turn are not background work; deliver them before reading rows appended after the marker.
+        if (!this.turnDelivered)
+            this.deliveredCount = this.completed.length;
+        this.turnDelivered = false;
+        const previousContext = this.contextTokensValue;
+        const previousMeasured = this.measuredContext;
+        this.readNew();
+        this.emitPendingUsage();
+        this.finalizeUnusedSteps();
+        const carried = this.completed.slice(this.deliveredCount);
+        const nextContext = this.contextTokensValue;
+        const nextMeasured = this.measuredContext;
+        const contextChanged = nextContext !== previousContext || nextMeasured !== previousMeasured;
+        this.resetTurn();
+        this.completed = [...carried];
+        this.deliveredCount = 0;
+        if (carried.length > 0 || contextChanged) {
+            this.contextTokensValue = nextContext;
+            this.measuredContext = nextMeasured;
+        }
+    }
+    /** Mark the end of a DSH turn so later wire rows belong to Kimi background cycles, not this turn. */
+    endTurn() {
+        this.deliveredCount = this.completed.length;
+        this.turnDelivered = true;
+    }
+    /** Clear per-turn bookkeeping while keeping the continuous wire read offset and partial line. */
+    resetTurn() {
         this.begins = new Map();
         this.order = [];
         this.steps = new Map();
         this.completed = [];
+        this.pendingUsage = new Map();
+        this.emitted = new Set();
+        this.measuredContext = false;
         this.deliveredCount = 0;
         this.contextTokensValue = undefined;
-        this.pending = Buffer.alloc(0);
-        const file = this.resolveFile();
-        this.readOffset = file === undefined ? 0 : safeSize(file);
-        this.readNew();
     }
     /** Kimi's latest measured context size from `token_counting.*` rows since `beginTurn` (or `drainNew`), cached in memory. */
     get contextTokens() {
         return this.contextTokensValue;
+    }
+    /**
+     * Wait until Kimi has no open wire turn, absorbing background notification cycles that started after the previous
+     * ACP prompt settled. Returns false on timeout or cancellation; the caller decides how to report that state.
+     */
+    async waitForIdle(options = {}) {
+        if (!this.validSession || !this.initialized)
+            return true;
+        const timeoutMs = options.timeoutMs ?? 30 * 60_000;
+        const intervalMs = options.intervalMs ?? 100;
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+            this.readNew();
+            this.emitPendingUsage();
+            if (!this.turnOpen)
+                return true;
+            if (options.signal?.aborted)
+                return false;
+            const remaining = deadline - Date.now();
+            if (remaining <= 0)
+                return false;
+            await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, remaining)));
+        }
     }
     /** Read newly appended wire rows and return settled steps not yet returned by an earlier call. */
     drainNew() {
         if (!this.validSession)
             return [];
         this.readNew();
+        this.emitPendingUsage();
         const fresh = this.completed.slice(this.deliveredCount);
         this.deliveredCount = this.completed.length;
         return fresh;
@@ -114,6 +194,8 @@ export class KimiWireStats {
     }
     /** Current turn's settled steps in completion order plus their exact turn totals when complete. */
     summary() {
+        this.emitPendingUsage();
+        this.finalizeUnusedSteps();
         const steps = [...this.completed];
         if (steps.length === 0)
             return { steps, complete: false };
@@ -147,6 +229,42 @@ export class KimiWireStats {
     }
     settled() {
         return this.order.length > 0 && this.pending.length === 0 && this.order.every(uuid => this.steps.has(uuid));
+    }
+    /**
+     * Kimi writes `usage.record` as soon as the model request settles, while `step.end` is delayed until its tools
+     * finish. Publish the settled request now so long tool/subagent calls do not hide usage and context; a later
+     * `step.end` only closes the step and never bills it twice.
+     */
+    emitPendingUsage() {
+        for (const uuid of this.order) {
+            if (this.steps.has(uuid) || this.emitted.has(uuid))
+                continue;
+            const pending = this.pendingUsage.get(uuid);
+            const startedAt = this.begins.get(uuid);
+            if (pending === undefined || startedAt === undefined)
+                continue;
+            const step = {
+                startedAt,
+                completedAt: Math.max(startedAt, pending.completedAt),
+                usage: pending.usage,
+            };
+            this.pendingUsage.delete(uuid);
+            this.emitted.add(uuid);
+            this.completed.push(step);
+        }
+    }
+    /** Emit steps whose `step.end` carried no usage and had no later `usage.record` by the time the turn settles. */
+    finalizeUnusedSteps() {
+        for (const uuid of this.order) {
+            if (this.emitted.has(uuid))
+                continue;
+            const step = this.steps.get(uuid);
+            if (step === undefined)
+                continue;
+            this.emitted.add(uuid);
+            this.pendingUsage.delete(uuid);
+            this.completed.push(step);
+        }
     }
     resolveFile() {
         if (!this.validSession)
@@ -233,9 +351,51 @@ export class KimiWireStats {
         }
         if (!record(parsed))
             return;
+        if (parsed.type === 'turn.prompt') {
+            this.turnOpen = true;
+            return;
+        }
+        if (parsed.type === 'turn.ended' || parsed.type === 'prompt.completed') {
+            this.turnOpen = false;
+            return;
+        }
         if (parsed.type === 'token_counting.measured' || parsed.type === 'token_counting.turn_recorded' || parsed.type === 'token_counting.rebased') {
-            if (count(parsed.tokens))
+            if (count(parsed.tokens)) {
+                this.measuredContext = true;
                 this.contextTokensValue = parsed.tokens;
+            }
+            return;
+        }
+        if (parsed.type === 'usage.record') {
+            const usage = wireStepUsage(parsed.usage);
+            if (usage === undefined)
+                return;
+            const at = count(parsed.time) ? parsed.time : Date.now();
+            const recentUsed = this.completed.at(-1);
+            // Some CLI versions append the same reading after its step already settled with usage: never bill it again
+            // or bind it to the next open step.
+            if (recentUsed?.usage !== undefined && sameUsage(recentUsed.usage, usage)
+                && Math.abs(at - recentUsed.completedAt) <= 100)
+                return;
+            const endedMissing = [...this.order].reverse().find(uuid => !this.emitted.has(uuid) && this.steps.get(uuid)?.usage === undefined
+                && this.steps.has(uuid) && (this.begins.get(uuid) ?? Number.POSITIVE_INFINITY) <= at);
+            if (endedMissing !== undefined) {
+                const previous = this.steps.get(endedMissing);
+                const updated = { ...previous, usage };
+                this.steps.set(endedMissing, updated);
+                this.emitted.add(endedMissing);
+                this.completed.push(updated);
+                if (!this.measuredContext)
+                    this.contextTokensValue = promptSide(usage);
+                return;
+            }
+            const open = this.order.find(uuid => !this.steps.has(uuid) && !this.emitted.has(uuid) && !this.pendingUsage.has(uuid)
+                && (this.begins.get(uuid) ?? Number.POSITIVE_INFINITY) <= at);
+            if (open === undefined)
+                return;
+            this.pendingUsage.set(open, { usage, completedAt: at });
+            if (!this.measuredContext)
+                this.contextTokensValue = promptSide(usage);
             return;
         }
         if (parsed.type !== 'context.append_loop_event' || !record(parsed.event))
@@ -255,10 +415,12 @@ export class KimiWireStats {
         if (event.type !== 'step.end')
             return;
         const startedAt = this.begins.get(uuid);
-        if (startedAt === undefined || this.steps.has(uuid))
+        if (startedAt === undefined)
             return;
         const completedAt = time !== undefined && time >= startedAt ? time : startedAt;
-        const usage = wireStepUsage(event.usage);
+        const pending = this.pendingUsage.get(uuid);
+        const usage = wireStepUsage(event.usage) ?? pending?.usage;
+        this.pendingUsage.delete(uuid);
         const latency = event.llmFirstTokenLatencyMs;
         const firstTokenAt = typeof latency === 'number' && Number.isFinite(latency) && latency >= 0
             ? Math.min(completedAt, startedAt + Math.round(latency))
@@ -269,8 +431,15 @@ export class KimiWireStats {
             completedAt,
             ...(usage === undefined ? {} : { usage }),
         };
+        if (this.steps.has(uuid))
+            return;
         this.steps.set(uuid, step);
-        this.completed.push(step);
+        if (usage !== undefined && !this.measuredContext)
+            this.contextTokensValue = promptSide(usage);
+        if (usage !== undefined && !this.emitted.has(uuid)) {
+            this.completed.push(step);
+            this.emitted.add(uuid);
+        }
     }
 }
 function safeSize(file) {

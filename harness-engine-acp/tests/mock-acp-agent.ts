@@ -440,6 +440,10 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
   .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     const text = params.prompt.flatMap(block => block.type === 'text' ? [block.text] : []).join(' ')
     appendFileSync(join(stateDir, 'prompts.log'), JSON.stringify(text) + '\n')
+    if (text === 'busy-once'
+      && readFileSync(join(stateDir, 'prompts.log'), 'utf8').split('\n').filter(line => line === JSON.stringify(text)).length === 1) {
+      throw RequestError.invalidParams(undefined, 'Invalid request: another turn is already in progress')
+    }
     const images = params.prompt.filter(block => block.type === 'image')
     if (images.length > 0) writeFileSync(join(stateDir, 'input.json'), JSON.stringify(params.prompt))
     const note = images.length === 0
@@ -472,6 +476,20 @@ createAcpAgentApp({ name: 'dsh-harness-mock-acp-agent' })
         appendWire(wire, { type: 'context.append_loop_event', time: now + 150, event: { type: 'step.end', uuid: `w${seq}-2`, usage: { inputOther: 200, output: 50, inputCacheRead: 24_500, inputCacheCreation: 0 }, llmFirstTokenLatencyMs: 30 } })
       }, 90).unref()
       await new Promise(resolve => setTimeout(resolve, 1500))
+      return { stopReason: await prompt(params.sessionId, text, client) as 'end_turn' }
+    }
+    if (wire !== undefined && text === 'wire-record-live') {
+      const seq = ++wireTurnSeq
+      const now = Date.now()
+      appendWire(wire, { type: 'context.append_loop_event', time: now, event: { type: 'step.begin', uuid: `r${seq}-1`, turnId: String(seq - 1), step: 1 } })
+      appendWire(wire, {
+        type: 'usage.record', agentId: 'main', usageScope: 'turn', time: now + 30,
+        usage: { inputOther: 130, output: 45, inputCacheRead: 12_000, inputCacheCreation: 50 },
+      })
+      setTimeout(() => {
+        appendWire(wire, { type: 'context.append_loop_event', time: now + 950, event: { type: 'step.end', uuid: `r${seq}-1`, finishReason: 'tool_use', llmFirstTokenLatencyMs: 80 } })
+      }, 900).unref()
+      await new Promise(resolve => setTimeout(resolve, 1000))
       return { stopReason: await prompt(params.sessionId, text, client) as 'end_turn' }
     }
     if (wire !== undefined) {

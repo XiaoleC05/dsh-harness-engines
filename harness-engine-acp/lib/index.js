@@ -356,6 +356,12 @@ function record$1(value) {
 function count(value) {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+function promptSide(usage) {
+	return usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+}
+function sameUsage(left, right) {
+	return left.inputTokens === right.inputTokens && left.outputTokens === right.outputTokens && (left.cacheReadTokens ?? 0) === (right.cacheReadTokens ?? 0) && (left.cacheWriteTokens ?? 0) === (right.cacheWriteTokens ?? 0) && left.totalTokens === right.totalTokens;
+}
 /**
 * Convert Kimi's wire usage buckets (`inputOther` = uncached input, `inputCacheRead`,
 * `inputCacheCreation`, `output`) into the host's disjoint `TokenUsage` shape.
@@ -392,8 +398,14 @@ var KimiWireStats = class {
 	order = [];
 	steps = /* @__PURE__ */ new Map();
 	completed = [];
+	pendingUsage = /* @__PURE__ */ new Map();
+	emitted = /* @__PURE__ */ new Set();
+	measuredContext = false;
 	deliveredCount = 0;
 	contextTokensValue;
+	initialized = false;
+	turnOpen = false;
+	turnDelivered = false;
 	validSession;
 	constructor(homeDir, sessionId) {
 		this.homeDir = homeDir;
@@ -405,27 +417,85 @@ var KimiWireStats = class {
 		const configured = process.env.KIMI_CODE_HOME?.trim();
 		return configured ? configured : join(homedir(), ".kimi");
 	}
-	/** Snapshot the current end of the wire log so earlier turns and pre-existing history are excluded. */
+	/**
+	* Start a DSH turn. The first turn snapshots the current end of the wire log so pre-existing history is excluded.
+	* Later turns first absorb any Kimi-initiated background notification cycles written after the previous DSH turn;
+	* their settled steps are carried into this turn so their usage is not skipped by a new EOF baseline.
+	*/
 	beginTurn() {
+		if (!this.initialized) {
+			this.initialized = true;
+			this.resetTurn();
+			this.pending = Buffer.alloc(0);
+			const file = this.resolveFile();
+			this.readOffset = file === void 0 ? 0 : safeSize(file);
+			this.readNew();
+			return;
+		}
+		if (!this.turnDelivered) this.deliveredCount = this.completed.length;
+		this.turnDelivered = false;
+		const previousContext = this.contextTokensValue;
+		const previousMeasured = this.measuredContext;
+		this.readNew();
+		this.emitPendingUsage();
+		this.finalizeUnusedSteps();
+		const carried = this.completed.slice(this.deliveredCount);
+		const nextContext = this.contextTokensValue;
+		const nextMeasured = this.measuredContext;
+		const contextChanged = nextContext !== previousContext || nextMeasured !== previousMeasured;
+		this.resetTurn();
+		this.completed = [...carried];
+		this.deliveredCount = 0;
+		if (carried.length > 0 || contextChanged) {
+			this.contextTokensValue = nextContext;
+			this.measuredContext = nextMeasured;
+		}
+	}
+	/** Mark the end of a DSH turn so later wire rows belong to Kimi background cycles, not this turn. */
+	endTurn() {
+		this.deliveredCount = this.completed.length;
+		this.turnDelivered = true;
+	}
+	/** Clear per-turn bookkeeping while keeping the continuous wire read offset and partial line. */
+	resetTurn() {
 		this.begins = /* @__PURE__ */ new Map();
 		this.order = [];
 		this.steps = /* @__PURE__ */ new Map();
 		this.completed = [];
+		this.pendingUsage = /* @__PURE__ */ new Map();
+		this.emitted = /* @__PURE__ */ new Set();
+		this.measuredContext = false;
 		this.deliveredCount = 0;
 		this.contextTokensValue = void 0;
-		this.pending = Buffer.alloc(0);
-		const file = this.resolveFile();
-		this.readOffset = file === void 0 ? 0 : safeSize(file);
-		this.readNew();
 	}
 	/** Kimi's latest measured context size from `token_counting.*` rows since `beginTurn` (or `drainNew`), cached in memory. */
 	get contextTokens() {
 		return this.contextTokensValue;
 	}
+	/**
+	* Wait until Kimi has no open wire turn, absorbing background notification cycles that started after the previous
+	* ACP prompt settled. Returns false on timeout or cancellation; the caller decides how to report that state.
+	*/
+	async waitForIdle(options = {}) {
+		if (!this.validSession || !this.initialized) return true;
+		const timeoutMs = options.timeoutMs ?? 30 * 6e4;
+		const intervalMs = options.intervalMs ?? 100;
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			this.readNew();
+			this.emitPendingUsage();
+			if (!this.turnOpen) return true;
+			if (options.signal?.aborted) return false;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return false;
+			await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+		}
+	}
 	/** Read newly appended wire rows and return settled steps not yet returned by an earlier call. */
 	drainNew() {
 		if (!this.validSession) return [];
 		this.readNew();
+		this.emitPendingUsage();
 		const fresh = this.completed.slice(this.deliveredCount);
 		this.deliveredCount = this.completed.length;
 		return fresh;
@@ -449,6 +519,8 @@ var KimiWireStats = class {
 	}
 	/** Current turn's settled steps in completion order plus their exact turn totals when complete. */
 	summary() {
+		this.emitPendingUsage();
+		this.finalizeUnusedSteps();
 		const steps = [...this.completed];
 		if (steps.length === 0) return {
 			steps,
@@ -490,6 +562,38 @@ var KimiWireStats = class {
 	}
 	settled() {
 		return this.order.length > 0 && this.pending.length === 0 && this.order.every((uuid) => this.steps.has(uuid));
+	}
+	/**
+	* Kimi writes `usage.record` as soon as the model request settles, while `step.end` is delayed until its tools
+	* finish. Publish the settled request now so long tool/subagent calls do not hide usage and context; a later
+	* `step.end` only closes the step and never bills it twice.
+	*/
+	emitPendingUsage() {
+		for (const uuid of this.order) {
+			if (this.steps.has(uuid) || this.emitted.has(uuid)) continue;
+			const pending = this.pendingUsage.get(uuid);
+			const startedAt = this.begins.get(uuid);
+			if (pending === void 0 || startedAt === void 0) continue;
+			const step = {
+				startedAt,
+				completedAt: Math.max(startedAt, pending.completedAt),
+				usage: pending.usage
+			};
+			this.pendingUsage.delete(uuid);
+			this.emitted.add(uuid);
+			this.completed.push(step);
+		}
+	}
+	/** Emit steps whose `step.end` carried no usage and had no later `usage.record` by the time the turn settles. */
+	finalizeUnusedSteps() {
+		for (const uuid of this.order) {
+			if (this.emitted.has(uuid)) continue;
+			const step = this.steps.get(uuid);
+			if (step === void 0) continue;
+			this.emitted.add(uuid);
+			this.pendingUsage.delete(uuid);
+			this.completed.push(step);
+		}
 	}
 	resolveFile() {
 		if (!this.validSession) return void 0;
@@ -560,8 +664,46 @@ var KimiWireStats = class {
 			return;
 		}
 		if (!record$1(parsed)) return;
+		if (parsed.type === "turn.prompt") {
+			this.turnOpen = true;
+			return;
+		}
+		if (parsed.type === "turn.ended" || parsed.type === "prompt.completed") {
+			this.turnOpen = false;
+			return;
+		}
 		if (parsed.type === "token_counting.measured" || parsed.type === "token_counting.turn_recorded" || parsed.type === "token_counting.rebased") {
-			if (count(parsed.tokens)) this.contextTokensValue = parsed.tokens;
+			if (count(parsed.tokens)) {
+				this.measuredContext = true;
+				this.contextTokensValue = parsed.tokens;
+			}
+			return;
+		}
+		if (parsed.type === "usage.record") {
+			const usage = wireStepUsage(parsed.usage);
+			if (usage === void 0) return;
+			const at = count(parsed.time) ? parsed.time : Date.now();
+			const recentUsed = this.completed.at(-1);
+			if (recentUsed?.usage !== void 0 && sameUsage(recentUsed.usage, usage) && Math.abs(at - recentUsed.completedAt) <= 100) return;
+			const endedMissing = [...this.order].reverse().find((uuid) => !this.emitted.has(uuid) && this.steps.get(uuid)?.usage === void 0 && this.steps.has(uuid) && (this.begins.get(uuid) ?? Number.POSITIVE_INFINITY) <= at);
+			if (endedMissing !== void 0) {
+				const updated = {
+					...this.steps.get(endedMissing),
+					usage
+				};
+				this.steps.set(endedMissing, updated);
+				this.emitted.add(endedMissing);
+				this.completed.push(updated);
+				if (!this.measuredContext) this.contextTokensValue = promptSide(usage);
+				return;
+			}
+			const open = this.order.find((uuid) => !this.steps.has(uuid) && !this.emitted.has(uuid) && !this.pendingUsage.has(uuid) && (this.begins.get(uuid) ?? Number.POSITIVE_INFINITY) <= at);
+			if (open === void 0) return;
+			this.pendingUsage.set(open, {
+				usage,
+				completedAt: at
+			});
+			if (!this.measuredContext) this.contextTokensValue = promptSide(usage);
 			return;
 		}
 		if (parsed.type !== "context.append_loop_event" || !record$1(parsed.event)) return;
@@ -577,9 +719,11 @@ var KimiWireStats = class {
 		}
 		if (event.type !== "step.end") return;
 		const startedAt = this.begins.get(uuid);
-		if (startedAt === void 0 || this.steps.has(uuid)) return;
+		if (startedAt === void 0) return;
 		const completedAt = time !== void 0 && time >= startedAt ? time : startedAt;
-		const usage = wireStepUsage(event.usage);
+		const pending = this.pendingUsage.get(uuid);
+		const usage = wireStepUsage(event.usage) ?? pending?.usage;
+		this.pendingUsage.delete(uuid);
 		const latency = event.llmFirstTokenLatencyMs;
 		const firstTokenAt = typeof latency === "number" && Number.isFinite(latency) && latency >= 0 ? Math.min(completedAt, startedAt + Math.round(latency)) : void 0;
 		const step = {
@@ -588,8 +732,13 @@ var KimiWireStats = class {
 			completedAt,
 			...usage === void 0 ? {} : { usage }
 		};
+		if (this.steps.has(uuid)) return;
 		this.steps.set(uuid, step);
-		this.completed.push(step);
+		if (usage !== void 0 && !this.measuredContext) this.contextTokensValue = promptSide(usage);
+		if (usage !== void 0 && !this.emitted.has(uuid)) {
+			this.completed.push(step);
+			this.emitted.add(uuid);
+		}
 	}
 };
 function safeSize(file) {
@@ -738,7 +887,8 @@ function promptUsageReading(response) {
 	if (response.usage != null) {
 		const meta = response._meta;
 		const zcode = metaRecord(meta) ? meta.zcode : void 0;
-		const aggregated = metaRecord(zcode) && metaRecord(zcode.usage) || metaRecord(meta) && metaRecord(meta["minimax-code/turn"]);
+		const calls = (metaRecord(meta) && metaRecord(meta.usage) ? meta.usage : void 0)?.modelCalls ?? (metaRecord(meta) ? meta.modelCalls : void 0);
+		const aggregated = metaRecord(zcode) && metaRecord(zcode.usage) || metaRecord(meta) && metaRecord(meta["minimax-code/turn"]) || typeof calls === "number" && Number.isSafeInteger(calls) && calls > 1;
 		return {
 			usage: response.usage,
 			aggregated
@@ -814,6 +964,10 @@ function echoIssue(options, id, value) {
 function detailOf(error) {
 	const message = error instanceof Error ? error.message : String(error);
 	return message.length <= MAX_DETAIL_CHARS ? message : `${message.slice(0, MAX_DETAIL_CHARS - 1)}…`;
+}
+/** Whether Kimi rejected a prompt because a notification/background turn still owns the session. */
+function busyTurnError(error) {
+	return /another turn is already in progress/iu.test(detailOf(error));
 }
 /** Exit facts as a short phrase. */
 function exitText(outcome) {
@@ -1640,24 +1794,28 @@ async function openAcpConversation(spec, request) {
 	const compact = () => control(async () => {
 		const tracker = spec.wireStats === true && sessionId !== void 0 ? wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId) : void 0;
 		tracker?.beginTurn();
-		if ((await agent.request(methods.agent.session.prompt, {
-			sessionId: externalSessionId,
-			prompt: [{
-				type: "text",
-				text: "/compact"
-			}]
-		})).stopReason !== "end_turn") throw new Error("会话压缩未完成");
-		if (tracker !== void 0) try {
-			const deadline = Date.now() + 800;
-			tracker.drainNew();
-			while (tracker.contextTokens === void 0 && Date.now() < deadline) {
-				await new Promise((resolve) => setTimeout(resolve, 40));
+		try {
+			if ((await agent.request(methods.agent.session.prompt, {
+				sessionId: externalSessionId,
+				prompt: [{
+					type: "text",
+					text: "/compact"
+				}]
+			})).stopReason !== "end_turn") throw new Error("会话压缩未完成");
+			if (tracker !== void 0) try {
+				const deadline = Date.now() + 800;
 				tracker.drainNew();
+				while (tracker.contextTokens === void 0 && Date.now() < deadline) {
+					await new Promise((resolve) => setTimeout(resolve, 40));
+					tracker.drainNew();
+				}
+				const usage = tracker.summary().lastUsage;
+				if (usage !== void 0) lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+			} catch (error) {
+				spec.warn(`${spec.displayName} compact wire statistics collection failed`, error);
 			}
-			const usage = tracker.summary().lastUsage;
-			if (usage !== void 0) lastPromptUsed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-		} catch (error) {
-			spec.warn(`${spec.displayName} compact wire statistics collection failed`, error);
+		} finally {
+			tracker?.endTurn();
 		}
 	});
 	const setMode = async (value) => {
@@ -1723,6 +1881,7 @@ async function openAcpConversation(spec, request) {
 			const cancelled = Promise.withResolvers();
 			let timer;
 			let wireTimer;
+			let trackerActive = false;
 			let listening = false;
 			const onAbort = () => {
 				agent.notify(methods.agent.session.cancel, { sessionId: externalSessionId }).catch((error) => {
@@ -1733,9 +1892,23 @@ async function openAcpConversation(spec, request) {
 				}, spec.cancelGraceMs);
 			};
 			try {
-				active = { request: turn };
 				const tracker = spec.wireStats === true && sessionId !== void 0 ? wireStats ??= new KimiWireStats(spec.wireStatsHomeDir ?? KimiWireStats.defaultHomeDir(), sessionId) : void 0;
+				if (tracker !== void 0) {
+					const idle = await tracker.waitForIdle({
+						timeoutMs: spec.wireBackgroundWaitMs ?? 30 * 6e4,
+						intervalMs: spec.wireBackgroundPollMs ?? 100,
+						signal: turn.signal
+					});
+					if (turn.signal.aborted) return { kind: "cancelled" };
+					if (!idle) return {
+						kind: "failed",
+						code: "HARNESS_ENGINE_TURN_FAILED",
+						message: `${spec.displayName} is still processing a background task; wait for it to finish, then send the message again.`
+					};
+				}
 				tracker?.beginTurn();
+				trackerActive = tracker !== void 0;
+				active = { request: turn };
 				const blocks = [];
 				const brief = pendingInstructions;
 				if (brief !== void 0) blocks.push({
@@ -1765,10 +1938,30 @@ async function openAcpConversation(spec, request) {
 						data: Buffer.from(image.data).toString("base64")
 					});
 				}
-				const prompt = agent.request(methods.agent.session.prompt, {
+				const requestPrompt = () => agent.request(methods.agent.session.prompt, {
 					sessionId: externalSessionId,
 					prompt: blocks
 				});
+				const prompt = (async () => {
+					for (let attempt = 0;; attempt += 1) try {
+						return await requestPrompt();
+					} catch (error) {
+						if (attempt >= 2 || tracker === void 0 || turn.signal.aborted || !busyTurnError(error)) throw error;
+						const previous = active;
+						active = void 0;
+						let idle = false;
+						try {
+							idle = await tracker.waitForIdle({
+								timeoutMs: spec.wireBackgroundWaitMs ?? 30 * 6e4,
+								intervalMs: spec.wireBackgroundPollMs ?? 100,
+								signal: turn.signal
+							});
+						} finally {
+							if (!turn.signal.aborted) active = previous;
+						}
+						if (!idle || turn.signal.aborted) throw error;
+					}
+				})();
 				if (brief !== void 0) pendingInstructions = void 0;
 				turn.delivered();
 				turn.signal.addEventListener("abort", onAbort, { once: true });
@@ -1886,6 +2079,7 @@ async function openAcpConversation(spec, request) {
 				clearNarrativeState(turn);
 				if (timer !== void 0) clearTimeout(timer);
 				if (wireTimer !== void 0) clearInterval(wireTimer);
+				if (trackerActive) wireStats?.endTurn();
 				if (listening) turn.signal.removeEventListener("abort", onAbort);
 			}
 		}
