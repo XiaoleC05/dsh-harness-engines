@@ -237,6 +237,9 @@
         modelsFromAcpConfigOptions: true
         # Re-probe the live catalog whenever the Kimi CLI config changes (cc-switch rewrites it on provider switches).
         modelCatalogWatchFile: 'D:/01_DevTools/kimi-data/config.toml'
+        # config.toml also carries a duplicate `kimi` provider entry (same endpoint and key) whose model advertises
+        # only an on/off thinking toggle. Hide it so the route keeps the moonshot-cn row with real effort levels.
+        unavailableModels: ['kimi/kimi-k3.2-flash']
         routes:
           kimi-code:
             displayName: Kimi Code
