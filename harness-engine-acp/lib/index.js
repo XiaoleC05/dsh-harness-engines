@@ -1921,6 +1921,16 @@ function selectChoices(option) {
 	return choices;
 }
 /**
+* Read effort values from a thought_level selector. Kimi Code can carry a previous on/off toggle's `on` value into
+* a concrete effort selector right after switching models (e.g. `[low, high, max, on]`); drop that transient boolean
+* when concrete levels exist, while keeping genuine on/off-only toggles intact.
+*/
+function effortValues(option) {
+	const values = [...new Set(selectChoices(option).map((choice) => choice.value))];
+	if (values.every((value) => value === "on" || value === "off")) return values;
+	return values.filter((value) => value !== "on");
+}
+/**
 * Extract the reasoning efforts an ACP `configOptions` snapshot observed for its currently selected model. These
 * adapters only report thought levels for the selected row, so engines probe each configured model once and merge the
 * observed vocabularies back into the rest of the filtered catalog.
@@ -1936,7 +1946,7 @@ function acpObservedReasoning(value, options = {}) {
 	const id = modelOption === void 0 ? void 0 : text(modelOption.currentValue);
 	if (id === void 0) return void 0;
 	const effortOption = options.effortOptionId === void 0 ? declared.find((option) => option.category === "thought_level") : declared.find((option) => option.id === options.effortOptionId);
-	const efforts = [...new Set(selectChoices(effortOption).map((choice) => choice.value))];
+	const efforts = effortValues(effortOption);
 	if (efforts.length === 0) return {
 		id,
 		efforts: []
@@ -1982,7 +1992,7 @@ function acpModelsFromConfigOptions(options, fallback, catalogOptions) {
 	const policy = fallback.find((model) => model.default === true) ?? fallback[0];
 	const current = modelOption === void 0 ? void 0 : text(modelOption.currentValue);
 	const effortOption = catalogOptions.effortOptionId === void 0 ? declared.find((option) => option.category === "thought_level") : declared.find((option) => option.id === catalogOptions.effortOptionId);
-	const observedEfforts = [...new Set(selectChoices(effortOption).map((choice) => choice.value))];
+	const observedEfforts = effortValues(effortOption);
 	const observedDefault = text(effortOption?.currentValue);
 	const rows = [];
 	const seen = /* @__PURE__ */ new Set();
@@ -1992,7 +2002,7 @@ function acpModelsFromConfigOptions(options, fallback, catalogOptions) {
 		const known = fallback.find((model) => model.id === choice.value);
 		const observed = choice.value === current && observedEfforts.length > 0;
 		const efforts = observed ? observedEfforts : [...known?.efforts ?? []];
-		const preferredEffort = observed ? observedDefault ?? known?.defaultEffort : known?.defaultEffort;
+		const preferredEffort = observed && observedDefault !== void 0 && efforts.includes(observedDefault) ? observedDefault : known?.defaultEffort;
 		const defaultEffort = preferredEffort !== void 0 && efforts.includes(preferredEffort) ? preferredEffort : void 0;
 		const contextWindow = known?.contextWindow ?? policy?.contextWindow;
 		rows.push({

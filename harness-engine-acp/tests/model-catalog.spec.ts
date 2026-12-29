@@ -276,6 +276,29 @@ describe('ACP session model catalog', () => {
     expect(rows?.[1]).toMatchObject({ default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'high', contextWindow: 1_048_576, inputModalities: ['text', 'image'] })
   })
 
+  it('drops the transient boolean "on" from Kimi concrete effort options after switching models', () => {
+    const fallback = [
+      { id: 'moonshot-cn/kimi-k3.2-flash', default: true, efforts: ['low', 'high', 'max'], defaultEffort: 'max' },
+    ]
+    const snapshot = (options: string[], currentValue: string) => ({ configOptions: [
+      { type: 'select', id: 'model', category: 'model', currentValue: 'moonshot-cn/kimi-k3.2-flash', options: [
+        { value: 'moonshot-cn/kimi-k3.2-flash', name: 'kimi-k3.2-flash' },
+      ] },
+      { type: 'select', id: 'thinking', category: 'thought_level', currentValue, options: options.map(value => ({ value, name: value })) },
+    ] })
+    const rows = acpModelsFromSession(snapshot(['low', 'high', 'max', 'on'], 'on'), fallback, { effortOptionId: 'thinking' })
+    expect(rows?.[0]).toMatchObject({ efforts: ['low', 'high', 'max'], defaultEffort: 'max' })
+    expect(acpObservedReasoning(snapshot(['low', 'high', 'max', 'on'], 'on'), { effortOptionId: 'thinking' }))
+      .toEqual({ id: 'moonshot-cn/kimi-k3.2-flash', efforts: ['low', 'high', 'max'] })
+
+    const noFallbackDefault = acpModelsFromSession(snapshot(['low', 'high', 'max', 'on'], 'on'), [{ id: 'moonshot-cn/kimi-k3.2-flash', default: true, efforts: ['low', 'high', 'max'] }], { effortOptionId: 'thinking' })
+    expect(noFallbackDefault?.[0]?.efforts).toEqual(['low', 'high', 'max'])
+    expect(noFallbackDefault?.[0]?.defaultEffort).toBeUndefined()
+
+    const toggle = acpModelsFromSession(snapshot(['off', 'on'], 'on'), fallback, { effortOptionId: 'thinking' })
+    expect(toggle?.[0]).toMatchObject({ efforts: ['off', 'on'], defaultEffort: 'on' })
+  })
+
   it('ignores configOptions snapshots without a usable model selector', () => {
     expect(acpModelsFromSession({ configOptions: [{ id: 'mode', type: 'select', options: [{ value: 'build' }] }] }, policy)).toBeUndefined()
     expect(acpModelsFromSession({ configOptions: [{ id: 'model', category: 'model', type: 'select', options: [{ value: '  ' }] }] }, policy)).toBeUndefined()

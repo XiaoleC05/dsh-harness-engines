@@ -383,6 +383,17 @@ function selectChoices(option) {
     return choices;
 }
 /**
+ * Read effort values from a thought_level selector. Kimi Code can carry a previous on/off toggle's `on` value into
+ * a concrete effort selector right after switching models (e.g. `[low, high, max, on]`); drop that transient boolean
+ * when concrete levels exist, while keeping genuine on/off-only toggles intact.
+ */
+function effortValues(option) {
+    const values = [...new Set(selectChoices(option).map(choice => choice.value))];
+    if (values.every(value => value === 'on' || value === 'off'))
+        return values;
+    return values.filter(value => value !== 'on');
+}
+/**
  * Extract the reasoning efforts an ACP `configOptions` snapshot observed for its currently selected model. These
  * adapters only report thought levels for the selected row, so engines probe each configured model once and merge the
  * observed vocabularies back into the rest of the filtered catalog.
@@ -402,7 +413,7 @@ export function acpObservedReasoning(value, options = {}) {
     const effortOption = options.effortOptionId === undefined
         ? declared.find(option => option.category === 'thought_level')
         : declared.find(option => option.id === options.effortOptionId);
-    const efforts = [...new Set(selectChoices(effortOption).map(choice => choice.value))];
+    const efforts = effortValues(effortOption);
     if (efforts.length === 0)
         return { id, efforts: [] };
     const observedDefault = text(effortOption?.currentValue);
@@ -450,7 +461,7 @@ function acpModelsFromConfigOptions(options, fallback, catalogOptions) {
     const effortOption = catalogOptions.effortOptionId === undefined
         ? declared.find(option => option.category === 'thought_level')
         : declared.find(option => option.id === catalogOptions.effortOptionId);
-    const observedEfforts = [...new Set(selectChoices(effortOption).map(choice => choice.value))];
+    const observedEfforts = effortValues(effortOption);
     const observedDefault = text(effortOption?.currentValue);
     const rows = [];
     const seen = new Set();
@@ -462,7 +473,9 @@ function acpModelsFromConfigOptions(options, fallback, catalogOptions) {
         // Effort options follow the selected model: they describe only the row that is current in this snapshot.
         const observed = choice.value === current && observedEfforts.length > 0;
         const efforts = observed ? observedEfforts : [...known?.efforts ?? []];
-        const preferredEffort = observed ? observedDefault ?? known?.defaultEffort : known?.defaultEffort;
+        const preferredEffort = observed && observedDefault !== undefined && efforts.includes(observedDefault)
+            ? observedDefault
+            : known?.defaultEffort;
         const defaultEffort = preferredEffort !== undefined && efforts.includes(preferredEffort) ? preferredEffort : undefined;
         // Context follows the same exact-row-then-default-policy precedence as modalities. ZCode advertises a single
         // shared context window through the route's default row; dropping the policy fallback made every live row windowless.
