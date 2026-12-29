@@ -1297,7 +1297,7 @@ var EngineTurnStream = class {
 				this.applyTool(this.current, event);
 				return;
 			case "usage":
-				this.current.usage = event.usage;
+				if (event.usage !== void 0) this.current.usage = event.usage;
 				return;
 			case "step":
 				if (this.current.usage === void 0 && event.usage !== void 0) this.current.usage = event.usage;
@@ -1334,7 +1334,7 @@ var EngineTurnStream = class {
 				return;
 			}
 			case "usage":
-				this.current.usage = event.usage;
+				if (event.usage !== void 0) this.current.usage = event.usage;
 				return;
 			case "step": {
 				const round = this.current;
@@ -2959,7 +2959,9 @@ var EngineRoute = class {
 		const { childCount, subagents, contextWindow: reportedWindow, contextUsed, mode, modes, plan } = entry.conversation;
 		this.subagentSessions.observe(entry.agent, subagents);
 		const binding = this.records.bindingOf(entry.agent.session);
-		const contextWindow = reportedWindow ?? this.engine.routes[binding?.provider ?? ""]?.models.find((model) => model.id === binding?.model)?.contextWindow;
+		const routeWindow = this.engine.routes[binding?.provider ?? ""]?.models.find((model) => model.id === binding?.model)?.contextWindow;
+		const contextWindow = reportedWindow !== void 0 && routeWindow !== void 0 && contextUsed !== void 0 && contextUsed > reportedWindow && routeWindow > reportedWindow ? routeWindow : reportedWindow ?? routeWindow;
+		const boundedContextUsed = contextUsed !== void 0 && contextWindow !== void 0 && contextUsed > contextWindow ? void 0 : contextUsed;
 		const capabilities = [
 			"steer",
 			"compact",
@@ -2990,7 +2992,7 @@ var EngineRoute = class {
 				...pickSubagent(agent),
 				sessionId: this.subagentSessions.childIdOf(entry.agent.id, agent.id)
 			})) },
-			...contextUsed === void 0 ? {} : { contextUsed },
+			...boundedContextUsed === void 0 ? {} : { contextUsed: boundedContextUsed },
 			...contextWindow === void 0 ? {} : { contextWindow }
 		};
 	}

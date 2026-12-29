@@ -10,18 +10,50 @@ type Pressure = { contextWindow?: number; pressureTokens?: number; projectedToke
 export function contextReadings(
   meter: ObservableSnapshot<Pressure | undefined>, processes: ObservableSnapshot<ProcessSnapshot>,
 ): ObservableSnapshot<Pressure | undefined> {
-  let cached: Pressure | undefined
+  let cachedEngine: { readonly limit: number; readonly used: number } | undefined
+  let cachedEngineValue: Pressure | undefined
+  let cachedBaseSource: Pressure | undefined
+  let cachedBaseWindow: number | undefined
+  let cachedBaseValue: Pressure | undefined
+
+  const validWindow = (value: number | undefined): value is number =>
+    value !== undefined && Number.isSafeInteger(value) && value >= 1
+
+  /** Keep a host estimate (already provider-anchored) from presenting more tokens than the window can hold. */
+  const boundedBase = (base: Pressure | undefined): Pressure | undefined => {
+    const window = base?.contextWindow
+    if (base === undefined || !validWindow(window)) return base
+    const pressureTokens = base.pressureTokens === undefined ? undefined : Math.min(base.pressureTokens, window)
+    const projectedTokens = base.projectedTokens === undefined ? undefined : Math.min(base.projectedTokens, window)
+    if (pressureTokens === base.pressureTokens && projectedTokens === base.projectedTokens) return base
+    if (cachedBaseSource !== base || cachedBaseWindow !== window) {
+      cachedBaseSource = base
+      cachedBaseWindow = window
+      cachedBaseValue = {
+        ...base,
+        ...pressureTokens === undefined ? {} : { pressureTokens },
+        ...projectedTokens === undefined ? {} : { projectedTokens },
+      }
+    }
+    return cachedBaseValue
+  }
+
   return {
     getSnapshot() {
       const base = meter.getSnapshot()
       const engine = processes.getSnapshot().engine
       const used = engine?.contextUsed
       const limit = engine?.contextWindow ?? base?.contextWindow
-      if (used === undefined || !Number.isSafeInteger(used) || used < 0 || !limit || !Number.isSafeInteger(limit) || limit < 1) return base
-      if (cached?.contextWindow !== limit || cached.projectedTokens !== used) {
-        cached = { contextWindow: limit, pressureTokens: used, projectedTokens: used }
+      // A provider/engine reading above its own window is untrustworthy (typically a whole-turn sum). Fall back to
+      // the bounded host estimate rather than mirroring an over-limit number into the meter.
+      if (used !== undefined && Number.isSafeInteger(used) && used >= 0 && validWindow(limit) && used <= limit) {
+        if (cachedEngine?.limit !== limit || cachedEngine.used !== used) {
+          cachedEngine = { limit, used }
+          cachedEngineValue = { contextWindow: limit, pressureTokens: used, projectedTokens: used }
+        }
+        return cachedEngineValue
       }
-      return cached
+      return boundedBase(base)
     },
     subscribe(change) {
       const offMeter = meter.subscribe(change)

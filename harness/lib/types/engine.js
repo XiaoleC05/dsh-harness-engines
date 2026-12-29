@@ -191,7 +191,18 @@ export class EngineRoute {
         // Durable read-only children are created lazily for reported engine subagents; status never waits on I/O.
         this.subagentSessions.observe(entry.agent, subagents);
         const binding = this.records.bindingOf(entry.agent.session);
-        const contextWindow = reportedWindow ?? this.engine.routes[binding?.provider ?? '']?.models.find(model => model.id === binding?.model)?.contextWindow;
+        const routeWindow = this.engine.routes[binding?.provider ?? '']?.models.find(model => model.id === binding?.model)?.contextWindow;
+        // A reported placeholder can be smaller than a configured route window. When the measured occupancy already
+        // exceeds that reported size, trust the wider configured window instead of discarding a valid reading.
+        const contextWindow = reportedWindow !== undefined && routeWindow !== undefined
+            && contextUsed !== undefined && contextUsed > reportedWindow && routeWindow > reportedWindow
+            ? routeWindow
+            : reportedWindow ?? routeWindow;
+        // An occupancy reading cannot exceed the effective context window. Keep the window and omit an impossible
+        // numerator so the meter falls back to bounded data instead of showing values such as 3.2M / 1M.
+        const boundedContextUsed = contextUsed !== undefined && contextWindow !== undefined && contextUsed > contextWindow
+            ? undefined
+            : contextUsed;
         const capabilities = ['steer', 'compact', 'setMode'].filter(key => typeof entry.conversation[key] === 'function');
         const busy = this.active.has(entry.agent);
         const info = this.turnInfo.get(entry.agent.id);
@@ -220,7 +231,7 @@ export class EngineRoute {
                     sessionId: this.subagentSessions.childIdOf(entry.agent.id, agent.id),
                 })),
             },
-            ...contextUsed === undefined ? {} : { contextUsed },
+            ...boundedContextUsed === undefined ? {} : { contextUsed: boundedContextUsed },
             ...contextWindow === undefined ? {} : { contextWindow },
         };
     }

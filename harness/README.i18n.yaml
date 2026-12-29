@@ -1,43 +1,55 @@
 # Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
-#   pnpm run verify-translation-pairing --write ../../05_Code/dsh-harness-engines/harness/README.md
+#   pnpm run verify-translation-pairing --write harness/README.md
 /:
-  en: 7c7ba245a2ad0b37
-  zh: 7a8621117c8ace85
+  en: cb3f91d54eee30e5
+  zh: cb3f91d54eee30e5
+/description-per-session-harness-binding-for-users-and-maintainers-who-run-several-harness-and-model-combinations-side-by-side-each-session-keeps-the-engine-and-model-it-started-with-and-external-agent-engines-answer-their-sessions-model-steps-kind-package-reference:
+  en: 980fe8782d58f7f1
+  zh: 482a2ea79ef1cb54
 /dsh-harness:
-  en: ef46997f93b091bc
-  zh: a7e712bd5aaa9fc1
+  en: 7d9c0d9564a71e44
+  zh: 8b43ed5ed32431bd
 /dsh-harness/summary:
-  en: 190008c97c6bb35c
-  zh: 531126a364836d6d
+  en: fefcfb1230617d46
+  zh: 83dc226b514d75db
 /dsh-harness/table-of-contents:
-  en: d152484eb41ac6b4
-  zh: 09388d293f9be9cb
+  en: eb6ed279e78f8b65
+  zh: 5583226de8ecca29
 /dsh-harness/use-this-package:
-  en: 8f8f40a18951b0b7
-  zh: d5f3322a876dcfd7
+  en: c0543948cf0863a3
+  zh: 1c2e189588068007
+/dsh-harness/use-this-package/skills-and-mcp-policy:
+  en: fc83c6730932fc00
+  zh: 50817d0f6e777450
 /dsh-harness/use-this-package/choosing-a-harness-and-a-model:
-  en: 6e78bc690e1c1a88
-  zh: fa3304c546d19eed
+  en: 26aff727fb4f55bd
+  zh: 99043eee3a4e89ab
+/dsh-harness/use-this-package/engine-center:
+  en: c476d052fb728727
+  zh: bedb30b500fb7c6a
+/dsh-harness/use-this-package/new-session-defaults:
+  en: e4cef958c577ff2a
+  zh: fdc1356533457de9
 /dsh-harness/use-this-package/binding-and-the-lock:
-  en: d39789809a6e9832
-  zh: 24fabe86586499b9
+  en: ab4b3bae0b862b71
+  zh: bdb258860ef3f65f
 /dsh-harness/use-this-package/engines:
-  en: 88e23d23bc5f4d44
-  zh: a2db1534988f4d0a
+  en: 941dd5b5f481a846
+  zh: d314e4cede75df8e
 /dsh-harness/use-this-package/plugin-tools-inside-engine-sessions:
-  en: f6b7551dc0ae3fb2
-  zh: 591e7fbaf7be5f4d
+  en: e56b6188785a084f
+  zh: 35908f1da76c80ae
 /dsh-harness/use-this-package/failure-and-recovery:
-  en: 32099eaddb3bc1f8
-  zh: a267878de92e9fe9
+  en: 9c53ea4bf53cc4f2
+  zh: 96ea1cf06d3eecc3
 /dsh-harness/understand-the-implementation:
-  en: 42b15ac6321706aa
-  zh: 4ed0861911abaf5d
+  en: 57e15589824b2668
+  zh: 95f76747d673491d
 /dsh-harness/understand-the-implementation/source-map:
-  en: 14ac4e33c44373f3
-  zh: f291200714393274
+  en: ad58299859f596dd
+  zh: 3db52cc1958cfbca
 /dsh-harness/understand-the-implementation/records-and-projections:
   en: 03f886e211063ac6
   zh: eb1ab1b9adc4bda6
@@ -45,8 +57,8 @@
   en: 04157fc419fc897f
   zh: 047fc01bb03ebc73
 /dsh-harness/further-exploration:
-  en: a80cdfb941dbd1b5
-  zh: 91ad5f07efa8eede
+  en: b4b3f722264b97d9
+  zh: c66bbcda6966a5c7
 /dsh-harness/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -66,8 +78,8 @@
   en: adc6c638af7b0d1e
   zh: c0f5476da372a584
 /dsh-harness/model-experience/engine-turn-input/what-the-model-sees:
-  en: 03fc40eb5e3aff6b
-  zh: 8290e03019d63b8d
+  en: 458b0cd3aecd4504
+  zh: 89078bf8ad3c2b92
 /dsh-harness/model-experience/engine-turn-input/token-effect:
   en: 6259f83e93c3e8a4
   zh: ea90648c0885836a
@@ -75,8 +87,8 @@
   en: 37b7cce78179c9cf
   zh: d7629271b177e867
 /dsh-harness/known-limitations-and-deferred-work:
-  en: a3de2c00bd0c2089
-  zh: eae9d558ef990f4b
+  en: 4349e4ac61dc3eba
+  zh: 371741bfb1ed59fa
 /dsh-harness/known-limitations-and-deferred-work/dev-note:
-  en: b30e03f463dadc7a
-  zh: 5b26b404c2140314
+  en: 170e5a88ca0366aa
+  zh: e9de7418097d4491

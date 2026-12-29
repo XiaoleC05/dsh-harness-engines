@@ -80,7 +80,7 @@ Skills 控制台写出不含密钥的 `catalog.json` 快照。文件存在时，
 
 CC Switch 供应商条目除向后兼容的 `engine`、`name`、`current` 外，还携带稳定的 `id` 与 `appType`。当前项按映射应用分别判定：`codex`、`claude`、`agy`、`grokbuild` 分别对应引擎 id `codex`、`claude-code`、`antigravity`、`grok-build`；另有 `opencode`、`omp`、`kimi`、`mcode` 映射。只有 `opencode` 有设置指针（`settings.currentProviderOpencode`）；`omp`、`kimi`、`mcode` 没有设置指针，只能依靠唯一的 `is_current = 1` 行。带指针的映射中有效 provider id 优先，否则只在 `is_current = 1` 唯一时成为当前。设置指向不存在的 id、存在多个 `is_current` 行或选择为空时，不会标记任何当前项，也不会猜测第一行。这些 CC Switch 映射本身不新增假模型；OpenCode、Oh My Pi 与 MiniMax Code 的运行行分别由 bundle 的 `harness-engine-opencode`、`harness-engine-oh-my-pi` 与 `harness-engine-minimax-code` 提供。`settings_config`、`meta` 与凭据不会跨出边界；`switchEnvironment` 仍只支持 Codex 与 Claude，并按唯一供应商名称匹配。
 
-对话输入框右下角会在数据可用时显示上下文用量和上限，悬停数字可查看剩余量，宿主提供明细时可点击占用环展开。外部引擎进程状态读取失败期间沿用最近有效占用，避免读数突然消失。
+对话输入框右下角会在数据可用时显示上下文用量和上限（不超过有效窗口），悬停数字可查看剩余量，宿主提供明细时可点击占用环展开。外部引擎进程状态读取失败期间沿用最近有效占用，避免读数突然消失。
 
 输入框下方的性能与用量栏对绑定外部引擎的会话同样生效。宿主原生的一步包住整个引擎轮次，Harness 因此另写 `plugin:harness/step` 记录适配器上报的每个内部模型请求（起止、首 token 与 usage），并用 `harnessStats` 投影汇总轮次、步骤、模型耗时、tok/s、token 总量与缓存命中；客户端只在该会话读取 `sessionStats`/`tokenUsage` 时改用这份视图，工具耗时继续取宿主，组件与对话框仍是 DSH 原生 StatsPills。每完成一次内部模型请求，读数即更新。升级前已落盘的旧轮次没有逐请求明细，新统计从升级后的模型请求开始累计。
 
@@ -95,7 +95,7 @@ CC Switch 供应商条目除向后兼容的 `engine`、`name`、`current` 外，
 - 每个会话一个对话：在第一个步骤打开，并一直复用，直到会话的 Agent 离开、空闲超时释放它或其进程结束。之后的步骤用 `request.resume` 重新打开已记录的对话。
 - 同一会话中的轮次依次执行。每轮按消息顺序接收上次送达后的用户文本、文件句柄和受支持的图片。运行时快照与通知留在宿主中。
 - 引擎的正文与推理以原生块流入助手消息。引擎自己执行的工具实时记录为 `tool/call` 与 `tool/result`，由 DSH 原生工具卡渲染，状态为「工具调用」而不是回答文本或推理行；它们不进入模型工具列表，因此宿主不会重复执行。经回环 MCP 桥执行的 `dsh.*` 工具保留原名和原生卡片，不重复记录。
-- 上下文占用取最近一次模型请求的输入侧（未缓存输入 + 缓存读取 + 缓存写入），不含尚未进入下一次请求的输出；单轮累计计费另计。若引擎只给出多调用轮次的累计值，该值只记入计费，不冒充最近一次占用，由宿主按会话估算补位。容量优先取引擎上报的有效窗口，否则取路由配置。
+- 上下文占用取最近一次模型请求的输入侧（未缓存输入 + 缓存读取 + 缓存写入），不含尚未进入下一次请求的输出；单轮累计计费另计。若引擎只给出多调用轮次的累计值，该值只记入计费，不冒充最近一次占用，由宿主按会话估算补位。容量优先取引擎上报的有效窗口，否则取路由配置；当配置窗口比过期上报窗口更宽且实测占用超过上报值时，采用配置窗口。超过有效窗口的占用不再写入进程状态，客户端上下文表也会把引擎读数与宿主估算限制在窗口内，不再显示 3.2M / 1M 一类超限值。仅带整轮计费而不带单次 usage 的 usage 事件会保留同轮已落定的最近一次单次占用。
 - 引擎路由从不重试失败的请求，因为重试会重新发送引擎可能已经执行过的输入。
 - 辅助请求（如会话标题、压缩、时间线或插件的 `pro-prompt`）与没有存活会话的一次性模型调用不启动引擎对话。显式 `auxiliaryRoute` 优先；否则依次使用 `enginePreferences` 中 `deepseek-harness` 的已保存原生 `preferred` 模型、`nativeDefault`、宿主 `agentDefaultModel` 当前默认模型、目录中第一个不属于外部引擎的原生模型，并核对候选的提供方与模型仍在目录中。请求保留系统提示、消息、采样参数、工具、取消信号、`sessionId` 与 `purpose`，只移除外部引擎的 `reasoningEffort`。没有任何可用原生路由时以 `HARNESS_AUXILIARY_UNAVAILABLE` 失败。显式辅助路由不得指向自己或经其他引擎成环。
 - 已绑定会话的外部引擎轮次开始前，路由读取 Host 可选的只读回答模式服务（`ctx.get('answerMode').effectiveMode(agent)`）。服务报告 `chat` 或 `plan`，或状态缺失/不可读时，该步骤以 `HARNESS_ANSWER_MODE_RESTRICTED` 失败关闭：不启动新进程、不运行已缓存对话，并丢弃该会话已有的对话，后续轮次无法复用旧权限。没有该服务时保持原行为；`agent` 与 `debug` 保持现有权限预设与引擎行为。

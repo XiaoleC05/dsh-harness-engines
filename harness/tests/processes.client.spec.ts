@@ -36,6 +36,30 @@ it('updates the native DSH meter after compaction without rewriting usage and ke
   expect(update).toHaveBeenCalledTimes(4)
 })
 
+it('never presents an external reading or host estimate above its context window', () => {
+  const meter = createSnapshotStore({ contextWindow: 1_000_000, pressureTokens: 800_000, projectedTokens: 3_200_000 })
+  const overLimit = { engine: 'Pi', busy: false, children: 0, contextUsed: 3_200_000, contextWindow: 1_000_000 }
+  const live = createSnapshotStore<ProcessSnapshot>(idle)
+  const readings = contextReadings(meter, live)
+
+  // With no live engine the host surface estimate is bounded to the window as a final display guard.
+  expect(readings.getSnapshot()).toMatchObject({ contextWindow: 1_000_000, pressureTokens: 800_000, projectedTokens: 1_000_000 })
+  expect(readings.getSnapshot()).toBe(readings.getSnapshot())
+
+  // An engine numerator above its own window is rejected; the bounded host estimate is used instead.
+  live.set({ engine: overLimit, status: 'ready', error: null, updatedAt: 1, retrying: false })
+  expect(readings.getSnapshot()).toMatchObject({ contextWindow: 1_000_000, projectedTokens: 1_000_000 })
+
+  // A valid engine reading still replaces the host estimate and preserves its exact values.
+  live.set({ engine: { ...overLimit, contextUsed: 450_000 }, status: 'ready', error: null, updatedAt: 2, retrying: false })
+  expect(readings.getSnapshot()).toEqual({ contextWindow: 1_000_000, pressureTokens: 450_000, projectedTokens: 450_000 })
+
+  // A lower valid limit bounds an over-limit host projection relative to that limit too.
+  meter.set({ contextWindow: 200_000, pressureTokens: 150_000, projectedTokens: 400_000 })
+  live.set(idle)
+  expect(readings.getSnapshot()).toMatchObject({ contextWindow: 200_000, pressureTokens: 150_000, projectedTokens: 200_000 })
+})
+
 afterEach(() => {
   vi.restoreAllMocks()
   vi.useRealTimers()

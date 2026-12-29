@@ -716,6 +716,38 @@ describe('harness engines', () => {
     expect(ctx.harness.processStatus('other-session')).toBeNull()
   })
 
+  it('omits impossible process occupancy and trusts a wider configured window', async () => {
+    const { ctx, log } = await harness()
+    const agent = await agentOn(ctx, 'engine-context-bounds', 'harness-fake', 'fake', 'm2')
+    await send(agent, 'hello')
+    Object.assign(log.conversations[0]!, { contextWindow: 128_000, contextUsed: 200_000 })
+    expect(ctx.harness.processStatus(agent.id)).toMatchObject({ contextWindow: 256_000, contextUsed: 200_000 })
+    Object.assign(log.conversations[0]!, { contextUsed: 600_000 })
+    const status = ctx.harness.processStatus(agent.id)
+    expect(status?.contextWindow).toBe(256_000)
+    expect(status?.contextUsed).toBeUndefined()
+  })
+
+  it('keeps the last single-request usage when a billing-only usage event settles the round', async () => {
+    const { ctx, log } = await harness()
+    log.turnScript = async ({ emit }) => {
+      emit({ kind: 'step', startedAt: 100, firstTokenAt: 120, completedAt: 150, usage: {
+        inputTokens: 600, outputTokens: 50, cacheReadTokens: 300, cacheWriteTokens: 10, totalTokens: 960,
+      } })
+      emit({ kind: 'usage', turnUsage: {
+        inputTokens: 600, outputTokens: 50, cacheReadTokens: 300, cacheWriteTokens: 10, totalTokens: 960,
+      } })
+      emit({ kind: 'text', text: 'done' })
+      return { kind: 'completed' }
+    }
+    const agent = await agentOn(ctx, 'engine-billing-only-usage', 'harness-fake', 'fake', 'm1')
+    await send(agent, 'usage')
+    const messages = await events(agent, 'assistant/message')
+    expect(messages.at(-1)?.data.usage).toMatchObject({
+      inputTokens: 600, outputTokens: 50, cacheReadTokens: 300, cacheWriteTokens: 10, totalTokens: 960,
+    })
+  })
+
   it('runs every step as a turn of one persistent conversation and sends only new input', async () => {
     const { ctx, log } = await harness()
     const agent = await agentOn(ctx, 'engine-1', 'harness-fake', 'fake', 'm1')

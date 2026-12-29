@@ -222,7 +222,10 @@ export class EngineTurnStream {
                     this.applyTool(this.current, event);
                     return;
                 case 'usage':
-                    this.current.usage = event.usage;
+                    // A billing-only usage event (turnUsage/turnTotals, no per-request usage) must not erase the last
+                    // single-request reading already settled in this round (for example Pi's agent_settled totals).
+                    if (event.usage !== undefined)
+                        this.current.usage = event.usage;
                     return;
                 case 'step':
                     if (this.current.usage === undefined && event.usage !== undefined)
@@ -296,7 +299,8 @@ export class EngineTurnStream {
                 return;
             }
             case 'usage':
-                this.current.usage = event.usage;
+                if (event.usage !== undefined)
+                    this.current.usage = event.usage;
                 return;
             case 'step': {
                 const round = this.current;
