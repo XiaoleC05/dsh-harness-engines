@@ -255,11 +255,13 @@
                 contextWindow: 1048576
                 inputModalities: [text, image]
                 efforts: [low, high, max]
+                defaultEffort: max
               - id: kimi/kimi-k3.2-flash
                 name: kimi-k3.2-flash
                 contextWindow: 1048576
                 inputModalities: [text, image]
                 efforts: [low, high, max]
+                defaultEffort: max
     - id: harness-engine-zcode
       name: 'dsh-harness-engine-acp'
       config:

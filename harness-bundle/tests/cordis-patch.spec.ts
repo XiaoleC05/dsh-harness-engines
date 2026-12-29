@@ -154,6 +154,8 @@ describe('harness bundle routes', () => {
     ])
     expect([...row.matchAll(/^ {16}contextWindow: (\d+)\s*$/gmu)].map(match => match[1])).toEqual(['1048576', '1048576'])
     expect([...row.matchAll(/^ {16}inputModalities: \[text, image\]\s*$/gmu)]).toHaveLength(2)
+    expect([...row.matchAll(/^ {16}efforts: \[low, high, max\]\s*$/gmu)]).toHaveLength(2)
+    expect([...row.matchAll(/^ {16}defaultEffort: max\s*$/gmu)]).toHaveLength(2)
     expect([...row.matchAll(/^ {16}default: true\s*$/gmu)]).toHaveLength(1)
     expect(row.split(/^ {14}- id: moonshot-cn\/kimi-k3\.2-flash\s*$/mu)[1]!.split(/^ {14}- id: /mu)[0]!)
       .toMatch(/^ {16}default: true\s*$/mu)
