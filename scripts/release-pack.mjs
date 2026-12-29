@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Pack the six GitHub Release tarballs from the repository sources.
+ * Pack the standalone GitHub Release tarball from the repository sources.
  *
  * Usage: node scripts/release-pack.mjs [--out <directory>]
  *
  * The command requires a clean main branch that matches origin/main. It derives
  * the release version from the six package manifests, normalizes workspace
- * dependencies for npm consumers, writes deterministic tarballs, and validates
- * each tarball's layout and manifest before returning.
+ * dependencies for npm consumers, embeds the five member packages inside
+ * dsh-harness-bundle as bundleDependencies, and writes one deterministic tarball.
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -79,7 +79,8 @@ export function normalizeManifest(id, source, version) {
   if (id === 'harness-bundle') {
     const keys = pkg.dependencies === undefined ? [] : Object.keys(pkg.dependencies)
     assert.deepStrictEqual(keys, MEMBERS, 'harness-bundle 的成员依赖顺序与名称不符')
-    pkg.dependencies = Object.fromEntries(MEMBERS.map(name => [name, `file:dsh-harness-release/${name}-${version}.tgz`]))
+    pkg.dependencies = Object.fromEntries(MEMBERS.map(name => [name, version]))
+    pkg.bundleDependencies = [...MEMBERS]
     pkg.peerDependencies = {}
   } else {
     if (pkg.dependencies !== undefined && !isStringMap(pkg.dependencies)) throw new Error(`${id}: dependencies 格式无效`)
@@ -129,8 +130,9 @@ export function validateManifest(id, manifest, version) {
   if (text.includes('workspace:')) throw new Error(`${id}: 产物残留 workspace 协议`)
 
   if (id === 'harness-bundle') {
-    const expectedDeps = Object.fromEntries(MEMBERS.map(name => [name, `file:dsh-harness-release/${name}-${version}.tgz`]))
-    assert.deepStrictEqual(manifest.dependencies, expectedDeps, 'harness-bundle: dependencies 必须指向五个成员 tgz')
+    const expectedDeps = Object.fromEntries(MEMBERS.map(name => [name, version]))
+    assert.deepStrictEqual(manifest.dependencies, expectedDeps, 'harness-bundle: dependencies 必须为五个成员的精确版本')
+    assert.deepStrictEqual(manifest.bundleDependencies, [...MEMBERS], 'harness-bundle: bundleDependencies 必须列出五个成员')
     assert.deepStrictEqual(manifest.peerDependencies, {}, 'harness-bundle: peerDependencies 必须为空')
     return
   }
@@ -253,12 +255,23 @@ function readTar(tar) {
   return entries
 }
 
-function expectedPaths(files) {
-  const paths = new Set(['package/', 'package/package.json'])
-  for (const rel of files) {
-    const parts = `package/${rel}`.split('/')
-    for (let index = 1; index < parts.length; index += 1) paths.add(`${parts.slice(0, index).join('/')}/`)
-    paths.add(`package/${rel}`)
+function expectedTreePaths(units) {
+  const paths = new Set()
+  for (const unit of units) {
+    const addDir = path => {
+      if (paths.has(path)) return
+      const parent = path.slice(0, -1)
+      const slash = parent.lastIndexOf('/')
+      if (slash >= 0) addDir(`${parent.slice(0, slash + 1)}`)
+      paths.add(path)
+    }
+    addDir(`${unit.prefix}/`)
+    paths.add(`${unit.prefix}/package.json`)
+    for (const rel of unit.files) {
+      const parts = `${unit.prefix}/${rel}`.split('/')
+      for (let index = 1; index < parts.length; index += 1) addDir(`${parts.slice(0, index).join('/')}/`)
+      paths.add(`${unit.prefix}/${rel}`)
+    }
   }
   return [...paths].sort()
 }
@@ -286,23 +299,25 @@ export function selectPackageFiles(id, tracked) {
   }).sort()
 }
 
-/** @param {string} repo @param {string} id @param {string[]} files @param {Record<string, any>} manifest */
-function createPackageArchive(repo, id, files, manifest) {
+function createBundleArchive(repo, units) {
   const entries = new Map()
   const addDir = path => { if (!entries.has(path)) entries.set(path, { path, directory: true, data: Buffer.alloc(0) }) }
   const addFile = (path, data) => {
     if (entries.has(path)) throw new Error(`重复文件: ${path}`)
     entries.set(path, { path, directory: false, data })
   }
-  addDir('package/')
-  addFile('package/package.json', Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, 'utf8'))
-  for (const rel of files) {
-    if (rel.startsWith('/') || rel.includes('..') || rel.includes('\\')) throw new Error(`非法包内路径: ${rel}`)
-    const parts = `package/${rel}`.split('/')
-    for (let index = 1; index < parts.length; index += 1) addDir(`${parts.slice(0, index).join('/')}/`)
-    const source = join(repo, id, rel)
-    if (!existsSync(source)) throw new Error(`${id}: 缺少文件 ${rel}`)
-    addFile(`package/${rel}`, readFileSync(source))
+  for (const unit of units) {
+    const parts0 = `${unit.prefix}/package.json`.split('/')
+    for (let index = 1; index < parts0.length; index += 1) addDir(`${parts0.slice(0, index).join('/')}/`)
+    addFile(`${unit.prefix}/package.json`, Buffer.from(`${JSON.stringify(unit.manifest, null, 2)}\n`, 'utf8'))
+    for (const rel of unit.files) {
+      if (rel.startsWith('/') || rel.includes('..') || rel.includes('\\')) throw new Error(`非法包内路径: ${rel}`)
+      const parts = `${unit.prefix}/${rel}`.split('/')
+      for (let index = 1; index < parts.length; index += 1) addDir(`${parts.slice(0, index).join('/')}/`)
+      const source = join(repo, unit.id, rel)
+      if (!existsSync(source)) throw new Error(`${unit.id}: 缺少文件 ${rel}`)
+      addFile(`${unit.prefix}/${rel}`, readFileSync(source))
+    }
   }
   const sorted = [...entries.values()].sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
   const tar = buildTar(sorted)
@@ -315,27 +330,29 @@ function createPackageArchive(repo, id, files, manifest) {
   return gzip
 }
 
-function verifyPackageArchive(id, buffer, manifest, files, version) {
+function verifyBundleArchive(buffer, units, version) {
   const entries = readTar(gunzipSync(buffer))
-  const expected = expectedPaths(files)
+  const expected = expectedTreePaths(units)
   const actual = [...entries.keys()].sort()
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     const missing = expected.filter(path => !entries.has(path))
     const extra = actual.filter(path => !expected.includes(path))
-    throw new Error(`${id}: 归档条目与预期不符 missing=${JSON.stringify(missing.slice(0, 8))} extra=${JSON.stringify(extra.slice(0, 8))}`)
+    throw new Error(`归档条目与预期不符 missing=${JSON.stringify(missing.slice(0, 8))} extra=${JSON.stringify(extra.slice(0, 8))}`)
   }
   for (const [path, entry] of entries) {
-    if (!path.startsWith('package/') || path.startsWith('/') || path.includes('../') || path.includes('\\')) throw new Error(`${id}: 非法条目 ${path}`)
+    if (!path.startsWith('package/') || path.startsWith('/') || path.includes('../') || path.includes('\\')) throw new Error(`非法条目 ${path}`)
     if (entry.directory) continue
-    if (/\.(?:map|tsbuildinfo)$|node_modules|\/\.env/u.test(path)) throw new Error(`${id}: 禁止打包条目 ${path}`)
+    if (/\.(?:map|tsbuildinfo)$|\/\.env/u.test(path)) throw new Error(`禁止打包条目 ${path}`)
   }
-  const manifestEntry = entries.get('package/package.json')
-  if (manifestEntry === undefined || manifestEntry.directory) throw new Error(`${id}: 缺少 package/package.json`)
-  const packed = JSON.parse(manifestEntry.data.toString('utf8'))
-  assert.deepStrictEqual(packed, manifest, `${id}: 打包后的 manifest 与预期不一致`)
-  validateManifest(id, packed, version)
+  for (const unit of units) {
+    const manifestEntry = entries.get(`${unit.prefix}/package.json`)
+    if (manifestEntry === undefined || manifestEntry.directory) throw new Error(`缺少 ${unit.prefix}/package.json`)
+    const packed = JSON.parse(manifestEntry.data.toString('utf8'))
+    assert.deepStrictEqual(packed, unit.manifest, `${unit.id}: 打包后的 manifest 与预期不一致`)
+    validateManifest(unit.id, packed, version)
+  }
   const fileEntries = [...entries.values()].filter(entry => !entry.directory).length
-  return { files: fileEntries - 1, entries: entries.size }
+  return { files: fileEntries, entries: entries.size }
 }
 
 /** @param {string} repo @returns {string} */
@@ -349,7 +366,7 @@ export function readReleaseVersion(repo = REPO) {
 }
 
 /**
- * Build and validate all six release tarballs into outDir.
+ * Build and validate the single self-contained release tarball into outDir.
  * @param {{repo?: string, outDir: string, version?: string}} options
  * @returns {{version: string, outDir: string, assets: Array<Record<string, any>>}}
  */
@@ -358,20 +375,21 @@ export function packRelease({ repo = REPO, outDir, version = readReleaseVersion(
   const actualVersion = readReleaseVersion(repo)
   if (actualVersion !== version) throw new Error(`发布版本 ${version} 与包版本 ${actualVersion} 不一致`)
   mkdirSync(outDir, { recursive: true })
-  const assets = []
-  for (const id of PACKAGES) {
+  const units = PACKAGES.map(id => {
     const source = JSON.parse(readFileSync(join(repo, id, 'package.json'), 'utf8'))
     const manifest = normalizeManifest(id, source, version)
     validateManifest(id, manifest, version)
     const files = selectPackageFiles(id, collectTrackedFiles(repo, id))
-    const buffer = createPackageArchive(repo, id, files, manifest)
-    const check = verifyPackageArchive(id, buffer, manifest, files, version)
-    const assetName = `${manifest.name}-${version}.tgz`
-    const path = join(outDir, assetName)
-    writeFileSync(path, buffer)
-    const sha256 = createHash('sha256').update(buffer).digest('hex')
-    assets.push({ id, packageName: manifest.name, assetName, path, size: buffer.length, sha256, ...check, version, engines: manifest.engines, dependencies: manifest.dependencies, peerDependencies: manifest.peerDependencies })
-  }
+    return { id, prefix: id === 'harness-bundle' ? 'package' : `package/node_modules/${manifest.name}`, manifest, files }
+  })
+  const bundleUnit = units[0]
+  const buffer = createBundleArchive(repo, units)
+  const check = verifyBundleArchive(buffer, units, version)
+  const assetName = `${bundleUnit.manifest.name}-${version}.tgz`
+  const path = join(outDir, assetName)
+  writeFileSync(path, buffer)
+  const sha256 = createHash('sha256').update(buffer).digest('hex')
+  const assets = [{ id: 'harness-bundle', packageName: bundleUnit.manifest.name, assetName, path, size: buffer.length, sha256, ...check, version, engines: bundleUnit.manifest.engines, dependencies: bundleUnit.manifest.dependencies, peerDependencies: bundleUnit.manifest.peerDependencies, bundleDependencies: bundleUnit.manifest.bundleDependencies }]
   return { version, outDir, assets }
 }
 

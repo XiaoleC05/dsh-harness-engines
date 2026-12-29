@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { gunzipSync } from 'node:zlib'
 import { join } from 'node:path'
 import { MEMBERS, PACKAGES, RELEASE_ENGINES, REPO, normalizeManifest, packRelease, validateManifest } from './release-pack.mjs'
 
@@ -59,10 +60,11 @@ test('normalizeManifest maps repository members and host packages separately', (
   }
 })
 
-test('normalizeManifest emits relative member tarballs for the bundle', () => {
+test('normalizeManifest pins bundle members to exact versions and declares bundleDependencies', () => {
   const bundle = normalized('harness-bundle')
   assert.deepEqual(Object.keys(bundle.dependencies), MEMBERS)
-  for (const name of MEMBERS) assert.equal(bundle.dependencies[name], `file:dsh-harness-release/${name}-${VERSION}.tgz`)
+  for (const name of MEMBERS) assert.equal(bundle.dependencies[name], VERSION)
+  assert.deepEqual(bundle.bundleDependencies, [...MEMBERS])
   assert.deepEqual(bundle.peerDependencies, {})
   assert.equal(bundle.version, VERSION)
   assert.deepEqual(bundle.engines, RELEASE_ENGINES)
@@ -97,34 +99,31 @@ test('validateManifest rejects host packages resolved to the repository version'
   )
 })
 
-test('packRelease writes six deterministic, normalized tarballs', () => {
+test('packRelease writes one deterministic, self-contained bundle tarball', () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-release-pack-test-'))
   try {
     const first = packRelease({ repo: REPO, outDir: join(root, 'first') })
     const second = packRelease({ repo: REPO, outDir: join(root, 'second') })
     assert.equal(first.version, VERSION)
-    assert.equal(first.assets.length, 6)
-    const expectedNames = MEMBERS.concat('dsh-harness-bundle').map(name => `${name}-${VERSION}.tgz`).sort()
-    assert.deepEqual(first.assets.map(asset => asset.assetName).sort(), expectedNames)
-    assert.deepEqual(readdirSync(join(root, 'first')).sort(), expectedNames)
-    assert.deepEqual(readdirSync(join(root, 'second')).sort(), expectedNames)
-    for (let index = 0; index < first.assets.length; index += 1) {
-      const asset = first.assets[index]
-      assert.equal(asset.size, second.assets[index].size, asset.assetName)
-      assert.equal(asset.sha256, second.assets[index].sha256, `${asset.assetName} 两次打包应字节一致`)
-      assert.match(asset.sha256, /^[0-9a-f]{64}$/u)
-      validateManifest(asset.id, {
-        name: asset.packageName,
-        version: asset.version,
-        engines: asset.engines,
-        dependencies: asset.dependencies,
-        peerDependencies: asset.peerDependencies,
-      }, VERSION)
-      if (asset.id === 'harness-bundle') {
-        assert.deepEqual(asset.peerDependencies, {})
-      } else {
-        for (const name of Object.keys(asset.peerDependencies)) if (name.startsWith('@deepseek-ai/')) assert.ok(!asset.peerDependencies[name].includes(VERSION))
-      }
+    assert.equal(first.assets.length, 1)
+    const expectedNames = [`dsh-harness-bundle-${VERSION}.tgz`]
+    assert.deepEqual(first.assets.map(asset => asset.assetName), expectedNames)
+    assert.deepEqual(readdirSync(join(root, 'first')), expectedNames)
+    assert.deepEqual(readdirSync(join(root, 'second')), expectedNames)
+    const asset = first.assets[0]
+    assert.equal(asset.size, second.assets[0].size, asset.assetName)
+    assert.equal(asset.sha256, second.assets[0].sha256, `${asset.assetName} 两次打包应字节一致`)
+    assert.match(asset.sha256, /^[0-9a-f]{64}$/u)
+    assert.deepEqual(asset.bundleDependencies, [...MEMBERS])
+    assert.deepEqual(asset.peerDependencies, {})
+
+    assert.ok(!JSON.stringify(asset.dependencies).includes('file:'), 'bundle dependencies 不得使用相对 tgz 路径')
+    const tar = gunzipSync(readFileSync(asset.path)).toString('utf8')
+    assert.ok(!tar.includes('dsh-harness-release/dsh-harness'), '归档不得包含外挂成员压缩包路径')
+    for (const id of PACKAGES) {
+      const prefix = id === 'harness-bundle' ? 'package' : `package/node_modules/dsh-${id}`
+      assert.ok(tar.includes(`${prefix}/lib/index.js`), `缺少 ${prefix}/lib/index.js`)
+      assert.ok(tar.includes(`${prefix}/package.json`), `缺少 ${prefix}/package.json`)
     }
   } finally {
     rmSync(root, { recursive: true, force: true })
