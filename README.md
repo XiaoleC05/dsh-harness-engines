@@ -20,17 +20,22 @@
 
 ## 安装与升级
 
-本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.5.1`，必须同时带齐六个资产：
+GitHub Releases（tag `engines-v<version>`，当前 `engines-v0.5.1`）提供**单个自包含组合包** `dsh-harness-bundle-<version>.tgz`。包内通过 `bundleDependencies` 内嵌了 `dsh-harness` 和四个 `dsh-harness-engine-*` 成员包，用户只需安装这一个压缩包。
 
-- `dsh-harness-bundle-0.5.1.tgz`
-- `dsh-harness-0.5.1.tgz`
-- `dsh-harness-engine-acp-0.5.1.tgz`、`dsh-harness-engine-claude-0.5.1.tgz`、`dsh-harness-engine-codex-0.5.1.tgz`、`dsh-harness-engine-pi-0.5.1.tgz`
+要求 DSH `^0.4.0-rc.1`、Node.js ≥22。使用外部引擎前，先安装对应的 CLI 并完成其自身登录。
 
-六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.5.1；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
+```bash
+# DeepSeek Harness 桌面端默认 profile（名为 desktop 时）
+dsh plugin --profile desktop add -w "https://github.com/XiaoleC05/dsh-harness-engines/releases/download/engines-v0.5.1/dsh-harness-bundle-0.5.1.tgz"
+
+# dsh web 用户将 --profile 换成 web（或你的自定义 profile 名）
+```
+
+安装后在插件管理中确认启用 `dsh-harness-bundle`，重启 DSH 使组合补丁生效。发布新版本时安装对应 Release 中的新压缩包。
 
 ## 发布打包
 
-GitHub Release 的六个资产由仓库内脚本从已提交源码生成。发布前在干净、与 `origin/main` 同步的 `main` 上运行：
+GitHub Release 的自包含压缩包由仓库内脚本从已提交源码生成。发布前在干净、与 `origin/main` 同步的 `main` 上运行：
 
 ```powershell
 node scripts/release-pack.mjs --out dist/release
@@ -39,15 +44,15 @@ node --test scripts/release-pack.test.mjs
 
 脚本校验六个包版本一致、`engines` 为 DSH `^0.4.0-rc.1` / Node.js ≥22，并规范化发布 manifest：
 
-- 仓库成员 `dsh-harness`、`dsh-harness-engine-*` 解析为精确的发布版本 `0.5.1`；`harness-bundle` 的五个成员依赖保持 `file:dsh-harness-release/<name>-0.5.1.tgz` 相对路径，`peerDependencies` 为空。
+- `harness-bundle` 的五个成员依赖规范化为精确的发布版本 `0.5.1` 并写入 `bundleDependencies`，`peerDependencies` 为空；五个成员包以各自的规范化 manifest 和发布文件嵌入 `package/node_modules/<包名>/`，其余成员包之间的内部依赖同样解析为精确版本。
 - 宿主包使用宿主运行时范围：`@deepseek-ai/dsh-*` → `^0.4.0-rc.1`、`@deepseek-ai/cordis` → `^4.2.0`、`@deepseek-ai/schemastery` → `^3.20.0`。源 `dependencies` 中以 `workspace:` 声明的宿主包移入 `peerDependencies`，不再从 registry 拉取。
 - 非 workspace 依赖（`zod`、`@modelcontextprotocol/*`、`@agentclientprotocol/sdk` 等）保持原值留在 `dependencies`。
-- 移除 `scripts`、`devDependencies`、`private`、`peerDependenciesMeta`；`lib` 不含 `.map`/`.tsbuildinfo` 文件；打包前校验归档布局与 manifest，不得出现宿主包被解析为仓库版本。
-- 固定归档条目顺序、权限、mtime 与 gzip 头：同一源码重复运行得到相同的六个 SHA-256。
+- 移除 `scripts`、`devDependencies`、`private`、`peerDependenciesMeta`；`lib` 不含 `.map`/`.tsbuildinfo` 文件；打包前校验归档布局与全部内嵌 manifest。
+- 固定归档条目顺序、权限、mtime 与 gzip 头：同一源码重复运行得到相同的 SHA-256。
 
-`dist/` 是本地输出目录（已忽略）；也可把 `--out` 指到临时目录。打包完成后将六个 tgz 上传到 `engines-v<version>` Release。
+`dist/` 是本地输出目录（已忽略）；也可把 `--out` 指到临时目录。打包完成后将生成的 `dsh-harness-bundle-<version>.tgz` 上传到 `engines-v<version>` Release。
 
-六个包均声明 `engines.dsh: ^0.4.0-rc.1`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。GitHub Release 资产由[发布打包](#发布打包)脚本生成；手动排查或升级已有桌面 profile 时使用下方的桌面安装与维护命令。
+六个包均声明 `engines.dsh: ^0.4.0-rc.1`、Node.js ≥22，并各带 MIT [LICENSE](harness-bundle/LICENSE)。GitHub Release 资产由[发布打包](#发布打包)脚本生成；本地开发联调与手动排查桌面 profile 时使用下方的桌面安装与维护命令。
 
 ## 配置
 
@@ -73,23 +78,23 @@ node scripts/desktop.mjs --profile "$env:DSH_PROFILE_DIR" --check
 ```yaml
 - insert:
     - id: harness
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness\lib\index.js'
     - id: harness-engine-antigravity
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-grok-build
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-opencode
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-kimi-code
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-zcode
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-acp\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-acp\lib\index.js'
     - id: harness-engine-claude-code
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-claude\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-claude\lib\index.js'
     - id: harness-engine-codex
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-codex\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-codex\lib\index.js'
     - id: harness-engine-pi
-      name: 'D:\path\dsh-workbench\packages\harness-engines\harness-engine-pi\lib\index.js'
+      name: 'D:\path\dsh-harness-engines\harness-engine-pi\lib\index.js'
 ```
 
 组合包按包名解析同一组引擎。模型路由和 CLI 配置见 [组合补丁](harness-bundle/cordis.patch.yml)。

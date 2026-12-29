@@ -4,7 +4,8 @@
 
 ## 0.5.1 — 2026-12-29
 
-- **补丁发布 0.5.1**：六个发布包统一为 0.5.1，包含 Kimi Code 实时用量/上下文与后台通知回合处理、顶层多调用聚合识别，以及外部引擎上下文上限防护；`engines-v0.5.1` 的六个资产由 `scripts/release-pack.mjs` 从本次提交生成。
+- **完全剥离 Workbench，发布改为单个自包含压缩包**：移除客户端侧栏对 `__DSH_WORKBENCH_ACTIVE__` 与 `dsh-workbench:presence` 的检测联动（侧栏入口由本插件自行注册）；`scripts/release-pack.mjs` 不再产出依赖 `dsh-harness-release/` 外挂目录的六个 tgz，改为输出单个自包含 `dsh-harness-bundle-<version>.tgz`（五个成员包以精确版本依赖与 `bundleDependencies` 内嵌于 `package/node_modules/`），仍保持字节级确定性；README 安装说明改为单包 `dsh plugin add -w` 直接安装。
+- **补丁发布 0.5.1**：六个发布包统一为 0.5.1，包含 Kimi Code 实时用量/上下文与后台通知回合处理、顶层多调用聚合识别，以及外部引擎上下文上限防护；`engines-v0.5.1` 的自包含压缩包资产由 `scripts/release-pack.mjs` 生成。
 - **Kimi 长工具期间提前显示用量并承接后台通知回合**：`wireStats` 配对 `usage.record` 提前发出单次 step 与上下文读数，支持缺失 usage 回填与无 `token_counting` 回退；新提示前等待 Kimi 后台通知 turn 并将步骤带入下一轮，并发忙拒绝在 wire 空闲后重试；顶层 `response.usage` 的 `_meta.usage.modelCalls`/`_meta.modelCalls` 也按整轮聚合计费。
 - **外部引擎上下文读数不超过窗口**：`processStatus` 丢弃超窗口占用、配置窗口大于过期上报窗口时采用配置窗口；客户端上下文表把引擎读数与宿主估算限制在窗口内；仅含计费的 usage 事件保留同轮已落定的单次占用。
 
