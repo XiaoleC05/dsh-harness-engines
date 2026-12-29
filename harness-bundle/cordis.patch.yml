@@ -235,6 +235,9 @@
           effort: thinking
         resume: [load]
         modelsFromAcpConfigOptions: true
+        # Kimi Code ACP omits usage on session/prompt and sends no usage_update; read step usage/timings from wire.jsonl
+        # so the bottom composer dock shows activity, token usage, and context occupancy.
+        wireStats: true
         # Re-probe the live catalog whenever the Kimi CLI config changes (cc-switch rewrites it on provider switches).
         modelCatalogWatchFile: 'D:/01_DevTools/kimi-data/config.toml'
         # config.toml also carries a duplicate `kimi` provider entry (same endpoint and key) whose model advertises

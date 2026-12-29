@@ -144,6 +144,7 @@ describe('harness bundle routes', () => {
     ]) expect(row).toMatch(new RegExp(`^ {8}${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'mu'))
     expect(row).toMatch(/^ {8}configOptions:\s*\r?\n {10}model: model\s*\r?\n {10}effort: thinking\s*$/mu)
     expect(row).toMatch(/^ {8}modelsFromAcpConfigOptions: true\s*$/mu)
+    expect(row).toMatch(/^ {8}wireStats: true\s*$/mu)
     expect(row).toMatch(/^ {8}modelCatalogWatchFile: 'D:\/01_DevTools\/kimi-data\/config\.toml'\s*$/mu)
     expect(row).toMatch(/^ {8}unavailableModels: \['kimi\/kimi-k3\.2-flash'\]\s*$/mu)
     expect(row).not.toMatch(/^\s+modelArgs:/mu)
