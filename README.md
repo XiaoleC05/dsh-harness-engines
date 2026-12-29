@@ -7,7 +7,7 @@
 
 [![会话引擎绑定与上下文占用](docs/assets/composer-context.png)](docs/assets/composer-context.png)
 
-> 兼容 DSH 0.4.0-rc.1 · 发布版本 0.5.0（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
+> 兼容 DSH 0.4.0-rc.1 · 发布版本 0.5.1（六包同版） · 源码 [XiaoleC05/dsh-harness-engines](https://github.com/XiaoleC05/dsh-harness-engines) · [变更日志](CHANGELOG.md) · [发布入口 CHANGELOG](harness-bundle/CHANGELOG.md)
 
 | 目录 | 包名 | Cordis 插件 id |
 |---|---|---|
@@ -20,13 +20,13 @@
 
 ## 安装与升级
 
-本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.5.0`，必须同时带齐六个资产：
+本套件由 Workbench 管理（目录 id `engines`）。唯一安装与发布源是本仓库的 GitHub Releases：tag `engines-v0.5.1`，必须同时带齐六个资产：
 
-- `dsh-harness-bundle-0.5.0.tgz`
-- `dsh-harness-0.5.0.tgz`
-- `dsh-harness-engine-acp-0.5.0.tgz`、`dsh-harness-engine-claude-0.5.0.tgz`、`dsh-harness-engine-codex-0.5.0.tgz`、`dsh-harness-engine-pi-0.5.0.tgz`
+- `dsh-harness-bundle-0.5.1.tgz`
+- `dsh-harness-0.5.1.tgz`
+- `dsh-harness-engine-acp-0.5.1.tgz`、`dsh-harness-engine-claude-0.5.1.tgz`、`dsh-harness-engine-codex-0.5.1.tgz`、`dsh-harness-engine-pi-0.5.1.tgz`
 
-六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.5.0；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
+六个包由 `harness-bundle` 入口一起发布，版本必须保持相同；Workbench 更新会校验每个成员资产的名字、大小与 SHA-256。已在 Workbench 中的用户从插件管理检查更新并一次性升级到 0.5.1；不保留旧版本。本仓库是引擎套件的源码与发布源；Workbench 按 `engines-v` 前缀读取本仓库 Releases。
 
 ## 发布打包
 
@@ -39,7 +39,7 @@ node --test scripts/release-pack.test.mjs
 
 脚本校验六个包版本一致、`engines` 为 DSH `^0.4.0-rc.1` / Node.js ≥22，并规范化发布 manifest：
 
-- 仓库成员 `dsh-harness`、`dsh-harness-engine-*` 解析为精确的发布版本 `0.5.0`；`harness-bundle` 的五个成员依赖保持 `file:dsh-harness-release/<name>-0.5.0.tgz` 相对路径，`peerDependencies` 为空。
+- 仓库成员 `dsh-harness`、`dsh-harness-engine-*` 解析为精确的发布版本 `0.5.1`；`harness-bundle` 的五个成员依赖保持 `file:dsh-harness-release/<name>-0.5.1.tgz` 相对路径，`peerDependencies` 为空。
 - 宿主包使用宿主运行时范围：`@deepseek-ai/dsh-*` → `^0.4.0-rc.1`、`@deepseek-ai/cordis` → `^4.2.0`、`@deepseek-ai/schemastery` → `^3.20.0`。源 `dependencies` 中以 `workspace:` 声明的宿主包移入 `peerDependencies`，不再从 registry 拉取。
 - 非 workspace 依赖（`zod`、`@modelcontextprotocol/*`、`@agentclientprotocol/sdk` 等）保持原值留在 `dependencies`。
 - 移除 `scripts`、`devDependencies`、`private`、`peerDependenciesMeta`；`lib` 不含 `.map`/`.tsbuildinfo` 文件；打包前校验归档布局与 manifest，不得出现宿主包被解析为仓库版本。

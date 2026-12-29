@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MEMBERS, PACKAGES, RELEASE_ENGINES, REPO, normalizeManifest, packRelease, validateManifest } from './release-pack.mjs'
 
-const VERSION = '0.5.0'
+const VERSION = '0.5.1'
 const HOST_DSH_RANGE = '^0.4.0-rc.1'
 const sourceManifest = id => JSON.parse(readFileSync(join(REPO, id, 'package.json'), 'utf8'))
 const normalized = id => normalizeManifest(id, sourceManifest(id), VERSION)

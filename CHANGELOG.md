@@ -2,7 +2,11 @@
 
 六个发布包（`dsh-harness-bundle`、`dsh-harness` 与四个 `dsh-harness-engine-*`）保持同一版本。发布入口为 `harness-bundle`，其 [专用 CHANGELOG](harness-bundle/CHANGELOG.md) 与发布工具读取的版本标题同步。
 
-## Unreleased
+## 0.5.1 — 2026-12-29
+
+- **补丁发布 0.5.1**：六个发布包统一为 0.5.1，包含 Kimi Code 实时用量/上下文与后台通知回合处理、顶层多调用聚合识别，以及外部引擎上下文上限防护；`engines-v0.5.1` 的六个资产由 `scripts/release-pack.mjs` 从本次提交生成。
+- **Kimi 长工具期间提前显示用量并承接后台通知回合**：`wireStats` 配对 `usage.record` 提前发出单次 step 与上下文读数，支持缺失 usage 回填与无 `token_counting` 回退；新提示前等待 Kimi 后台通知 turn 并将步骤带入下一轮，并发忙拒绝在 wire 空闲后重试；顶层 `response.usage` 的 `_meta.usage.modelCalls`/`_meta.modelCalls` 也按整轮聚合计费。
+- **外部引擎上下文读数不超过窗口**：`processStatus` 丢弃超窗口占用、配置窗口大于过期上报窗口时采用配置窗口；客户端上下文表把引擎读数与宿主估算限制在窗口内；仅含计费的 usage 事件保留同轮已落定的单次占用。
 
 - **Kimi Code 过滤重复 provider 行**：Kimi CLI 的 `config.toml` 同时写有 `kimi` 与 `moonshot-cn` 两条 provider（同一端点与同一把 key），对应两条同名 `kimi-k3.2-flash` 且能力声明不同——实测 `kimi` 行 thinking 仅 off/on、`moonshot-cn` 行广告 low/high/max/on（"on" 为 CLI 合并广告的思考开关），CLI 还会把 `default_model` 翻到 kimi 行，DSH 菜单因此出现「on/off 与四档」两条重复行。kimi-code 路由新增 `unavailableModels: ['kimi/kimi-k3.2-flash']`（引擎既有机制，动态与静态目录同时过滤、默认行自动迁移到剩余行），菜单只保留带档位调节的 moonshot-cn 行。bundle 断言与根/bundle/ACP README 中英同步。验证：bundle+ACP 套件与全量套件通过（数字见 PR）；真实探针按行确认 thinking 选项后落过滤。
 - **Kimi Code 模型目录改为实时读取**：bundle 的 kimi-code 路由从「根级 `-m` 预选 + 静态 6 模型」切换为 `configOptions` 映射 `model` 与 `thinking` + `modelsFromAcpConfigOptions`：实测 Kimi Code 2.11.1 已在 `session/new` configOptions 广告实时目录（CLI `config.toml` 的 provider/model 键与 low/high/max 思考档位），bundle 同时监听 `KIMI_CODE_HOME` 的 `config.toml`（本机 `D:/01_DevTools/kimi-data/config.toml`）变化自动重探，模型菜单跟随 CC Switch 的供应商/模型切换。静态回退更新为 `moonshot-cn/kimi-k3.2-flash`（默认）与 `kimi/kimi-k3.2-flash`（1M 上下文、text/image、low/high/max），旧的 K2.8/K2.7/K3 系列（K3 已于 2026-12-18 退役）不再出现；根级 `-m` 预选移除（旧路由传路由 id，CLI 无此别名，实际总是落回默认模型，预选从未生效）。`harness-engine-acp/tests/model-catalog.spec.ts` 新增 Kimi 形状 configOptions 用例；bundle 补丁断言同步；根 README、bundle 与 ACP README 中英同步。验证：bundle+ACP 套件 127 passed / 4 skipped，全量套件 exit 0；`kimi acp` 真实握手广告两行 kimi-k3.2-flash 与 thinking low/high/max，`set_config_option model=moonshot-cn/kimi-k3.2-flash` 成功，一轮在线 prompt 回复 `正常`（stopReason end_turn）。

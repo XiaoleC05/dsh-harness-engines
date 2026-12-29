@@ -1,8 +1,10 @@
 # 变更日志
 
-发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.5.0`；版本标题需与 `package.json` 和 tag 精确一致。
+发布入口：`dsh-harness-bundle`。六个发布包共享版本 `0.5.1`；版本标题需与 `package.json` 和 tag 精确一致。
 
-## Unreleased
+## 0.5.1 — 2026-12-29
+
+- **补丁发布 0.5.1**：六个发布包统一提升到 0.5.1，包含 Kimi Code 实时用量/上下文与后台通知回合处理、顶层多调用聚合识别，以及外部引擎上下文读数限制在有效窗口内的修复；`engines-v0.5.1` 的六个 Release 资产由 `scripts/release-pack.mjs` 从本次提交生成。
 
 - **Kimi 长工具期间提前显示用量并承接后台通知回合，外部上下文读数不再越过窗口**：Kimi Code 的 `wireStats` 现在配对真实 `wire.jsonl` 的 `usage.record`，在 `step.end` 因长工具或子智能体尚未落盘时即发出该单次请求的 `step` 与上下文读数，之后到达的 `step.end` 只关闭步骤而不重复计费；无 `token_counting` 行时以最近一次落定请求的输入侧回退，并支持 `usage.record` 在 `step.end` 前后两种顺序与缺失 usage 的回填。Kimi 在 ACP prompt 返回后因后台任务通知自行开启的 turn 会先被等待，其步骤带入下一轮；与之并发的 `another turn is already in progress` 在 wire 空闲后自动重试。外部引擎的上下文占用在 `processStatus`/客户端上下文表统一限制在有效窗口内，配置窗口大于过期上报窗口时采用配置窗口；`_meta.usage.modelCalls > 1` 顶层多调用用量也始终按整轮计费，仅含计费的 usage 事件不再清空 Pi 等引擎同轮已上报的单次占用。验证：ACP 135 passed / 4 skipped，harness 360 passed，真实 `kimi acp` 两轮在线探针通过；详见提交与 issue #96/#97。
 
