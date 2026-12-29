@@ -275,6 +275,8 @@
           model: model
           effort: thought
         resume: [load]
+        # ZCode response.usage sums every internal model call of the turn; bill it as turn totals and use usage_update.used for context.
+        cumulativePromptUsage: true
         # ZCode exposes live models only through configOptions.model; mirror cc-switch's configured provider models in its
         # order, never Coding Plan/template defaults, and re-probe whenever cc-switch rewrites provider_config.json.
         modelsFromAcpConfigOptions: true
@@ -535,6 +537,8 @@
         configOptions:
           model: model
           effort: thinkingEffort
+        # MiniMax Code response.usage sums all run usages of the turn; context occupancy comes from its usage_update notification.
+        cumulativePromptUsage: true
         # CC Switch writes ~/.minimax/config.yaml; re-probe ACP availableModels when it changes.
         modelsFromAcp: true
         modelCatalogWatchFile: '~/.minimax/config.yaml'

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **修复 Kimi Code 底部用量/上下文实时缺失与外部引擎上下文超上限误显（3.2M/1M）**：ZCode 与 MiniMax Code 路由新增 `cumulativePromptUsage: true`，配合 `harness-engine-acp` 对这两家及超窗口 `response.usage` 的整轮累计识别，只把累计值记入计费桶（`turnUsage`/`turnTotals`），不再写入单次 `usage`、`assistant/message.usage` 或 `contextUsed`（真实上下文占用改用其 `usage_update.used`，同时过滤 ZCode 200K 占位 `size` 对窗口的覆盖，避免上下文窗口在 1M 与 200K 间跳动），消除底部上下文弹层 `~3.2M / 1M` 及宿主 tokenMeter 因累计用量误触发压缩的问题。Kimi Code 的 `wireStats` 升级为轮次内实时轮询（不再等整轮结束），每个内部请求 `step.end` 落定即上报一次 `step`（含单次用量与耗时），并用 `wire.jsonl` 的 `token_counting.measured`/`turn_recorded`/`rebased` 驱动 `contextUsed`，底部活动胶囊、Token 用量胶囊与上下文环在长轮次进行中即显示并持续刷新，手动 `/compact` 后也立即更新压缩后占用。验证与测试计数见 #94/#95 提交说明。
+
 - **Kimi Code 思考档位剔除残留 on 后补齐默认档**：实测 Kimi Code 2.11.1 在初始模型为开关型（`kimi/kimi-k3.2-flash`，thinking `currentValue="on"`）时，`session/set_config_option` 切到 `moonshot-cn/kimi-k3.2-flash` 的回显由上游 `buildThinkingOption` 把残留 `currentLevel="on"` 追加进 `support_efforts`，形成 `[low, high, max, on]`（该模型 `always_thinking=true`，官方具体档位为 `low/high/max`）。目录解析沿用 #90 的 `effortValues` 过滤非纯开关选择器里的 `on`，静态回退两行补充 `defaultEffort: max`（对应 `config.toml` 的 `default_effort = "max"`），使回显 `currentValue="on"` 被剔除后默认档稳定回退到 `max` 而非 `undefined`；中英 README 表格同步去掉 `low/high/max/on` 写法。
 
 - **Kimi Code 底部统计信息补齐**：Kimi Code ACP 的 `session/prompt` 只回 `stopReason` 不带 `usage`、也不发 `usage_update` 或逐步事件，导致中间栏底部 dock 的活动胶囊、Token 用量胶囊与上下文占用环都不显示。`harness-engine-acp` 新增可选 `wireStats`（按轮次基线增量读取 `<KIMI_CODE_HOME>/sessions/*/<sessionId>/agents/main/wire.jsonl` 的 `step.begin`/`step.end`，排空延迟落盘尾部行后上报 `step` 与累计 `turnUsage`/`turnTotals` 并回填 `contextUsed`），kimi-code 路由开启 `wireStats: true`；模型思考档位中混进的临时布尔 `on` 也已剔除。验证：`harness-engine-acp` 122 passed / 4 skipped，`harness-bundle` 12 passed，`npm run build` 与发布打包测试通过。
